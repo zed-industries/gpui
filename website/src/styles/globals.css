@@ -1,6 +1,18 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme]), :root:not([data-theme]) *) {
+      @slot;
+    }
+  }
+}
+
 @utility text-link {
   color: var(--color-blue-700);
   font-weight: inherit;
@@ -68,13 +80,22 @@
     color-scheme: light dark;
     overscroll-behavior: none;
     -webkit-font-smoothing: antialiased;
-    --site-border: var(--color-neutral-300);
-    --section-stripe: var(--color-neutral-200);
+    --site-border: light-dark(
+      var(--color-neutral-300),
+      var(--color-neutral-800)
+    );
+    --section-stripe: light-dark(
+      var(--color-neutral-200),
+      var(--color-neutral-800)
+    );
+  }
 
-    @media (prefers-color-scheme: dark) {
-      --site-border: var(--color-neutral-800);
-      --section-stripe: var(--color-neutral-800);
-    }
+  html[data-theme="light"] {
+    color-scheme: light;
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
   }
 
   *,
@@ -126,7 +147,7 @@ code {
     color: var(--shiki-light, inherit);
   }
 
-  @media (prefers-color-scheme: dark) {
+  @variant dark {
     background-color: var(--color-neutral-950);
 
     &,

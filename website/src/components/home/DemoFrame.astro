@@ -43,21 +43,48 @@ const { src, title } = Astro.props;
 
 <script>
   class GpuiDemoFrame extends HTMLElement {
+    private themeObserver?: MutationObserver;
+
     connectedCallback() {
       const details = this.querySelector("details")!;
       const mount = this.querySelector("[data-demo-mount]")!;
       const frame = this.querySelector("template")!;
 
       const sync = () => {
-        if (details.open) {
-          if (!mount.firstChild) mount.append(frame.content.cloneNode(true));
-        } else {
+        if (!details.open) {
+          this.themeObserver?.disconnect();
           // Drop the iframe so the GPUI runtime stops when the demo closes.
           mount.replaceChildren();
+          return;
         }
+        if (mount.firstChild) return;
+
+        const content = frame.content.cloneNode(true) as DocumentFragment;
+        const iframe = content.querySelector("iframe")!;
+        const root = document.documentElement;
+        const syncTheme = () => {
+          const child = iframe.contentDocument?.documentElement;
+          if (!child) return;
+          const theme = root.dataset.theme;
+          if (child.dataset.theme === theme) return;
+          if (theme) child.dataset.theme = theme;
+          else delete child.dataset.theme;
+          child.dispatchEvent(new Event("gpui-theme-change"));
+        };
+        iframe.addEventListener("load", syncTheme);
+        this.themeObserver = new MutationObserver(syncTheme);
+        this.themeObserver.observe(root, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
+        });
+        mount.append(content);
       };
       details.ontoggle = sync;
       sync();
+    }
+
+    disconnectedCallback() {
+      this.themeObserver?.disconnect();
     }
   }
 

@@ -1,0 +1,34 @@
+<label data-theme-switcher hidden>
+  <span class="sr-only">Color theme</span>
+  <select
+    class="min-h-7 rounded border bg-white/50 px-2 text-xs text-neutral-700 dark:bg-neutral-900 dark:text-neutral-300"
+  >
+    <option value="system">System</option>
+    <option value="light">Light</option>
+    <option value="dark">Dark</option>
+  </select>
+</label>
+
+<script>
+  const root = document.documentElement;
+
+  for (const label of document.querySelectorAll<HTMLElement>(
+    "[data-theme-switcher]",
+  )) {
+    const select = label.querySelector("select")!;
+    select.value = root.dataset.theme ?? "system";
+    select.addEventListener("change", () => {
+      const theme = select.value;
+      if (theme === "light" || theme === "dark") root.dataset.theme = theme;
+      else delete root.dataset.theme;
+
+      try {
+        if (theme === "system") localStorage.removeItem("gpui-theme");
+        else localStorage.setItem("gpui-theme", theme);
+      } catch {
+        // Keep the current page usable when storage is unavailable.
+      }
+    });
+    label.hidden = false;
+  }
+</script>
