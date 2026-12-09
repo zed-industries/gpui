@@ -1,5 +1,3 @@
-import { octokit } from "./octokit";
-
 export type Contributor = {
   handle: string;
   avatar: string;
@@ -32,25 +30,42 @@ export function getZedContributors() {
 }
 
 async function loadGpuiContributors(): Promise<Contributor[]> {
-  const { data: commits } = await octokit.rest.repos.listCommits({
-    owner: "zed-industries",
-    repo: "zed",
+  const commits = await fetchGitHub<{ author: GitHubAccount | null }[]>(
     // GPUI's existing contributor history is still in the Zed repository.
-    path: "crates/gpui",
-    per_page: 50,
-  });
+    "commits",
+    { path: "crates/gpui", per_page: "50" },
+  );
 
   return collectContributors(commits.map(({ author }) => author));
 }
 
 async function loadZedContributors(): Promise<Contributor[]> {
-  const { data } = await octokit.rest.repos.listContributors({
-    owner: "zed-industries",
-    repo: "zed",
-    per_page: 50,
+  const accounts = await fetchGitHub<GitHubAccount[]>("contributors", {
+    per_page: "50",
   });
 
-  return collectContributors(data);
+  return collectContributors(accounts);
+}
+
+async function fetchGitHub<T>(
+  endpoint: "commits" | "contributors",
+  params: Record<string, string>,
+): Promise<T> {
+  const url = new URL(
+    `https://api.github.com/repos/zed-industries/zed/${endpoint}`,
+  );
+  url.search = new URLSearchParams(params).toString();
+  const headers = new Headers({ Accept: "application/vnd.github+json" });
+  const token = import.meta.env.GITHUB_PERSONAL_ACCESS_TOKEN;
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+
+  const response = await fetch(url, { headers });
+  if (!response.ok) {
+    throw new Error(
+      `GitHub ${endpoint} request failed (HTTP ${response.status})`,
+    );
+  }
+  return response.json();
 }
 
 function collectContributors(
