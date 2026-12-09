@@ -1,10 +1,16 @@
+import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { defineCollection, z } from "astro:content";
 import { glob } from "astro/loaders";
-import pin from "../gpui-docs.json";
-import { chapterId } from "./lib/gpui-docs.mjs";
+import {
+  chapterId,
+  chaptersDirectory,
+  examplesRoot,
+} from "./lib/gpui-docs.mjs";
 
 const chapters = glob({
-  base: "./.gpui-docs/docs/src",
+  base: chaptersDirectory,
   pattern: ["**/*.md", "!SUMMARY.md"],
   generateId: ({ entry }) => chapterId(entry),
 });
@@ -12,13 +18,23 @@ const chapters = glob({
 const gpuiDocs = defineCollection({
   loader: {
     name: chapters.name,
-    load: (context) =>
-      chapters.load({
+    async load(context) {
+      // Astro caches rendered Markdown, including Rust snippets expanded at render time.
+      const examples = await readdir(examplesRoot, { recursive: true });
+      const hash = createHash("sha256");
+      for (const example of examples
+        .filter((path) => path.endsWith(".rs"))
+        .sort()) {
+        const source = await readFile(join(examplesRoot, example), "utf8");
+        hash.update(JSON.stringify([example, source]));
+      }
+      const examplesDigest = hash.digest("hex");
+      await chapters.load({
         ...context,
-        // A Rust snippet can change even when its chapter's Markdown doesn't.
         generateDigest: (content) =>
-          context.generateDigest([pin.commit, content]),
-      }),
+          context.generateDigest([examplesDigest, content]),
+      });
+    },
   },
   schema: z.object({
     title: z.string().min(1),

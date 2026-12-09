@@ -3,10 +3,13 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatExampleGallery } from "./example-gallery.mjs";
 
-const snapshot = fileURLToPath(new URL("../../.gpui-docs/", import.meta.url));
-const chaptersRoot = resolve(snapshot, "docs/src");
+export const chaptersDirectory = new URL("../../../docs/src/", import.meta.url);
+export const examplesRoot = fileURLToPath(
+  new URL("../../../crates/gpui/examples/", import.meta.url),
+);
+const chaptersRoot = fileURLToPath(chaptersDirectory);
 
-export const rustIncludePattern =
+const rustIncludePattern =
   /^([ \t]*)\{\{#include ([^\s:]+\.rs):(\d+):(\d+)\}\}[ \t]*$/gm;
 
 export const introductionChapter = { id: "quick-start", title: "Introduction" };
@@ -54,10 +57,13 @@ function inside(root, path) {
   );
 }
 
-export function resolveExamplePath(root, chapter, path) {
-  const examples = resolve(root, "crates/gpui/examples");
+function resolveExamplePath(chapter, path) {
   const target = resolve(dirname(chapter), path);
-  if (!inside(examples, target) || isAbsolute(path)) {
+  if (
+    isAbsolute(path) ||
+    !inside(examplesRoot, target) ||
+    !inside(examplesRoot, realpathSync(target))
+  ) {
     throw new Error(`GPUI snippet is outside the examples directory: ${path}`);
   }
   return target;
@@ -104,17 +110,7 @@ export function remarkGpuiDocs() {
         node.value = node.value.replace(
           rustIncludePattern,
           (_, indent, path, first, last) => {
-            const target = resolveExamplePath(snapshot, file.path, path);
-            if (
-              !inside(
-                resolve(snapshot, "crates/gpui/examples"),
-                realpathSync(target),
-              )
-            ) {
-              throw new Error(
-                `GPUI snippet is outside the examples directory: ${path}`,
-              );
-            }
+            const target = resolveExamplePath(file.path, path);
             const lines = readFileSync(target, "utf8").split(/\r?\n/);
             const start = Number(first);
             const end = Number(last);

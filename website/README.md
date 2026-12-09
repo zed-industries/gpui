@@ -46,18 +46,13 @@ The demo embeds IBM Plex Sans from the same Zed revision. Its license is in
 
 ## GPUI docs
 
-Astro renders `/docs/` from the `zed-industries/gpui` snapshot pinned in
-`gpui-docs.json` until the book lands at `docs/src/` in this repository. On first
-use or after the pin changes, `pnpm dev` and `pnpm build` fetch the commit
-without its history or file contents, then download only `docs/src/` and the
-Rust example files its chapters include. The files are cached in `.gpui-docs/`
-without Git metadata. This needs a recent Git and network access to GitHub on
-cache misses, but not a GitHub token, mdBook, Cargo, or access to Cloud.
+Astro renders `/docs/` from `../docs/src/` in this checkout. `SUMMARY.md`
+supplies the chapter sidebar, and code excerpts come from
+`../crates/gpui/examples/`. There is no separate docs download or mdBook build.
 
-`docs/src/SUMMARY.md` in GPUI supplies the chapter sidebar. Chapter metadata,
-images, and Rust snippet sources come from that same snapshot. To try newer
-docs, update the commit in `gpui-docs.json` and restart `pnpm dev`. Run
-`pnpm test:docs` to build and verify the generated pages.
+Run `pnpm test:docs` to build and verify the generated pages. If you edit one
+of the Rust examples while the dev server is running, restart it to refresh
+the excerpts.
 
 Press `Cmd+K` (`Ctrl+K` on Windows/Linux) on a docs page to search. Pagefind
 indexes the rendered docs during `pnpm build`. The dev server serves the most

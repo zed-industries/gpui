@@ -23,12 +23,9 @@ test("builds the GPUI book with working chapter links, anchors, snippets and ima
       ([, href]) => href,
     ),
   );
-  const sources = await readdir(
-    new URL("../.gpui-docs/docs/src/", import.meta.url),
-    {
-      recursive: true,
-    },
-  );
+  const sources = await readdir(new URL("../../docs/src/", import.meta.url), {
+    recursive: true,
+  });
   assert.equal(
     chapters.size + 1,
     sources.filter(
@@ -57,6 +54,12 @@ test("builds the GPUI book with working chapter links, anchors, snippets and ima
       }
     }
   }
+
+  assert.ok(chapters.has("/docs/concepts/focus/"));
+  assert.match(
+    await page("/docs/concepts/focus/"),
+    /href="https:\/\/github\.com\/zed-industries\/gpui\/blob\/main\/docs\/src\/concepts\/focus\.md"/,
+  );
 
   const entities = await page("/docs/concepts/entities/");
   assert.ok(
@@ -129,6 +132,10 @@ test("keeps the filterable example catalog and docs in one gallery", async () =>
   assert.ok(html.includes('id="browser-gallery"'));
   assert.ok(html.includes('id="drawing"') && html.includes('id="windows"'));
   assert.equal((html.match(/data-example="hello_world"/g) ?? []).length, 1);
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/zed-industries\/gpui\/blob\/main\/crates\/gpui\/examples\/hello_world\.rs"/,
+  );
   assert.ok(html.includes('href="/examples/patterns/"'));
   const old = await readFile(new URL("examples/index.html", dist), "utf8");
   assert.match(

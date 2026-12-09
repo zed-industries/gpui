@@ -12,8 +12,6 @@
 # astro
 /.astro/
 /dist/
-/.gpui-docs/
-/.gpui-docs-*/
 /demos/counter/target/
 /public/demos/counter/
 

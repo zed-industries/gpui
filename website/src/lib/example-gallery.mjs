@@ -1,8 +1,7 @@
-// Use Zed's example sources until they land in the standalone repository.
 export const examplesDirectory =
-  "https://github.com/zed-industries/zed/tree/main/crates/gpui/examples";
+  "https://github.com/zed-industries/gpui/tree/main/crates/gpui/examples";
 const sourceDirectory =
-  "https://github.com/zed-industries/zed/blob/main/crates/gpui/examples";
+  "https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples";
 const nestedSources = {
   image: "image/image.rs",
   svg: "svg/svg.rs",

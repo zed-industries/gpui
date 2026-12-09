@@ -1,4 +1,4 @@
-import summary from "../../.gpui-docs/docs/src/SUMMARY.md?raw";
+import summary from "../../../docs/src/SUMMARY.md?raw";
 import {
   chapterHref,
   introductionChapter,

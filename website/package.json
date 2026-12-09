@@ -4,11 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm docs:sync && astro dev",
+    "dev": "astro dev",
     "fmt": "prettier --write '**/*.+(js|mjs|json|md|ts|astro|css)'",
-    "build": "pnpm docs:sync && astro build",
+    "build": "astro build",
     "demo:build": "cd demos/counter && trunk build --release --locked --public-url /demos/counter/ --dist ../../public/demos/counter",
-    "docs:sync": "node scripts/sync-docs.mjs",
     "test:docs": "pnpm build && node --test tests/docs*.test.mjs",
     "preview": "astro preview",
     "astro": "astro",
