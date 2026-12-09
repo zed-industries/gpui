@@ -2,6 +2,8 @@ import { PreviewCard } from "@base-ui/react/preview-card";
 import CompactLink from "@/components/CompactLink";
 import PlatformIcon from "./PlatformIcon";
 
+const previews = "https://cdn.zed.dev/gpui.rs/supported-platform-previews";
+
 const platforms = [
   {
     id: "macos",
@@ -9,7 +11,6 @@ const platforms = [
     backend: "Metal",
     app: "Sonora",
     // https://sonorahq.org/
-    screenshot: "/platforms/macos.webp",
     screenshotHeight: 682,
   },
   {
@@ -18,7 +19,6 @@ const platforms = [
     backend: "DirectX 11",
     app: "OpenLogi",
     // https://github.com/AprilNEA/OpenLogi/pull/93
-    screenshot: "/platforms/windows.webp",
     screenshotHeight: 780,
   },
   {
@@ -27,7 +27,6 @@ const platforms = [
     backend: "wgpu on X11 or Wayland",
     app: "GitComet",
     // https://gitcomet.dev/features/
-    screenshot: "/platforms/linux.webp",
     screenshotHeight: 619,
   },
   {
@@ -36,7 +35,6 @@ const platforms = [
     backend: "wgpu in WebAssembly",
     app: "Delta",
     // Web illustration from https://delta.dev/
-    screenshot: "/platforms/web.webp",
     screenshotHeight: 653,
   },
 ] as const;
@@ -85,7 +83,7 @@ export default function Platforms() {
                     <>
                       <div className="bg-neutral-100 p-3 dark:bg-neutral-950">
                         <img
-                          src={payload.screenshot}
+                          src={`${previews}/${payload.id}.webp`}
                           width={1100}
                           height={payload.screenshotHeight}
                           alt=""

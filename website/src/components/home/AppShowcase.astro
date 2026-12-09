@@ -5,6 +5,7 @@ import TextLink from "@/components/TextLink.astro";
 import ContentWidth from "./ContentWidth.astro";
 
 const gallery = "https://github.com/zed-industries/awesome-gpui";
+const icons = "https://cdn.zed.dev/gpui.rs/built-with-examples";
 
 const apps = [
   {
@@ -98,7 +99,7 @@ const apps = [
             ]}
           >
             <img
-              src={`/apps/${icon}`}
+              src={`${icons}/${icon}`}
               alt=""
               width="56"
               height="56"
