@@ -13,9 +13,7 @@ struct Counter {
 }
 
 impl Render for Counter {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>)
-        -> impl IntoElement
-    {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("counter")
             .child(format!("Count: {}", self.count))
