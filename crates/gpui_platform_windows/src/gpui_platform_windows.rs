@@ -35,4 +35,10 @@ pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
 
+#[cfg(all(
+    feature = "d3d11",
+    any(test, feature = "test-support", feature = "bench-support")
+))]
+pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
+
 pub(crate) use windows::Win32::Foundation::HWND;
