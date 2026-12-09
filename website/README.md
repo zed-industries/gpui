@@ -26,7 +26,7 @@ but the contributors list may be empty).
 ## GPUI WebAssembly demo
 
 The homepage counter runs in its own iframe and starts only after you choose
-**Run GPUI demo**. The code shown on the left is the Rust source the demo
+**Run the demo**. The code shown on the left is the Rust source the demo
 actually compiles.
 
 Install [rustup](https://rustup.rs/) and [Trunk](https://trunkrs.dev/), then run
