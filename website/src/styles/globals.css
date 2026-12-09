@@ -84,7 +84,7 @@
 @layer base {
   html {
     color-scheme: light dark;
-    overscroll-behavior: none;
+    overscroll-behavior-y: none;
     -webkit-font-smoothing: antialiased;
     --site-border: light-dark(
       var(--color-neutral-300),
