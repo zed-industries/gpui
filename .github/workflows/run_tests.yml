@@ -74,7 +74,9 @@ jobs:
       - run: cargo update --locked --workspace
       - run: ./script/check-licenses
       - run: cargo about generate --fail -c script/licenses/licenses.toml script/licenses/template.csv.hbs > "$RUNNER_TEMP/dependency-licenses.csv"
-      - if: github.event_name == 'pull_request'
+      # TODO: Re-enable once the Dependency graph is enabled in the repository's
+      # security settings; the action errors out without it.
+      - if: false && github.event_name == 'pull_request'
         uses: actions/dependency-review-action@67d4f4bd7a9b17a0db54d2a7519187c65e339de8
         with: { license-check: false }
 
