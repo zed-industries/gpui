@@ -97,13 +97,10 @@ fn query_render_extent(
     })
 }
 
-// WM_NORMAL_HINTS are in device pixels. Round up so the window is never smaller than the
-// logical minimum, but not past the maximum size hint, so the two hints agree.
-fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32, max_texture_size: u32) -> (i32, i32) {
-    let to_device = |length: Pixels| {
-        ((f32::from(length) * scale_factor).ceil() as i32).min(max_texture_size as i32)
-    };
-    (to_device(min_size.width), to_device(min_size.height))
+// WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
+fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
+    let min_size = min_size.to_device_pixels(scale_factor);
+    (min_size.width.0, min_size.height.0)
 }
 
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
@@ -799,7 +796,7 @@ impl X11WindowState {
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
             if let Some(size) = params.window_min_size {
-                size_hints.min_size = Some(min_size_hint(size, scale_factor, max_texture_size));
+                size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             check_reply(
@@ -2112,20 +2109,8 @@ mod tests {
     #[test]
     fn min_size_hint_is_in_device_pixels() {
         let min_size = size(px(400.), px(300.));
-        assert_eq!(min_size_hint(min_size, 1., 8192), (400, 300));
-        assert_eq!(min_size_hint(min_size, 1.5, 8192), (600, 450));
-        assert_eq!(min_size_hint(min_size, 2., 8192), (800, 600));
-    }
-
-    #[test]
-    fn min_size_hint_rounds_up() {
-        let min_size = size(px(300.5), px(300.25));
-        assert_eq!(min_size_hint(min_size, 1.5, 8192), (451, 451));
-    }
-
-    #[test]
-    fn min_size_hint_stays_within_max_texture_size() {
-        let min_size = size(px(3000.), px(200.));
-        assert_eq!(min_size_hint(min_size, 2., 4096), (4096, 400));
+        assert_eq!(min_size_hint(min_size, 1.), (400, 300));
+        assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
+        assert_eq!(min_size_hint(min_size, 2.), (800, 600));
     }
 }
