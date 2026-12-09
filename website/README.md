@@ -29,19 +29,19 @@ The homepage counter runs in its own iframe and starts only after you choose
 **Run the demo**. The code shown on the left is the Rust source the demo
 actually compiles.
 
-Install [rustup](https://rustup.rs/) and [Trunk](https://trunkrs.dev/), then run
-`pnpm demo:build` before opening or refreshing the site. Trunk uses the demo's
-pinned Rust toolchain and writes static assets to `public/demos/counter/`.
-Astro copies those assets into a production build as-is. The site also builds
-without Rust; it shows the example source and marks the live preview unavailable
-when the assets aren't built.
+Install [rustup](https://rustup.rs/) and [Trunk](https://trunkrs.dev/). From
+`website/`, run `rustup target add wasm32-unknown-unknown`, then
+`pnpm demo:build` before opening or refreshing the site. Trunk writes static
+assets to `public/demos/counter/`, which Astro copies into the production build.
+The site also builds without Rust; it shows the example source and marks the
+live preview unavailable when the assets aren't built.
 
-The demo uses its own Cargo workspace and pins the GPUI crates from
-`zed-industries/zed` so the site import does not also change the demo's
-dependencies. It needs browser graphics support (WebGPU or WebGL2), but doesn't
-require cross-origin isolation headers.
+The demo uses the repository's Rust toolchain and builds the GPUI crates from
+the same checkout. Its separate Cargo workspace keeps the browser-only
+executable out of native workspace builds. It needs WebGPU or WebGL2, but
+doesn't require cross-origin isolation headers.
 
-The demo embeds IBM Plex Sans from the same Zed revision. Its license is in
+The demo embeds IBM Plex Sans. Its license is in
 `demos/counter/fonts/OFL.txt` and ships alongside the demo bundle.
 
 ## GPUI docs

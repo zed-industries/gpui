@@ -19,20 +19,28 @@ pub fn start() {
             ))])
             .expect("load the demo's IBM Plex Sans font");
 
-        cx.open_window(WindowOptions::default(), |window, cx| {
+        let window = cx.open_window(WindowOptions::default(), |window, cx| {
             cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
                 Counter::default()
             })
-        })
-        .expect("GPUI counter window");
+        });
 
-        if let Some(status) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.get_element_by_id("status"))
-        {
-            status.remove();
-        }
+        cx.spawn(async move |_| {
+            let result = window.await;
+            if let Some(status) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id("status"))
+            {
+                match result {
+                    Ok(_) => status.remove(),
+                    Err(error) => status.set_text_content(Some(&format!(
+                        "Could not open the GPUI demo window: {error}"
+                    ))),
+                }
+            }
+        })
+        .detach();
     });
 }

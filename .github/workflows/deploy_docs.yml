@@ -69,7 +69,9 @@ jobs:
       - name: Install website dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the browser demo
-        run: pnpm demo:build
+        run: |
+          rustup target add wasm32-unknown-unknown
+          pnpm demo:build
       - name: Build and check the site and docs
         env:
           GITHUB_PERSONAL_ACCESS_TOKEN: ${{ github.token }}
