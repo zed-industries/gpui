@@ -75,6 +75,12 @@
   --font-mono: "Lilex", ui-monospace, monospace;
 }
 
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  :where(a, button):hover .external-link-icon {
+    translate: 0.1em -0.1em;
+  }
+}
+
 @layer base {
   html {
     color-scheme: light dark;

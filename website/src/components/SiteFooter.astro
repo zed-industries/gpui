@@ -2,7 +2,7 @@
 import ExternalLinkIcon from "./ExternalLinkIcon.astro";
 import GpuiLogo from "./GpuiLogo.astro";
 import TextLink from "./TextLink.astro";
-import ThemeSwitcher from "./ThemeSwitcher.astro";
+import ThemeSwitcher from "./ThemeSwitcher";
 
 interface Props {
   source?: string;
@@ -25,6 +25,6 @@ const { source } = Astro.props;
       {source ? "View source on GitHub" : "GitHub"}
       <ExternalLinkIcon />
     </TextLink>
-    <ThemeSwitcher />
+    <ThemeSwitcher client:idle />
   </div>
 </footer>
