@@ -11,7 +11,7 @@ set -euo pipefail
 rust=false      # native tests, Clippy, doctests, examples and API docs
 miri=false      # Miri on the scheduler
 deps=false      # cargo-shear, license checks and dependency review
-scripts=false   # shellcheck, actionlint and zizmor
+scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # platform smokes, one per backend
 windows=false
 metal=false
