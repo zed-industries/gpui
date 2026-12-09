@@ -131,6 +131,42 @@ jobs:
       - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
       - *cache_stats
 
+  # Every other build here enables `test-support` (through dev-dependencies or
+  # `--all-features`), so only this one sees the crates as applications build
+  # them. It runs in the merge queue only, to keep pull requests cheap. Each job
+  # has its own cache tag because its artifacts differ from the test builds'.
+  linux_check:
+    if: inputs.linux && github.event_name == 'merge_group'
+    name: Check without test-support (Linux)
+    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-check-linux
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup
+      - *linux_deps
+      - &workspace_check
+        name: Check the workspace without dev-dependencies
+        run: cargo check --locked --workspace
+      - *cache_stats
+
+  macos_check:
+    if: inputs.macos && github.event_name == 'merge_group'
+    name: Check without test-support (macOS)
+    runs-on: namespace-profile-mac-small;overrides.cache-tag=gpui-check-macos
+    timeout-minutes: 60
+    steps: &check_steps
+      - *checkout
+      - *setup
+      - *workspace_check
+      - *cache_stats
+
+  windows_check:
+    if: inputs.windows && github.event_name == 'merge_group'
+    name: Check without test-support (Windows)
+    runs-on: namespace-profile-16x32-windows-2022-gpui;overrides.cache-tag=gpui-check-windows
+    timeout-minutes: 60
+    steps: *check_steps
+
   doctests:
     if: inputs.linux
     name: Doctests
