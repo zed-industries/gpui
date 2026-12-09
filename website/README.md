@@ -6,7 +6,7 @@ This site is built with [Astro](https://astro.build).
 
 ## Running locally
 
-Run the commands below from `website/`.
+Use Node.js 22.23.4 or newer and run the commands below from `website/`.
 
 The list of contributors is fetched from the GitHub API at build time. Without a
 token you may hit GitHub's unauthenticated rate limit (the build still succeeds,

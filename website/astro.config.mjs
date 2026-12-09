@@ -1,3 +1,4 @@
+import { unified } from "@astrojs/markdown-remark";
 import react from "@astrojs/react";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, passthroughImageService } from "astro/config";
@@ -30,15 +31,14 @@ export default defineConfig({
     plugins: [tailwindcss()],
   },
   markdown: {
-    // Disable Astro's built-in Shiki highlighting in favor of rehype-pretty-code,
-    // matching the original Next.js setup. GitHub Flavored Markdown (tables, etc.)
-    // is enabled by default.
     syntaxHighlight: false,
-    remarkPlugins: [remarkGpuiDocs],
-    rehypePlugins: [
-      rehypeSlug,
-      rehypeHeadingPermalinks,
-      [rehypePrettyCode, rehypePrettyCodeOptions],
-    ],
+    processor: unified({
+      remarkPlugins: [remarkGpuiDocs],
+      rehypePlugins: [
+        rehypeSlug,
+        rehypeHeadingPermalinks,
+        [rehypePrettyCode, rehypePrettyCodeOptions],
+      ],
+    }),
   },
 });
