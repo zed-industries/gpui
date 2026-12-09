@@ -167,3 +167,49 @@ test("builds the keyboard search dialog and a search index for book chapters", a
       .length,
   );
 });
+
+test("shares one social card with page-specific metadata across the docs", async () => {
+  const dist = new URL("../dist/", import.meta.url);
+  const docs = await readdir(new URL("docs/", dist), { recursive: true });
+  const paths = [
+    "index.html",
+    "community/index.html",
+    ...docs
+      .filter((path) => path.endsWith("index.html"))
+      .map((path) => `docs/${path}`),
+  ];
+  const image = "https://gpui.rs/og.png";
+  const png = await readFile(new URL("og.png", dist));
+  assert.deepEqual(
+    [png.readUInt32BE(16), png.readUInt32BE(20)],
+    [1200, 630],
+    "the published image matches the advertised dimensions",
+  );
+
+  for (const path of paths) {
+    const html = await readFile(new URL(path, dist), "utf8");
+    if (/<meta[^>]+http-equiv="refresh"/i.test(html)) continue;
+    const head = html.split("</head>", 1)[0];
+    const meta = new Map(
+      Array.from(
+        head.matchAll(/<meta (?:name|property)="([^"]+)" content="([^"]*)"/g),
+        ([, name, content]) => [name, content],
+      ),
+    );
+    const title = head.match(/<title>(.*?)<\/title>/)?.[1];
+    const description = meta.get("description");
+    assert.ok(title && description, `${path} has a title and description`);
+    assert.equal(meta.get("og:title"), title, path);
+    assert.equal(meta.get("og:description"), description, path);
+    assert.equal(
+      meta.get("og:url"),
+      `https://gpui.rs/${path.replace(/index\.html$/, "")}`,
+      path,
+    );
+    assert.equal(meta.get("og:image"), image, path);
+    assert.equal(meta.get("og:image:width"), "1200", path);
+    assert.equal(meta.get("og:image:height"), "630", path);
+    assert.equal(meta.get("twitter:card"), "summary_large_image", path);
+    assert.equal(meta.get("twitter:image"), image, path);
+  }
+});

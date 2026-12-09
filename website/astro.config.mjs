@@ -16,6 +16,7 @@ const rehypePrettyCodeOptions = {
 
 // https://astro.build/config
 export default defineConfig({
+  site: "https://gpui.rs",
   devToolbar: { enabled: false },
   redirects: {
     "/get-started/": { status: 301, destination: "/docs/" },

@@ -59,6 +59,12 @@ indexes the rendered docs during `pnpm build`. The dev server serves the most
 recently built index, so run `pnpm build` again after changing docs content
 to see those changes in local search results.
 
+## Social card
+
+Edit `design/social-card.html` and capture it in a browser at 1200 × 630 CSS
+pixels and 1× device scale, after the fonts load. Save the PNG to
+`public/og.png`. The shared layout uses it for the homepage and docs.
+
 ## Publishing
 
 [Build and deploy GPUI website](../.github/workflows/deploy_docs.yml) checks
