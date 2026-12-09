@@ -68,7 +68,9 @@ const layoutCss = `.card {
       <span class="inline-block max-w-full">GPUI will feel familiar.</span>
     </h2>
   </ContentWidth>
-  <ul class="mt-10 space-y-8 sm:mt-12">
+  <ul
+    class="mt-10 space-y-8 sm:mt-12 [&::selection]:bg-transparent [&>li::selection]:bg-transparent"
+  >
     <li>
       <ContentWidth class="space-y-2">
         <Eyebrow>Views</Eyebrow>
