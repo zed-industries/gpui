@@ -1195,9 +1195,10 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
+                let (keystroke, altgr_text) = {
                     let code = event.detail.into();
-                    let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
+                    let (mut keystroke, altgr_text) =
+                        keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
@@ -1241,13 +1242,14 @@ impl X11Client {
                         }
                         state.compose_state = Some(compose_state);
                     }
-                    keystroke
+                    let altgr_text = altgr_text && keystroke.key_char.is_some();
+                    (keystroke, altgr_text)
                 };
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
                     is_held: false,
-                    prefer_character_input: false,
+                    prefer_character_input: altgr_text,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -1260,7 +1262,7 @@ impl X11Client {
 
                 let keystroke = {
                     let code = event.detail.into();
-                    let keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
+                    let (keystroke, _) = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
 
                     if keysym.is_modifier_key() {
@@ -1571,11 +1573,9 @@ impl X11Client {
         match event {
             Event::KeyPress(event) | Event::KeyRelease(event) => {
                 let mut state = self.0.borrow_mut();
-                state.pre_key_char_down = Some(keystroke_from_xkb(
-                    &state.xkb,
-                    state.modifiers,
-                    event.detail.into(),
-                ));
+                let (keystroke, _) =
+                    keystroke_from_xkb(&state.xkb, state.modifiers, event.detail.into());
+                state.pre_key_char_down = Some(keystroke);
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = event.event;
@@ -3043,7 +3043,7 @@ mod tests {
 
         // Simulate pressing Shift+9 (which should produce "(").
         let key_event_state = xkb_state_for_key_event(&server_state, xproto::KeyButMask::SHIFT);
-        let keystroke = keystroke_from_xkb(
+        let (keystroke, _) = keystroke_from_xkb(
             &key_event_state,
             modifiers_from_state(xproto::KeyButMask::SHIFT),
             keycode,
@@ -3186,6 +3186,71 @@ mod tests {
         );
         // Assert the latched level 3 still produces the ellipsis character.
         assert_eq!(key_event_state.key_get_utf8(keycode), "\u{2026}");
+    }
+
+    #[test]
+    fn german_level_three_text_survives_control() {
+        let keymap = test_keymap("de");
+        let server_state = xkbc::State::new(&keymap);
+        for (name, text, shift) in [
+            ("AD01", "@", xproto::KeyButMask::default()),
+            ("AE07", "{", xproto::KeyButMask::default()),
+            ("AD08", "ı", xproto::KeyButMask::SHIFT),
+        ] {
+            let keycode = keymap.key_by_name(name).unwrap();
+            for held in [xproto::KeyButMask::default(), xproto::KeyButMask::CONTROL] {
+                let mask = held | shift | xproto::KeyButMask::MOD5;
+                let state = xkb_state_for_key_event(&server_state, mask);
+                assert!(crate::linux::altgr_from_xkb(&state));
+                let (keystroke, altgr_text) =
+                    keystroke_from_xkb(&state, modifiers_from_state(mask), keycode);
+                assert!(altgr_text);
+                assert!(!keystroke.modifiers.alt);
+                assert_eq!(keystroke.key_char.as_deref(), Some(text));
+            }
+            for mask in [xproto::KeyButMask::MOD1, xproto::KeyButMask::CONTROL] {
+                let state = xkb_state_for_key_event(&server_state, mask);
+                assert!(!crate::linux::altgr_from_xkb(&state));
+            }
+        }
+        let mask = xproto::KeyButMask::CONTROL | xproto::KeyButMask::MOD5;
+        let state = xkb_state_for_key_event(&server_state, mask);
+        let space = keymap.key_by_name("SPCE").unwrap();
+        let (keystroke, altgr_text) = keystroke_from_xkb(&state, modifiers_from_state(mask), space);
+        assert!(!altgr_text);
+        assert_eq!(keystroke.key_char, None);
+    }
+
+    #[test]
+    fn uk_altgr_selects_pipe_even_though_shift_also_types_it() {
+        let keymap = test_keymap("gb");
+        let server_state = xkbc::State::new(&keymap);
+        let keycode = keymap.key_by_name("LSGT").unwrap();
+        let mask = xproto::KeyButMask::MOD5 | xproto::KeyButMask::CONTROL;
+        let state = xkb_state_for_key_event(&server_state, mask);
+        let (keystroke, altgr_text) =
+            keystroke_from_xkb(&state, modifiers_from_state(mask), keycode);
+        assert!(altgr_text);
+        assert_eq!(keystroke.key_char.as_deref(), Some("|"));
+    }
+
+    #[test]
+    fn us_international_altgr_leaves_basic_text_unchanged() {
+        let keymap = test_keymap_with_variant("us", "intl");
+        let server_state = xkbc::State::new(&keymap);
+        let mask = xproto::KeyButMask::CONTROL | xproto::KeyButMask::MOD5;
+        for (name, mask, text) in [
+            ("AB05", mask, None),
+            ("KP1", mask | xproto::KeyButMask::MOD2, Some("1")),
+        ] {
+            let state = xkb_state_for_key_event(&server_state, mask);
+            assert!(crate::linux::altgr_from_xkb(&state));
+            let keycode = keymap.key_by_name(name).unwrap();
+            let (keystroke, altgr_text) =
+                keystroke_from_xkb(&state, modifiers_from_state(mask), keycode);
+            assert!(!altgr_text);
+            assert_eq!(keystroke.key_char.as_deref(), text);
+        }
     }
 
     // https://github.com/zed-industries/zed/pull/31193
