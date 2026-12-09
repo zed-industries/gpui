@@ -9,12 +9,14 @@ interface Props {
 const { src, title } = Astro.props;
 ---
 
-<gpui-demo-frame class="relative block min-h-72 flex-1 lg:min-h-[28rem]">
+<gpui-demo-frame
+  class="relative isolate block min-h-72 flex-1 lg:min-h-[28rem]"
+>
   <details class="absolute inset-0">
     <Button
       as="summary"
       variant="primary"
-      class="absolute top-1/2 left-1/2 -translate-1/2 cursor-pointer in-open:top-3 in-open:right-3 in-open:left-auto in-open:translate-none in-open:z-10 in-open:size-8 in-open:min-h-0! in-open:bg-neutral-100 in-open:bg-none! in-open:p-0! in-open:text-neutral-600! in-open:shadow-none! in-open:inset-shadow-none! in-open:hover:bg-neutral-200! in-open:hover:text-neutral-950! dark:in-open:bg-neutral-900 dark:in-open:text-neutral-400! dark:in-open:hover:bg-neutral-800! dark:in-open:hover:text-white!"
+      class="absolute top-1/2 left-1/2 z-10 -translate-1/2 cursor-pointer in-open:top-3 in-open:right-3 in-open:left-auto in-open:translate-none in-open:size-8 in-open:min-h-0! in-open:bg-neutral-100 in-open:bg-none! in-open:p-0! in-open:text-neutral-600! in-open:shadow-none! in-open:inset-shadow-none! in-open:hover:bg-neutral-200! in-open:hover:text-neutral-950! dark:in-open:bg-neutral-900 dark:in-open:text-neutral-400! dark:in-open:hover:bg-neutral-800! dark:in-open:hover:text-white!"
     >
       <span class="in-open:hidden">Run GPUI demo</span>
       <span class="hidden in-open:inline-flex">
@@ -48,7 +50,7 @@ const { src, title } = Astro.props;
       const mount = this.querySelector("[data-demo-mount]")!;
       const frame = this.querySelector("template")!;
 
-      details.ontoggle = () => {
+      const sync = () => {
         if (details.open) {
           if (!mount.firstChild) mount.append(frame.content.cloneNode(true));
         } else {
@@ -56,6 +58,8 @@ const { src, title } = Astro.props;
           mount.replaceChildren();
         }
       };
+      details.ontoggle = sync;
+      sync();
     }
   }
 

@@ -10,6 +10,7 @@ const platforms = [
     app: "Sonora",
     // https://sonorahq.org/
     screenshot: "/platforms/macos.webp",
+    screenshotHeight: 682,
   },
   {
     id: "windows",
@@ -18,6 +19,7 @@ const platforms = [
     app: "OpenLogi",
     // https://github.com/AprilNEA/OpenLogi/pull/93
     screenshot: "/platforms/windows.webp",
+    screenshotHeight: 780,
   },
   {
     id: "linux",
@@ -26,6 +28,7 @@ const platforms = [
     app: "GitComet",
     // https://gitcomet.dev/features/
     screenshot: "/platforms/linux.webp",
+    screenshotHeight: 619,
   },
   {
     id: "web",
@@ -34,6 +37,7 @@ const platforms = [
     app: "Delta",
     // Web illustration from https://delta.dev/
     screenshot: "/platforms/web.webp",
+    screenshotHeight: 653,
   },
 ] as const;
 
@@ -79,12 +83,16 @@ export default function Platforms() {
                 <PreviewCard.Popup className="w-96 max-w-[var(--available-width)] overflow-hidden rounded-lg border bg-white shadow-xl dark:bg-neutral-900">
                   {payload && (
                     <>
-                      <img
-                        src={payload.screenshot}
-                        alt=""
-                        decoding="async"
-                        className="aspect-video w-full bg-neutral-100 object-contain dark:bg-neutral-950"
-                      />
+                      <div className="bg-neutral-100 p-3 dark:bg-neutral-950">
+                        <img
+                          src={payload.screenshot}
+                          width={1100}
+                          height={payload.screenshotHeight}
+                          alt=""
+                          decoding="async"
+                          className="block h-auto w-full rounded-sm shadow-sm"
+                        />
+                      </div>
                       <div className="border-t px-3 py-2 text-sm">
                         <p>
                           {payload.app}{" "}

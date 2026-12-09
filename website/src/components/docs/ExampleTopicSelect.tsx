@@ -1,4 +1,5 @@
 import { Select } from "@base-ui/react/select";
+import { Check } from "lucide-react";
 import { useRef } from "react";
 
 interface Props {
@@ -63,8 +64,8 @@ export default function ExampleTopicSelect({ topics }: Props) {
                   className="grid cursor-default grid-cols-[minmax(0,1fr)_1rem] items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none data-highlighted:bg-neutral-200 dark:data-highlighted:bg-neutral-800"
                 >
                   <Select.ItemText>{label}</Select.ItemText>
-                  <Select.ItemIndicator className="text-center text-neutral-600 dark:text-neutral-400">
-                    <span aria-hidden="true">✓</span>
+                  <Select.ItemIndicator className="text-blue-600 dark:text-blue-400">
+                    <Check className="size-4" aria-hidden="true" />
                   </Select.ItemIndicator>
                 </Select.Item>
               ))}
