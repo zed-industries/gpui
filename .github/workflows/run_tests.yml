@@ -36,8 +36,6 @@ jobs:
       web: ${{ steps.classify.outputs.web }}
       ios: ${{ steps.classify.outputs.ios }}
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
@@ -60,8 +58,6 @@ jobs:
     runs-on: namespace-profile-4x8-ubuntu-2204
     timeout-minutes: 30
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - run: cargo fmt --all -- --check
@@ -99,8 +95,6 @@ jobs:
     runs-on: namespace-profile-4x8-ubuntu-2204
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
@@ -115,8 +109,6 @@ jobs:
     runs-on: namespace-profile-2x4-ubuntu-2404
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
@@ -135,8 +127,6 @@ jobs:
     runs-on: namespace-profile-16x32-ubuntu-2204
     timeout-minutes: 60
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-deps
@@ -159,8 +149,6 @@ jobs:
     runs-on: namespace-profile-8x16-ubuntu-2204
     timeout-minutes: 30
     steps:
-      - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
-        with: { egress-policy: audit }
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
