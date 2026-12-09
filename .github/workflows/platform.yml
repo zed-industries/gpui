@@ -2,6 +2,13 @@ name: GPUI platform qualification
 
 on:
   workflow_call:
+    # The caller selects the platforms a change can affect.
+    inputs:
+      linux: { type: boolean, required: true }
+      windows: { type: boolean, required: true }
+      metal: { type: boolean, required: true }
+      web: { type: boolean, required: true }
+      ios: { type: boolean, required: true }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -19,8 +26,11 @@ env:
 
 jobs:
   linux:
+    if: inputs.linux
     name: Linux ${{ matrix.backend }} window
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    # Jobs on one runner profile share a cache volume, and the job that
+    # finishes last replaces it. A cache tag gives this build its own volume.
+    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=gpui-smoke-${{ matrix.backend }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -57,6 +67,7 @@ jobs:
         run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
 
   windows:
+    if: inputs.windows
     name: Windows window
     runs-on: namespace-profile-16x32-windows-2022-gpui
     timeout-minutes: 45
@@ -94,8 +105,9 @@ jobs:
           }
 
   metal:
+    if: inputs.metal
     name: Headless Metal atlas uploads
-    runs-on: namespace-profile-mac-large
+    runs-on: namespace-profile-mac-large;overrides.cache-tag=gpui-metal
     timeout-minutes: 45
     env:
       BENCH_MEASUREMENT: wall-time
@@ -123,11 +135,12 @@ jobs:
         run: cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload -- --test
 
   wasm:
+    if: inputs.web
     name: Stable Wasm and threaded Chromium
-    runs-on: namespace-profile-8x16-ubuntu-2204
+    # Jobs on one runner profile share a cache volume, and the job that
+    # finishes last replaces it. A cache tag gives this build its own volume.
+    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-wasm
     timeout-minutes: 50
-    env:
-      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
         with: { egress-policy: audit }
@@ -136,6 +149,13 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with: *cache
+      # The gallery is its own workspace, so its build is outside ./target.
+      - name: Cache the gallery build and Trunk's tools
+        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        with:
+          path: |
+            crates/gpui_web/examples/hello_web/target
+            ~/.cache/trunk
       - name: Check single-threaded Wasm on the workspace toolchain
         run: |
           rustup target add wasm32-unknown-unknown
@@ -170,7 +190,7 @@ jobs:
           ./chrome-linux64/chrome --version
           echo "$tools" >> "$GITHUB_PATH"
           echo "CHROME_BINARY=$tools/chrome-linux64/chrome" >> "$GITHUB_ENV"
-      - name: Check atomic Wasm and run browser tests
+      - name: Build atomic Wasm and run browser tests
         run: bash .github/scripts/web-browser-smoke.sh
       - name: Upload browser diagnostics
         if: failure()
@@ -184,6 +204,7 @@ jobs:
             crates/gpui_web/examples/hello_web/target/canvas-fallback-test/*/input.png
 
   ios-simulator:
+    if: inputs.ios
     name: iOS simulator app and native text input
     runs-on: namespace-profile-mac-large-xcode26
     timeout-minutes: 45
