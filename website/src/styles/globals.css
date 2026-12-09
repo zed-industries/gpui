@@ -97,6 +97,13 @@
     );
   }
 
+  ::selection {
+    background-color: light-dark(
+      var(--color-neutral-300),
+      var(--color-neutral-700)
+    );
+  }
+
   html[data-theme="light"] {
     color-scheme: light;
   }
