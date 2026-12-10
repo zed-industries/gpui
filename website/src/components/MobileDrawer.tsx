@@ -92,7 +92,11 @@ export default function MobileDrawer({
         {!iconOnly && label}
         <svg
           viewBox="0 0 16 16"
-          className={iconOnly ? "size-5" : "size-4"}
+          className={
+            iconOnly
+              ? "size-5"
+              : "size-4 text-neutral-500 dark:text-neutral-400"
+          }
           fill="none"
           stroke="currentColor"
           strokeWidth="1.5"
