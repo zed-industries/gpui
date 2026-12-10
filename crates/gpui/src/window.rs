@@ -11,21 +11,21 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    Edges, Effect, Entity, EntityId, EventEmitter, ExternalDragPayload, FileDropEvent, FontId,
+    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -3695,6 +3695,24 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Whether the platform can start a native drag session from this window.
+    pub fn can_start_external_drag(&self) -> bool {
+        self.platform_window.can_start_external_drag()
+    }
+
+    /// Hand a file drag to the platform so the gesture continues into other
+    /// applications.
+    ///
+    /// Normally a drag started with [`InteractiveElement::on_drag`] is promoted
+    /// automatically once the pointer leaves the window. Call this when the
+    /// gesture is owned by the view instead, for example a native file drag
+    /// that begins on mouse-up. Returns `true` when the platform accepted the
+    /// drag; the view then receives [`FileDropEvent::Ended`] when the session
+    /// finishes.
+    pub fn start_external_drag(&mut self, payload: &ExternalDragPayload) -> bool {
+        self.platform_window.start_external_drag(payload)
     }
 
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
@@ -10368,6 +10386,33 @@ mod tests {
                 move |_, _, _| observed_file_drop_exit.set(observed_file_drop_exit.get() + 1)
             })
         }
+    }
+
+    #[gpui::test]
+    fn external_drag_can_start_from_the_source_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        cx.test_window(window.into())
+            .set_start_external_drag_result(true);
+
+        let payload = ExternalDragPayload::Files(FileDragPaths::new([
+            (PathBuf::from("/tmp/drag-file"), false),
+            (PathBuf::from("/tmp/drag-folder"), true),
+        ]));
+        let accepted = cx
+            .update_window(window.into(), |_, window, _| {
+                assert!(window.can_start_external_drag());
+                window.start_external_drag(&payload)
+            })
+            .unwrap();
+
+        assert!(accepted);
+        assert_eq!(
+            cx.test_window(window.into()).external_drag_files(),
+            vec![
+                (PathBuf::from("/tmp/drag-file"), false),
+                (PathBuf::from("/tmp/drag-folder"), true),
+            ]
+        );
     }
 
     impl Render for FileDragView {
