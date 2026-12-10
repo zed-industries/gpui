@@ -573,27 +573,15 @@ impl WindowsWindow {
             draw_coordinator,
             parent_hwnd,
         };
-        // A maximized window is created maximized, and hidden, on its display.
-        // Windows has no public call that maximizes an existing window without
-        // showing it. The restore bounds are set once the frame size is known.
+        let restore_bounds = restore_bounds(display, params.window_bounds.get_bounds());
+        // Created at its restore bounds, so it starts on its display. A maximized
+        // window is created maximized, and hidden, on that display. Windows has
+        // no public call that maximizes an existing window without showing it.
         let maximized = matches!(params.window_bounds, WindowBounds::Maximized(_));
-        let (dwstyle, x, y, width, height) = if maximized {
-            let display_bounds = display.physical_bounds();
-            (
-                dwstyle | WS_MAXIMIZE,
-                display_bounds.origin.x.0,
-                display_bounds.origin.y.0,
-                display_bounds.size.width.0,
-                display_bounds.size.height.0,
-            )
+        let dwstyle = if maximized {
+            dwstyle | WS_MAXIMIZE
         } else {
-            (
-                dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-            )
+            dwstyle
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -601,10 +589,10 @@ impl WindowsWindow {
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                x,
-                y,
-                width,
-                height,
+                restore_bounds.origin.x.0,
+                restore_bounds.origin.y.0,
+                restore_bounds.size.width.0,
+                restore_bounds.size.height.0,
                 parent_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -625,12 +613,10 @@ impl WindowsWindow {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd, hide_title_bar)?;
-        let mut placement = retrieve_window_placement(
-            hwnd,
-            display,
-            params.window_bounds.get_bounds(),
-            &this.state.border_offset,
-        )?;
+        // The window was created with the client size as its outer size. Now
+        // that the frame size is known, give it the outer rect.
+        let mut placement =
+            retrieve_window_placement(hwnd, restore_bounds, &this.state.border_offset)?;
         if params.show && !params.focus {
             placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
         }
@@ -1844,10 +1830,22 @@ fn calculate_client_rect(
     }
 }
 
+/// The client bounds a new window restores to, in device pixels.
+fn restore_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<DevicePixels> {
+    // the bounds may be not inside the display
+    let bounds = if display.check_given_bounds(requested) {
+        requested
+    } else {
+        display.default_bounds()
+    };
+    // `bounds` is expressed in logical pixels for `display`, so it is converted
+    // with that display's own scale factor, not the window's.
+    bounds.to_device_pixels(display.scale_factor())
+}
+
 fn retrieve_window_placement(
     hwnd: HWND,
-    display: WindowsDisplay,
-    initial_bounds: Bounds<Pixels>,
+    restore_bounds: Bounds<DevicePixels>,
     border_offset: &WindowBorderOffset,
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
@@ -1855,21 +1853,7 @@ fn retrieve_window_placement(
         ..Default::default()
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
-    // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
-        initial_bounds
-    } else {
-        display.default_bounds()
-    };
-    // `bounds` is expressed in logical pixels for `display`, so it must be converted
-    // to device pixels using that display's own scale factor. The window's current
-    // scale factor can't be used here: `CreateWindowExW` was called with
-    // `CW_USEDEFAULT`, so at this point the window may still be sitting on whichever
-    // monitor Windows picked by default, which can have a different DPI than `display`
-    // and would otherwise throw off the physical position (e.g. leaving the window
-    // partially off-screen when moved to a monitor with a different scale factor).
-    let bounds = bounds.to_device_pixels(display.scale_factor());
-    placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
+    placement.rcNormalPosition = calculate_window_rect(restore_bounds, border_offset);
     Ok(placement)
 }
 

@@ -262,8 +262,6 @@ impl Platform for IosPlatform {
         let window_bounds = options.window_bounds;
         let window = Box::new(IosWindow::new(handle, options, &self.0)?);
         window.register();
-        // The window opens maximized or fullscreen by applying that state right
-        // after it is created.
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),

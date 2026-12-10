@@ -437,8 +437,6 @@ impl Platform for WebPlatform {
             Ok(window) => {
                 self.window_lifecycle.set(WebWindowLifecycle::Open);
                 *self.active_window.borrow_mut() = Some(handle);
-                // The window opens maximized or fullscreen by applying that
-                // state right after it is created.
                 match window_bounds {
                     gpui::WindowBounds::Maximized(_) => window.zoom(),
                     gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),

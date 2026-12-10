@@ -777,8 +777,6 @@ impl Platform for MacPlatform {
             renderer_context,
             self.1,
         )?;
-        // The window opens maximized or fullscreen by applying that state right
-        // after it is created.
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
