@@ -53,7 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
-- gpui: `PlatformWindow::wants_render_damage`, `PlatformWindow::draw_with_damage` and `SceneDamage` let platform backends redraw and present only the region of a window that changed between frames.
+- gpui: `PlatformWindow::wants_render_damage`, `PlatformWindow::draw_with_damage` and `SceneDamage` let platform backends redraw and present only the region of a window that changed between frames. ([#334](https://github.com/zed-industries/gpui/pull/334))
 
 ### Changed
 
@@ -65,7 +65,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: The profiler and hang detector read the time from the app's scheduler clock instead of the system clock, so under `TestAppContext` they measure the deterministic test clock: work only takes time when the test advances the clock. ([#288](https://github.com/zed-industries/gpui/pull/288))
 - gpui: `paint_line` skips lines that lie entirely above or below the content mask and works out glyph paint state once per line instead of once per glyph, so text paints faster. A background appearance set while text is being painted, such as from an underline handler, may apply to that text only from the next frame. ([#309](https://github.com/zed-industries/gpui/pull/309))
 - gpui: Replaying cached views is faster: a layer without nested layers is re-inserted with the bounds recorded when it was painted instead of being rebuilt, and fewer copies are made of each primitive added to the scene. ([#310](https://github.com/zed-industries/gpui/pull/310))
-- gpui_platform_linux: On Wayland and X11, windows redraw and present only the region that changed since the last frame, and skip presenting frames where nothing changed, lowering GPU usage.
+- gpui_platform_linux: On Wayland and X11, windows redraw and present only the region that changed since the last frame, and skip presenting frames where nothing changed, lowering GPU usage. ([#334](https://github.com/zed-industries/gpui/pull/334))
 
 ### Fixed
 
