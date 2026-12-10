@@ -3,12 +3,16 @@ mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
+mod run_merge_policy;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+use run_merge_policy::{
+    RunMergePolicy, can_merge_runs_at, compute_run_merge_policy, is_printable_ascii_boundary,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +48,10 @@ use std::{
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FontId(pub usize);
+
+/// A four-byte OpenType, TrueType, or Apple AAT font table tag, such as `GSUB` or `morx`.
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
+pub struct FontTableTag(pub [u8; 4]);
 
 /// An opaque identifier for a specific font family.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
@@ -236,6 +244,8 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    /// Which printable-ASCII decoration boundaries can be dropped when coalescing font runs.
+    run_merge_policies: RwLock<FxHashMap<FontId, RunMergePolicy>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
@@ -259,6 +269,7 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
+            run_merge_policies: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
@@ -304,6 +315,7 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
+        self.run_merge_policies.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -366,7 +378,7 @@ impl TextSystem {
     /// background executor. Missing entries are still populated on demand by
     /// the normal shaping path.
     pub fn prewarm_fonts(&self, fonts: &[Font]) {
-        let mut font_ids = SmallVec::<[FontId; 8]>::new();
+        let mut font_ids = Vec::with_capacity(fonts.len());
         for font in fonts {
             let font_id = self.resolve_font(font);
             if !font_ids.contains(&font_id) {
@@ -374,6 +386,9 @@ impl TextSystem {
             }
         }
         self.platform_text_system.prewarm_fonts(&font_ids);
+        for &font_id in &font_ids {
+            self.run_merge_policy(font_id);
+        }
     }
 
     /// Get the bounding box for the given font and font size.
@@ -573,6 +588,29 @@ impl TextSystem {
     ) -> TextRenderingMode {
         self.platform_text_system
             .recommended_rendering_mode(font_id, font_size)
+    }
+
+    /// Classifies which printable ASCII decoration boundaries can be merged without altering any
+    /// glyph substitution (ligatures or contextual alternates).
+    fn run_merge_policy(&self, font_id: FontId) -> RunMergePolicy {
+        if let Some(policy) = self.run_merge_policies.read().get(&font_id) {
+            return policy.clone();
+        }
+        self.run_merge_policy_uncached(font_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_merge_policy_uncached(&self, font_id: FontId) -> RunMergePolicy {
+        // An upgradable read keeps concurrent cache hits for other fonts unblocked while
+        // serializing misses, so each font's tables are only analyzed once.
+        let policies = self.run_merge_policies.upgradable_read();
+        if let Some(policy) = policies.get(&font_id) {
+            return policy.clone();
+        }
+        let policy = compute_run_merge_policy(self.platform_text_system.as_ref(), font_id);
+        RwLockUpgradableReadGuard::upgrade(policies).insert(font_id, policy.clone());
+        policy
     }
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
@@ -834,7 +872,7 @@ impl WindowTextSystem {
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
-        let mut font_runs = self.font_runs_buffer.take();
+        let mut font_runs = FontRunBuilder::new(self);
 
         let mut lines = SmallVec::new();
         let max_wrap_lines = line_clamp;
@@ -873,17 +911,13 @@ impl WindowTextSystem {
                 };
 
                 let font_id = self.resolve_font(&run.font);
-                if let Some(font_run) = font_runs.last_mut()
-                    && font_id == font_run.font_id
-                    && !decoration_changed
-                {
-                    font_run.len += run_len_within_line;
-                } else {
-                    font_runs.push(FontRun {
-                        len: run_len_within_line,
-                        font_id,
-                    });
-                }
+                font_runs.push(
+                    &line_text,
+                    run_start - line_start,
+                    run_len_within_line,
+                    font_id,
+                    decoration_changed,
+                );
 
                 // Preserve the remainder of the run for the next line
                 run.len -= run_len_within_line;
@@ -896,7 +930,7 @@ impl WindowTextSystem {
             let layout = self.line_layout_cache.layout_wrapped_line(
                 &line_text,
                 font_size,
-                &font_runs,
+                font_runs.as_slice(),
                 wrap_width,
                 max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
             );
@@ -948,7 +982,7 @@ impl WindowTextSystem {
             process_line(text, 0, end);
         }
 
-        self.font_runs_buffer.set(font_runs);
+        self.font_runs_buffer.set(font_runs.finish());
 
         Ok(lines)
     }
@@ -972,7 +1006,7 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let font_runs = self.font_runs(runs);
+        let font_runs = self.font_runs(text.as_ref(), runs);
         let layout = self
             .line_layout_cache
             .layout_line(text, font_size, &font_runs, force_width);
@@ -980,18 +1014,19 @@ impl WindowTextSystem {
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, text: &str, runs: &[TextRun]) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
-        let mut font_runs = self.font_runs_buffer.take();
-        font_runs.clear();
+        let mut font_runs = FontRunBuilder::new(self);
 
+        let mut run_start = 0;
         for run in runs.iter() {
+            // Background changes count too: a ligature glyph spanning the boundary would be
+            // painted entirely with the first character's background.
             let decoration_changed = if let Some(last_run) = last_run
                 && last_run.color == run.color
                 && last_run.underline == run.underline
                 && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
+                && last_run.background_color == run.background_color
             {
                 false
             } else {
@@ -1000,20 +1035,11 @@ impl WindowTextSystem {
             };
 
             let font_id = self.resolve_font(&run.font);
-            if let Some(font_run) = font_runs.last_mut()
-                && font_id == font_run.font_id
-                && !decoration_changed
-            {
-                font_run.len += run.len;
-            } else {
-                font_runs.push(FontRun {
-                    len: run.len,
-                    font_id,
-                });
-            }
+            font_runs.push(text, run_start, run.len, font_id, decoration_changed);
+            run_start += run.len;
         }
 
-        font_runs
+        font_runs.finish()
     }
 
     /// Returns the shaped layout width of for the given character, in the given font and size.
@@ -1036,6 +1062,84 @@ impl WindowTextSystem {
     /// Returns the shaped layout width of an `em`.
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
+    }
+}
+
+struct FontRunBuilder<'a> {
+    text_system: &'a WindowTextSystem,
+    font_runs: Vec<FontRun>,
+    last_policy: Option<(FontId, RunMergePolicy)>,
+}
+
+impl<'a> FontRunBuilder<'a> {
+    fn new(text_system: &'a WindowTextSystem) -> Self {
+        let mut font_runs = text_system.font_runs_buffer.take();
+        font_runs.clear();
+        Self {
+            text_system,
+            font_runs,
+            last_policy: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.font_runs.clear();
+    }
+
+    fn as_slice(&self) -> &[FontRun] {
+        &self.font_runs
+    }
+
+    fn push(
+        &mut self,
+        text: &str,
+        run_start: usize,
+        run_len: usize,
+        font_id: FontId,
+        decoration_changed: bool,
+    ) {
+        if let Some(font_run) = self.font_runs.last_mut()
+            && font_run.font_id == font_id
+            && (!decoration_changed
+                || Self::can_merge_decoration_boundary(
+                    self.text_system,
+                    &mut self.last_policy,
+                    text,
+                    run_start,
+                    font_id,
+                ))
+        {
+            font_run.len += run_len;
+        } else {
+            self.font_runs.push(FontRun {
+                len: run_len,
+                font_id,
+            });
+        }
+    }
+
+    fn can_merge_decoration_boundary(
+        text_system: &WindowTextSystem,
+        last_policy: &mut Option<(FontId, RunMergePolicy)>,
+        text: &str,
+        offset: usize,
+        font_id: FontId,
+    ) -> bool {
+        if !is_printable_ascii_boundary(text, offset) {
+            return false;
+        }
+        let policy = match last_policy {
+            Some((last_font_id, policy)) if *last_font_id == font_id => policy,
+            slot => {
+                let policy = text_system.text_system.run_merge_policy(font_id);
+                &slot.insert((font_id, policy)).1
+            }
+        };
+        can_merge_runs_at(text, offset, policy)
+    }
+
+    fn finish(self) -> Vec<FontRun> {
+        self.font_runs
     }
 }
 
@@ -1415,7 +1519,7 @@ pub fn font_name_with_fallbacks_shared<'a>(
 #[cfg(test)]
 pub(crate) mod font_resolution_tests {
     use super::*;
-    use crate::{NoopTextSystem, point, size};
+    use crate::{NoopTextSystem, RecordingTextSystem, point, size};
 
     #[test]
     fn caches_resolved_font_fallbacks() {
@@ -1560,6 +1664,89 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn coalesces_runs_and_caches_policy_across_font_sizes_and_windows() {
+        let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        let text = "a->b c";
+        let runs: Vec<TextRun> = text
+            .chars()
+            .enumerate()
+            .map(|(index, ch)| TextRun {
+                len: ch.len_utf8(),
+                font: font("Lilex"),
+                color: crate::hsla(index as f32 / 10., 1., 0.5, 1.),
+                ..TextRun::default()
+            })
+            .collect();
+
+        let platform = Arc::new(RecordingTextSystem::default().with_font_data(lilex));
+        let text_system = Arc::new(TextSystem::new(platform.clone()));
+        let window_text_system = WindowTextSystem::new(text_system.clone());
+
+        // `a | -` merges, `- | >` stays split (arrow ligature), `> | b | ' ' | c` merges.
+        window_text_system.layout_line(text, px(14.), &runs, None);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        let queries_after_first = platform.font_table_queries();
+        assert!(queries_after_first > 0);
+
+        // Changing font size or using `shape_text` reuses the cached policy without re-reading tables.
+        window_text_system
+            .shape_text(text.into(), px(22.), &runs, None, None)
+            .unwrap();
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        assert_eq!(platform.font_table_queries(), queries_after_first);
+
+        // A second window sharing the TextSystem also reuses the shared policy cache.
+        let second_window = WindowTextSystem::new(text_system.clone());
+        second_window.layout_line(text, px(18.), &runs, None);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        assert_eq!(platform.font_table_queries(), queries_after_first);
+
+        // Adding fonts invalidates both the shared and per-window policy caches.
+        text_system.add_fonts(Vec::new()).unwrap();
+        window_text_system.layout_line(text, px(14.), &runs, None);
+        assert!(platform.font_table_queries() > queries_after_first);
+    }
+
+    #[test]
+    fn background_color_changes_split_font_runs_only_at_interacting_pairs() {
+        let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        let platform = Arc::new(RecordingTextSystem::default().with_font_data(lilex));
+        let text_system = Arc::new(TextSystem::new(platform.clone()));
+        let window_text_system = WindowTextSystem::new(text_system);
+        let background_runs = |lens: &[(usize, Option<Hsla>)]| {
+            lens.iter()
+                .map(|&(len, background_color)| TextRun {
+                    len,
+                    font: font("Lilex"),
+                    color: crate::black(),
+                    background_color,
+                    ..TextRun::default()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // `- | >` can form the arrow ligature, so the background change there splits, while
+        // `> | b` cannot interact and merges.
+        let text = "a->b";
+        let runs = background_runs(&[(2, None), (1, Some(crate::red())), (1, None)]);
+        window_text_system.layout_line(text, px(14.), &runs, None);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
+        let wrapped = window_text_system
+            .shape_text(text.into(), px(14.), &runs, None, None)
+            .unwrap();
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
+        assert_eq!(wrapped[0].decoration_runs.len(), 3);
+
+        // Without font tables (`RunMergePolicy::None`) a background change always splits.
+        let no_tables_platform = Arc::new(RecordingTextSystem::default());
+        let no_tables_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(no_tables_platform.clone())));
+        let runs = background_runs(&[(2, None), (3, Some(crate::red()))]);
+        no_tables_system.layout_line("hello", px(14.), &runs, None);
+        assert_eq!(no_tables_platform.last_font_run_lengths(), vec![2, 3]);
     }
 }
 
