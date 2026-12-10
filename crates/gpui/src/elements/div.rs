@@ -23,8 +23,8 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollEvent, ScrollSource, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -42,6 +42,7 @@ use std::{
 };
 
 use super::ImageCacheProvider;
+use super::scroll_physics::{SmoothScrollState, drive_smooth_scroll};
 
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -2236,6 +2237,7 @@ pub struct Interactivity {
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    pub(crate) smooth_scroll: Option<Rc<RefCell<SmoothScrollState>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
@@ -2363,6 +2365,7 @@ impl Interactivity {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+                    self.smooth_scroll = Some(scroll_handle_state.smooth_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
                     && let Some(element_state) = element_state.as_mut()
@@ -2377,6 +2380,14 @@ impl Interactivity {
                         element_state
                             .ongoing_scroll
                             .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                            .clone(),
+                    );
+                    self.smooth_scroll = Some(
+                        element_state
+                            .smooth_scroll
+                            .get_or_insert_with(|| {
+                                Rc::new(RefCell::new(SmoothScrollState::default()))
+                            })
                             .clone(),
                     );
                 }
@@ -2542,7 +2553,7 @@ impl Interactivity {
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Point<Pixels> {
         fn round_to_two_decimals(pixels: Pixels) -> Pixels {
             const ROUNDING_FACTOR: f32 = 100.0;
@@ -2588,15 +2599,29 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
-            // Clamp scroll offset in case scroll max is smaller now (e.g., if children
-            // were removed or the bounds became larger).
+            // Keep a running smooth scroll animation within the scrollable
+            // range, and clamp scroll offset in case scroll max is smaller now
+            // (e.g., if children were removed or the bounds became larger).
+            let now = cx.background_executor().now();
+            if let Some(smooth_scroll) = self.smooth_scroll.as_ref() {
+                smooth_scroll.borrow_mut().set_max_offset(now, scroll_max);
+            }
             let mut scroll_offset = scroll_offset.borrow_mut();
+            let previous_offset = *scroll_offset;
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
+            }
+
+            // If the offset had to move, the animation can no longer make
+            // progress along its curve; stop it rather than fight the clamp.
+            if *scroll_offset != previous_offset
+                && let Some(smooth_scroll) = self.smooth_scroll.as_ref()
+            {
+                smooth_scroll.borrow_mut().cancel();
             }
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
@@ -3454,6 +3479,7 @@ impl Interactivity {
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let ongoing_scroll = self.ongoing_scroll.clone();
+            let smooth_scroll = self.smooth_scroll.clone();
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
@@ -3462,8 +3488,7 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
+                    let old_scroll_offset = *scroll_offset.borrow();
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis
@@ -3500,9 +3525,40 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+
+                    // Discrete wheel events animate. Precise deltas (trackpads) and touch
+                    // pans are already continuous, so they scroll directly.
+                    let smooth = !event.delta.precise()
+                        && event.source == ScrollSource::Pointer
+                        && !cx.reduce_motion();
+                    if smooth && let Some(smooth_scroll) = &smooth_scroll {
+                        let now = cx.background_executor().now();
+                        smooth_scroll.borrow_mut().update(
+                            now,
+                            point(delta_x, delta_y),
+                            old_scroll_offset,
+                        );
+                        let offset = scroll_offset.clone();
+                        drive_smooth_scroll(
+                            smooth_scroll.clone(),
+                            current_view,
+                            window,
+                            move |position, _, _| {
+                                *offset.borrow_mut() = position;
+                            },
+                        );
+                        return;
+                    }
+
+                    if let Some(smooth_scroll) = &smooth_scroll {
+                        smooth_scroll.borrow_mut().cancel();
+                    }
+
+                    let mut scroll_offset = scroll_offset.borrow_mut();
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
+                        drop(scroll_offset);
                         cx.notify(current_view);
                     }
                 }
@@ -3746,6 +3802,7 @@ pub struct InteractiveElementState {
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    smooth_scroll: Option<Rc<RefCell<SmoothScrollState>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
@@ -4349,6 +4406,7 @@ impl ScrollAnchor {
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
@@ -4474,6 +4532,8 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
+        // A programmatic scroll wins over a running smooth scroll animation.
+        state.smooth_scroll.borrow_mut().cancel();
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
@@ -4527,6 +4587,8 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        // A programmatic scroll wins over a running smooth scroll animation.
+        state.smooth_scroll.borrow_mut().cancel();
         *state.offset.borrow_mut() = position;
     }
 
@@ -4571,10 +4633,40 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
-        Keystroke, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId, canvas,
-        util::FluentBuilder as _,
+        Keystroke, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
+        VisualTestContext, canvas, util::FluentBuilder as _,
     };
-    use std::{cell::Cell, rc::Weak};
+    use std::{cell::Cell, rc::Weak, time::Duration};
+
+    struct ScrollTestView {
+        handle: ScrollHandle,
+    }
+
+    impl Render for ScrollTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("scroll-test")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().w_full().h(px(1000.))),
+            )
+        }
+    }
+
+    fn draw_scroll_test_view(cx: &mut VisualTestContext) -> ScrollHandle {
+        let handle = ScrollHandle::new();
+        let view = cx.new(|_| ScrollTestView {
+            handle: handle.clone(),
+        });
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(100.)),
+            move |_, _| view.into_any_element(),
+        );
+        handle
+    }
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
@@ -5053,6 +5145,123 @@ mod tests {
         handle.scroll_to_active_item();
 
         assert_eq!(handle.offset().y, px(-25.));
+    }
+
+    #[gpui::test]
+    fn wheel_scroll_is_smoothed_over_time(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = draw_scroll_test_view(cx);
+        let line_height = cx.update(|window, _| window.line_height());
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            ..Default::default()
+        });
+
+        // Discrete wheel events animate instead of jumping to the destination.
+        assert_eq!(scroll_handle.offset().y, px(0.));
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        let after_first_frame = scroll_handle.offset().y;
+        assert!(after_first_frame < px(0.));
+        assert!(after_first_frame > -2. * line_height);
+
+        // Drive the animation to completion.
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+        }
+        assert_eq!(scroll_handle.offset().y, -2. * line_height);
+
+        // Once finished, no more frames are requested.
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+
+    #[gpui::test]
+    fn repeated_wheel_events_extend_the_smooth_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = draw_scroll_test_view(cx);
+        let line_height = cx.update(|window, _| window.line_height());
+
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+        }
+
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+        }
+        assert_eq!(scroll_handle.offset().y, -2. * line_height);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_applies_wheel_scroll_immediately(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let scroll_handle = draw_scroll_test_view(cx);
+        let line_height = cx.update(|window, _| window.line_height());
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            ..Default::default()
+        });
+
+        assert_eq!(scroll_handle.offset().y, -2. * line_height);
+    }
+
+    #[gpui::test]
+    fn precise_scroll_deltas_apply_immediately(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = draw_scroll_test_view(cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+            ..Default::default()
+        });
+
+        assert_eq!(scroll_handle.offset().y, px(-30.));
+    }
+
+    #[gpui::test]
+    fn setting_the_offset_cancels_the_smooth_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = draw_scroll_test_view(cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            ..Default::default()
+        });
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        assert!(scroll_handle.offset().y < px(0.));
+
+        scroll_handle.set_offset(Point::default());
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        assert_eq!(scroll_handle.offset(), Point::default());
     }
 
     #[test]
