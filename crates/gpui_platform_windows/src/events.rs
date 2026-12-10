@@ -931,27 +931,27 @@ impl WindowsWindowInner {
             .set_scale_factor(new_scale_factor);
 
         if is_maximized {
-            // For a maximized window Windows suggests its current rect. Moving there
-            // is a no-op, and Windows' correction to the new DPI's maximized rect is
-            // dropped when the client rect doesn't change, as with a hidden title
-            // bar. Asking for the work area is a real move, so Windows lays the
-            // window out maximized at the new DPI.
+            // For a maximized window, Windows suggests its current rect, which has the old
+            // DPI's frame. Windows doesn't reliably fix that up: it skips the move when the
+            // requested rect equals the current one and the client rect doesn't change, as
+            // with a hidden title bar, and it only substitutes the maximized rect for
+            // windows with a maximize box. So ask for the maximized rect at the new DPI:
+            // the work area, overhung on every side by the frame.
             let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
             let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
             monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
                 let work_area = monitor_info.rcWork;
-                let width = work_area.right - work_area.left;
-                let height = work_area.bottom - work_area.top;
+                let (frame, _, _, _) = self.state.border_offset.sides();
 
                 unsafe {
                     SetWindowPos(
                         handle,
                         None,
-                        work_area.left,
-                        work_area.top,
-                        width,
-                        height,
+                        work_area.left - frame,
+                        work_area.top - frame,
+                        work_area.right - work_area.left + 2 * frame,
+                        work_area.bottom - work_area.top + 2 * frame,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     )
                     .context("unable to set maximized window position after dpi has changed")
