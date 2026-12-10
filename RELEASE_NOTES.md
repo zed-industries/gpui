@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `Window::start_external_drag` and `Window::can_start_external_drag` expose the existing platform hooks, so a view can start a native file drag without waiting for the pointer to leave its window. ([#332](https://github.com/zed-industries/gpui/pull/332))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 
 ### Changed
