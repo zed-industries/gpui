@@ -128,8 +128,31 @@ jobs:
     steps:
       - *checkout
       - *setup
+      # DEBUG (do not merge): restart the sccache server with debug logging.
+      - name: Enable sccache debug log
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'sccache.log'
+          "SCCACHE_LOG=debug" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_ERROR_LOG=$log" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $env:RUSTC_WRAPPER --stop-server
+          exit 0
       - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
       - *cache_stats
+      - name: Hash proc-macro DLLs and native static libs
+        if: always()
+        shell: pwsh
+        run: |
+          Get-ChildItem target/release/build -Recurse -Include *.dll,psm_s.lib |
+            Where-Object { $_.Name -notlike 'build_script_*' } |
+            ForEach-Object { "{0} {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.Substring(0,16), $_.Name } |
+            Sort-Object { $_.Split(' ')[1] }
+      - name: Upload sccache debug log
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sccache-debug-windows-clippy
+          path: ${{ runner.temp }}/sccache.log
 
   # Every other build here enables `test-support` (through dev-dependencies or
   # `--all-features`), so only this one sees the crates as applications build
