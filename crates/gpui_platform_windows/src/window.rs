@@ -379,13 +379,19 @@ impl WindowsWindowInner {
             .detach();
     }
 
-    /// Shows a window that hasn't been shown yet. It was created in its final
-    /// state, so this only makes it visible.
     fn show_initially(&self) {
-        if let Some(show) = self.state.pending_show.take() {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, show);
-            }
+        let Some(show) = self.state.pending_show.take() else {
+            return;
+        };
+        if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
+            request_frame(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+            self.state.callbacks.request_frame.set(Some(request_frame));
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, show);
         }
     }
 
@@ -631,22 +637,7 @@ impl WindowsWindow {
             // Queue the task so that window operations are queued behind the show.
             let window = this.clone();
             this.executor
-                .spawn(async move {
-                    let Some(mut request_frame) = window.state.callbacks.request_frame.take()
-                    else {
-                        return;
-                    };
-                    request_frame(RequestFrameOptions {
-                        require_presentation: true,
-                        ..Default::default()
-                    });
-                    window
-                        .state
-                        .callbacks
-                        .request_frame
-                        .set(Some(request_frame));
-                    window.show_initially();
-                })
+                .spawn(async move { window.show_initially() })
                 .detach();
         }
 
