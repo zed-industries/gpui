@@ -598,7 +598,41 @@ impl WindowsWindow {
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
-            unsafe { SetWindowPlacement(hwnd, &placement)? };
+            let rect = placement.rcNormalPosition;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            }
+            .context("failed to size hidden window")?;
+            this.state.initial_placement.set(Some(WindowOpenStatus {
+                placement,
+                state: WindowOpenState::Windowed,
+            }));
+
+            // Show the window only once its first frame is presented.
+            // Queue the task so that window operations are queued behind the show.
+            let window = this.clone();
+            this.executor
+                .spawn(async move {
+                    let Some(mut request_frame) = window.state.callbacks.request_frame.take()
+                    else {
+                        return;
+                    };
+                    request_frame(RequestFrameOptions {
+                        require_presentation: true,
+                        ..Default::default()
+                    });
+                    window.state.callbacks.request_frame.set(Some(request_frame));
+                    window.set_window_placement().log_err();
+                })
+                .detach();
         } else {
             this.state.initial_placement.set(Some(WindowOpenStatus {
                 placement,
@@ -636,6 +670,7 @@ impl Drop for WindowsWindow {
         // the GPUI window is gone.
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
+        self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         // clone this `Rc` to prevent early release of the pointer
@@ -968,7 +1003,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn minimize(&self) {
-        unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
+        let hwnd = self.inner.hwnd;
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+            })
+            .detach();
     }
 
     fn zoom(&self) {
