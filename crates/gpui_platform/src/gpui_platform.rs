@@ -62,6 +62,7 @@ pub fn web_init() {
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {
         target_os = "ios" => gpui_platform_ios::current_platform(headless),
+        target_os = "android" => gpui_platform_android::current_platform(headless),
         target_os = "macos" => Rc::new(gpui_platform_macos::MacPlatform::new(headless)),
         target_os = "windows" => Rc::new(
             gpui_platform_windows::WindowsPlatform::new(headless)

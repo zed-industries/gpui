@@ -129,7 +129,14 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let font_system = FontSystem::new();
+        #[allow(unused_mut)]
+        let mut font_system = FontSystem::new();
+        // fontdb's `load_system_fonts` has no Android arm, so load the system
+        // font directories explicitly.
+        #[cfg(target_os = "android")]
+        for dir in ["/system/fonts", "/product/fonts"] {
+            font_system.db_mut().load_fonts_dir(dir);
+        }
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,

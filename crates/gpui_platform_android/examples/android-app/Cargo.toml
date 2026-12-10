@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "gpui_android_example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Android smoke application for GPUI (cdylib loaded by NativeActivity)"
+
+[lib]
+name = "gpui_android_example"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui = { path = "../../../gpui", default-features = false }
+gpui_platform = { path = "../../../gpui_platform", default-features = false }
+gpui_platform_android = { path = "../.." }
