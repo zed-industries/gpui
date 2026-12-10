@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `Element::on_file_drop_ended` listens for `FileDropEvent::Ended`, so a drag source can clean up when a native drag session finishes. ([#331](https://github.com/zed-industries/gpui/pull/331))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 
 ### Changed

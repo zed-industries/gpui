@@ -349,6 +349,26 @@ impl Interactivity {
             }));
     }
 
+    /// Bind the given callback to [`FileDropEvent::Ended`], which the platform
+    /// reports to the window that started a native drag session.
+    ///
+    /// Unlike [`Self::on_file_drop_exit`] this does not require the pointer to
+    /// be over the element, so a drag source learns that its outbound drag is
+    /// over even when the drop happened in another application.
+    ///
+    /// The imperative API equivalent to [`InteractiveElement::on_file_drop_ended`].
+    pub fn on_file_drop_ended(
+        &mut self,
+        listener: impl Fn(&FileDropEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.file_drop_exit_listeners
+            .push(Box::new(move |event, phase, _hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble && matches!(event, FileDropEvent::Ended) {
+                    (listener)(event, window, cx);
+                }
+            }));
+    }
+
     /// Bind the given callback to the mouse drag event of the given type. Note that this
     /// will be called for all move events, inside or outside of this element, as long as the
     /// drag was started with this element under the mouse. Useful for implementing draggable
@@ -1058,6 +1078,15 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&FileDropEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_file_drop_exit(listener);
+        self
+    }
+
+    /// The fluent API equivalent to [`InteractiveElement::on_file_drop_ended`].
+    fn on_file_drop_ended(
+        mut self,
+        listener: impl Fn(&FileDropEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_file_drop_ended(listener);
         self
     }
 

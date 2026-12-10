@@ -10370,6 +10370,34 @@ mod tests {
         }
     }
 
+    struct FileDropEndedView(Rc<Cell<usize>>);
+
+    impl Render for FileDropEndedView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().on_file_drop_ended({
+                let observed_file_drop_ended = self.0.clone();
+                move |_, _, _| observed_file_drop_ended.set(observed_file_drop_ended.get() + 1)
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn file_drop_ended_reaches_the_source_window(cx: &mut TestAppContext) {
+        let observed_file_drop_ended = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let observed_file_drop_ended = observed_file_drop_ended.clone();
+            move |_, _| FileDropEndedView(observed_file_drop_ended)
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_file_drop_ended.get(), 1);
+    }
+
     impl Render for FileDragView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
