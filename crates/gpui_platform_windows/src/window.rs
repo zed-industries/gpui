@@ -633,8 +633,8 @@ impl WindowsWindow {
         this.state.pending_show.set(Some(show));
 
         if params.show {
-            // Show the window only once its first frame is presented.
-            // Queue the task so that window operations are queued behind the show.
+            // Presenting the first frame and `ShowWindow` both need `App` to be
+            // free, so show the window once the caller has returned.
             let window = this.clone();
             this.executor
                 .spawn(async move { window.show_initially() })
@@ -1004,6 +1004,12 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn minimize(&self) {
+        if self.state.pending_show.get().is_some() {
+            // Minimizing a hidden window shows it, and its first show would
+            // then restore it, so minimize it when it is first shown.
+            self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
+            return;
+        }
         let hwnd = self.inner.hwnd;
         self.inner
             .executor
