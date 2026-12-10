@@ -14,7 +14,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::PCWSTR,
+    core::{Owned, PCWSTR, w},
 };
 
 #[cfg(feature = "d3d11")]
@@ -107,6 +107,7 @@ impl WindowsWindowInner {
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
+            WM_THEMECHANGED => self.handle_theme_changed_msg(),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
@@ -914,6 +915,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.window_theme.take();
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
@@ -1044,40 +1046,84 @@ impl WindowsWindowInner {
             return drag_area;
         }
 
-        let dpi = unsafe { GetDpiForWindow(handle) };
-        // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
-        // We need to calculate the frame thickness ourselves and do the hit test manually.
-        let frame_y = get_frame_thicknessx(dpi);
-        let frame_x = get_frame_thicknessy(dpi);
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        if self.is_resizable
-            && !self.state.is_maximized()
-            && 0 <= cursor_point.y
-            && cursor_point.y <= frame_y
-        {
-            // x-axis actually goes from -frame_x to 0
-            return Some(if cursor_point.x <= 0 {
-                HTTOPLEFT
-            } else {
-                let mut rect = Default::default();
-                unsafe { GetWindowRect(handle, &mut rect) }.log_err();
-                // right and bottom bounds of RECT are exclusive, thus `-1`
-                let right = rect.right - rect.left - 1;
-                // the bounds include the padding frames, so accommodate for both of them
-                if right - 2 * frame_x <= cursor_point.x {
-                    HTTOPRIGHT
-                } else {
-                    HTTOP
-                }
-            } as _);
+        if !self.is_resizable || self.state.is_maximized() {
+            return drag_area;
         }
 
-        drag_area
+        // With a custom title bar, ask the system theme where the resize border is
+        // over the top of the window, so it matches windows with a system title bar.
+        let edge = self.hit_test_caption_resize(handle, lparam);
+        let is_button =
+            drag_area.is_some_and(|hit| matches!(hit as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON));
+        match edge {
+            Some(HTTOP | HTTOPLEFT | HTTOPRIGHT) => edge.map(|hit| hit as _),
+            Some(HTLEFT | HTRIGHT) if !is_button => edge.map(|hit| hit as _),
+            _ => drag_area,
+        }
+    }
+
+    fn handle_theme_changed_msg(&self) -> Option<isize> {
+        self.state.window_theme.take();
+        None
+    }
+
+    fn hit_test_caption_resize(&self, handle: HWND, lparam: LPARAM) -> Option<u32> {
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(handle, &mut window) }.log_err()?;
+        let width = window.right - window.left;
+        let point = POINT {
+            x: i32::from(lparam.signed_loword()) - window.left,
+            y: i32::from(lparam.signed_hiword()) - window.top,
+        };
+        let mut theme = self.state.window_theme.borrow_mut();
+        let theme = theme.get_or_insert_with(|| unsafe {
+            Owned::new(OpenThemeDataForDpi(
+                Some(handle),
+                w!("WINDOW"),
+                GetDpiForWindow(handle),
+            ))
+        });
+        if !theme.is_invalid() {
+            let caption = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: self.state.border_offset.caption_height(),
+            };
+            let hit = unsafe {
+                HitTestThemeBackground(
+                    **theme,
+                    None,
+                    WP_CAPTIONSIZINGTEMPLATE.0,
+                    FS_ACTIVE.0,
+                    HIT_TEST_BACKGROUND_OPTIONS(
+                        HTTB_SIZINGTEMPLATE.0
+                            | HTTB_RESIZINGBORDER_LEFT.0
+                            | HTTB_RESIZINGBORDER_TOP.0
+                            | HTTB_RESIZINGBORDER_RIGHT.0,
+                    ),
+                    &caption,
+                    None,
+                    point,
+                )
+            };
+            if let Ok(hit) = hit {
+                return Some(hit.into());
+            }
+        }
+        // Without a theme, the top edge is as thick as the side frames, and
+        // its corners are where it meets them.
+        let (frame, _, _, _) = self.state.border_offset.sides();
+        if !(0..frame).contains(&point.y) {
+            return None;
+        }
+        Some(if point.x < frame {
+            HTTOPLEFT
+        } else if point.x >= width - frame {
+            HTTOPRIGHT
+        } else {
+            HTTOP
+        })
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -1887,22 +1933,6 @@ pub(crate) fn current_modifiers() -> Modifiers {
 pub(crate) fn current_capslock() -> Capslock {
     let on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 } > 0;
     Capslock { on }
-}
-
-// there is some additional non-visible space when talking about window
-// borders on Windows:
-// - SM_CXSIZEFRAME: The resize handle.
-// - SM_CXPADDEDBORDER: Additional border space that isn't part of the resize handle.
-pub(crate) fn get_frame_thicknessx(dpi: u32) -> i32 {
-    let resize_frame_thickness = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
-    let padding_thickness = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
-    resize_frame_thickness + padding_thickness
-}
-
-fn get_frame_thicknessy(dpi: u32) -> i32 {
-    let resize_frame_thickness = unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) };
-    let padding_thickness = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
-    resize_frame_thickness + padding_thickness
 }
 
 fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Option<isize> {

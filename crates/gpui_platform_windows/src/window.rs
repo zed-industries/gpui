@@ -52,6 +52,7 @@ pub struct WindowsWindowState {
     pub min_size: Option<Size<Pixels>>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
+    pub window_theme: RefCell<Option<Owned<HTHEME>>>,
     pub appearance: Cell<WindowAppearance>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
     pub scale_factor: Cell<f32>,
@@ -175,6 +176,7 @@ impl WindowsWindowState {
             logical_size: Cell::new(logical_size),
             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
             border_offset,
+            window_theme: RefCell::new(None),
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
@@ -1587,6 +1589,7 @@ pub(crate) struct WindowBorderOffset {
     /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
     pub(crate) left_offset: Cell<i32>,
     pub(crate) top_offset: Cell<i32>,
+    caption_height: Cell<i32>,
 }
 
 impl WindowBorderOffset {
@@ -1604,6 +1607,7 @@ impl WindowBorderOffset {
         this.top_offset.set(top);
         this.width_offset.set(frame.right - frame.left);
         this.height_offset.set(top + frame.bottom);
+        this.caption_height.set(-frame.top);
         Ok(this)
     }
 
@@ -1616,11 +1620,16 @@ impl WindowBorderOffset {
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
         self.height_offset.set(new.height_offset.get());
+        self.caption_height.set(new.caption_height.get());
         Ok(())
     }
 
+    pub(crate) fn caption_height(&self) -> i32 {
+        self.caption_height.get()
+    }
+
     /// Frame thickness on the left, top, right and bottom, in device pixels.
-    fn sides(&self) -> (i32, i32, i32, i32) {
+    pub(crate) fn sides(&self) -> (i32, i32, i32, i32) {
         let (width, height) = (self.width_offset.get(), self.height_offset.get());
         let left = self.left_offset.get().clamp(0, width.max(0));
         let top = self.top_offset.get().clamp(0, height.max(0));
@@ -1922,6 +1931,7 @@ mod tests {
             height_offset: Cell::new(height),
             left_offset: Cell::new(left),
             top_offset: Cell::new(top),
+            caption_height: Cell::new(top),
         }
     }
 
