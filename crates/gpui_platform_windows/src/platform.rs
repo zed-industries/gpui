@@ -470,9 +470,11 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
 
-        std::thread::Builder::new()
-            .name("VSyncProvider".to_owned())
-            .spawn(move || {
+        self.background_executor
+            .scheduler_executor()
+            .dedicated()
+            .name("VSyncProvider")
+            .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
@@ -516,7 +518,7 @@ impl WindowsPlatform {
                     }
                 }
             })
-            .unwrap();
+            .detach();
     }
 }
 

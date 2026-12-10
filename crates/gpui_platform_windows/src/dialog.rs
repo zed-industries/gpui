@@ -94,6 +94,7 @@ pub(crate) fn show_dialog<T: Send + 'static>(
         return receiver;
     }
     let hwnd = owner.as_ref().map(|owner| SafeHwnd::from(owner.hwnd));
+    let scheduler_executor = executor.scheduler_executor();
     executor
         .spawn(async move {
             // Let Windows manage enabling and activating the owner. Overlapping
@@ -110,11 +111,12 @@ pub(crate) fn show_dialog<T: Send + 'static>(
                 return;
             }
             let (result_sender, mut result_receiver) = oneshot::channel();
-            let thread = std::thread::Builder::new()
-                .name("windows-native-dialog".into())
+            scheduler_executor
+                .dedicated()
+                .name("windows-native-dialog")
                 .spawn({
                     let cancellation = cancellation.clone();
-                    move || {
+                    move |_| async move {
                         let result = (|| {
                             let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
                             let _timer = CancellationTimer::new(cancellation.clone())?;
@@ -129,12 +131,8 @@ pub(crate) fn show_dialog<T: Send + 'static>(
                         })();
                         result_sender.send(result).ok();
                     }
-                });
-            if let Err(error) = thread {
-                drop(serialization);
-                sender.send(Err(error.into())).ok();
-                return;
-            }
+                })
+                .detach();
             let result = match select(&mut result_receiver, sender.cancellation()).await {
                 Either::Left((result, _)) => result,
                 Either::Right(((), _)) => {
