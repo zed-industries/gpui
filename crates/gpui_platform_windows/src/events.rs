@@ -931,7 +931,11 @@ impl WindowsWindowInner {
             .set_scale_factor(new_scale_factor);
 
         if is_maximized {
-            // Get the monitor and its work area at the new DPI
+            // For a maximized window Windows suggests its current rect. Moving there
+            // is a no-op, and Windows' correction to the new DPI's maximized rect is
+            // dropped when the client rect doesn't change, as with a hidden title
+            // bar. Asking for the work area is a real move, so Windows lays the
+            // window out maximized at the new DPI.
             let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
             let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
             monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -940,8 +944,6 @@ impl WindowsWindowInner {
                 let width = work_area.right - work_area.left;
                 let height = work_area.bottom - work_area.top;
 
-                // Update the window size to match the new monitor work area
-                // This will trigger WM_SIZE which will handle the size change
                 unsafe {
                     SetWindowPos(
                         handle,
@@ -955,20 +957,11 @@ impl WindowsWindowInner {
                     .context("unable to set maximized window position after dpi has changed")
                     .log_err();
                 }
-
-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
-                // so we manually update the size to ensure proper rendering
-                let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
             }
         } else {
-            // For non-maximized windows, use the suggested RECT from the system
             let rect = unsafe { &*(lparam.0 as *const RECT) };
             let width = rect.right - rect.left;
             let height = rect.bottom - rect.top;
-            // this will emit `WM_SIZE` and `WM_MOVE` right here
-            // even before this function returns
-            // the new size is handled in `WM_SIZE`
             unsafe {
                 SetWindowPos(
                     handle,
@@ -983,6 +976,13 @@ impl WindowsWindowInner {
                 .log_err();
             }
         }
+
+        // `WM_SIZE` only arrives if the client area's size in device pixels changed,
+        // but its logical size has changed with the scale either way.
+        let mut client = RECT::default();
+        unsafe { GetClientRect(handle, &mut client) }.log_err();
+        let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
+        self.handle_size_change(device_size, new_scale_factor, true);
 
         Some(0)
     }
