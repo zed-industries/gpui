@@ -1005,8 +1005,6 @@ impl PlatformWindow for WindowsWindow {
 
     fn minimize(&self) {
         if self.state.pending_show.get().is_some() {
-            // Minimizing a hidden window shows it, and its first show would
-            // then restore it, so minimize it when it is first shown.
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
