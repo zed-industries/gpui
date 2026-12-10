@@ -396,7 +396,7 @@ pub(crate) struct WaylandClientState {
     pub modifiers: Modifiers,
     pub capslock: Capslock,
     axis_source: AxisSource,
-    pub mouse_location: Option<Point<Pixels>>,
+    mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -569,6 +569,13 @@ impl WaylandClientState {
             return;
         };
         activation.activate(startup_activation_token, surface);
+    }
+
+    pub fn mouse_position_in(&self, window: &WaylandWindowStatePtr) -> Option<Point<Pixels>> {
+        self.mouse_focused_window
+            .as_ref()
+            .filter(|focused| focused.ptr_eq(window))
+            .and(self.mouse_location)
     }
 }
 

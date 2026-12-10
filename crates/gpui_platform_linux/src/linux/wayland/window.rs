@@ -43,6 +43,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
+    point,
     popup::PopupOptions,
     px, size,
 };
@@ -836,6 +837,10 @@ impl Drop for WaylandWindow {
 }
 
 impl WaylandWindow {
+    // Returned by `mouse_position` when this window lacks pointer focus.
+    // -2^23 sits well past scrolled content while staying exact in `f32`.
+    const POINTER_OUTSIDE_WINDOW: Point<Pixels> = point(px(-8_388_608.0), px(-8_388_608.0));
+
     fn borrow(&self) -> Ref<'_, WaylandWindowState> {
         self.0.state.borrow()
     }
@@ -1871,12 +1876,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
-            .mouse_location
-            .unwrap_or_default()
+        let client = self.borrow().client.get_client();
+        let position = client.borrow().mouse_position_in(&self.0);
+        position.unwrap_or(Self::POINTER_OUTSIDE_WINDOW)
     }
 
     fn modifiers(&self) -> Modifiers {
