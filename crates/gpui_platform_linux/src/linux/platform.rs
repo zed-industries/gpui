@@ -799,7 +799,16 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.connection.borrow().open_window(handle, options)
+        let window_bounds = options.window_bounds;
+        let window = self.connection.borrow().open_window(handle, options)?;
+        // The window opens maximized or fullscreen by applying that state right
+        // after it is created.
+        match window_bounds {
+            gpui::WindowBounds::Maximized(_) => window.zoom(),
+            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            gpui::WindowBounds::Windowed(_) => {}
+        }
+        Ok(window)
     }
 
     fn open_url(&self, url: &str) {

@@ -385,9 +385,21 @@ impl WindowsWindowInner {
         };
         match open_status.state {
             WindowOpenState::Maximized => unsafe {
-                SetWindowPlacement(self.hwnd, &open_status.placement)
+                let placement = WINDOWPLACEMENT {
+                    showCmd: SW_SHOWMAXIMIZED.0 as u32,
+                    ..open_status.placement
+                };
+                SetWindowPlacement(self.hwnd, &placement)
                     .context("failed to set window placement")?;
-                ShowWindowAsync(self.hwnd, SW_MAXIMIZE).ok()?;
+            },
+            // Already made fullscreen while hidden, so only show it.
+            WindowOpenState::Fullscreen if self.state.is_fullscreen() => unsafe {
+                let show = if open_status.placement.showCmd == SW_SHOWNOACTIVATE.0 as u32 {
+                    SW_SHOWNA
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(self.hwnd, show);
             },
             WindowOpenState::Fullscreen => {
                 unsafe {
@@ -561,16 +573,38 @@ impl WindowsWindow {
             draw_coordinator,
             parent_hwnd,
         };
+        // A maximized window is created maximized, and hidden, on its display.
+        // Windows has no public call that maximizes an existing window without
+        // showing it. The restore bounds are set once the frame size is known.
+        let maximized = matches!(params.window_bounds, WindowBounds::Maximized(_));
+        let (dwstyle, x, y, width, height) = if maximized {
+            let display_bounds = display.physical_bounds();
+            (
+                dwstyle | WS_MAXIMIZE,
+                display_bounds.origin.x.0,
+                display_bounds.origin.y.0,
+                display_bounds.size.width.0,
+                display_bounds.size.height.0,
+            )
+        } else {
+            (
+                dwstyle,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+            )
+        };
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
+                width,
+                height,
                 parent_hwnd,
                 None,
                 Some(hinstance.into()),
@@ -590,15 +624,29 @@ impl WindowsWindow {
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
         }
-        this.state.border_offset.update(hwnd)?;
-        let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
-        if params.show {
-            let mut placement = placement;
-            if !params.focus {
-                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-            }
-            let rect = placement.rcNormalPosition;
+        this.state.border_offset.update(hwnd, hide_title_bar)?;
+        let mut placement = retrieve_window_placement(
+            hwnd,
+            display,
+            params.window_bounds.get_bounds(),
+            &this.state.border_offset,
+        )?;
+        if params.show && !params.focus {
+            placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+        }
+        // Put the hidden window in the state it opens in, so its first frame is
+        // laid out at its final size.
+        let rect = placement.rcNormalPosition;
+        if maximized {
+            // Sets the restore bounds. `SW_HIDE` keeps the window hidden and
+            // maximized.
+            let restore = WINDOWPLACEMENT {
+                showCmd: SW_HIDE.0 as u32,
+                ..placement
+            };
+            unsafe { SetWindowPlacement(hwnd, &restore) }
+                .context("failed to set restore bounds of hidden window")?;
+        } else {
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -611,11 +659,21 @@ impl WindowsWindow {
                 )
             }
             .context("failed to size hidden window")?;
-            this.state.initial_placement.set(Some(WindowOpenStatus {
-                placement,
-                state: WindowOpenState::Windowed,
-            }));
+        }
+        let state = match params.window_bounds {
+            WindowBounds::Windowed(_) => WindowOpenState::Windowed,
+            WindowBounds::Maximized(_) => WindowOpenState::Maximized,
+            WindowBounds::Fullscreen(_) => {
+                // Runs before the first show below, while the window is hidden.
+                this.toggle_fullscreen();
+                WindowOpenState::Fullscreen
+            }
+        };
+        this.state
+            .initial_placement
+            .set(Some(WindowOpenStatus { placement, state }));
 
+        if params.show {
             // Show the window only once its first frame is presented.
             // Queue the task so that window operations are queued behind the show.
             let window = this.clone();
@@ -629,15 +687,14 @@ impl WindowsWindow {
                         require_presentation: true,
                         ..Default::default()
                     });
-                    window.state.callbacks.request_frame.set(Some(request_frame));
+                    window
+                        .state
+                        .callbacks
+                        .request_frame
+                        .set(Some(request_frame));
                     window.set_window_placement().log_err();
                 })
                 .detach();
-        } else {
-            this.state.initial_placement.set(Some(WindowOpenStatus {
-                placement,
-                state: WindowOpenState::Windowed,
-            }));
         }
 
         Ok(Self { inner: this })
@@ -1581,7 +1638,16 @@ pub(crate) struct WindowBorderOffset {
 }
 
 impl WindowBorderOffset {
-    pub(crate) fn update(&self, hwnd: HWND) -> anyhow::Result<()> {
+    /// Measures the frame from the window's current geometry. A maximized
+    /// window without a system title bar gets extra frame at the top (see
+    /// `handle_calc_client_size`), which is left out so the offsets always
+    /// describe the restored window.
+    pub(crate) fn update(&self, hwnd: HWND, hide_title_bar: bool) -> anyhow::Result<()> {
+        let maximized_top = if hide_title_bar && unsafe { IsZoomed(hwnd).as_bool() } {
+            get_frame_thicknessx(unsafe { GetDpiForWindow(hwnd) })
+        } else {
+            0
+        };
         let window_rect = unsafe {
             let mut rect = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rect)?;
@@ -1594,12 +1660,16 @@ impl WindowBorderOffset {
         };
         self.width_offset
             .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
-        self.height_offset
-            .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+        self.height_offset.set(
+            (window_rect.bottom - window_rect.top)
+                - (client_rect.bottom - client_rect.top)
+                - maximized_top,
+        );
         let mut client_origin = POINT::default();
         if unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool() {
             self.left_offset.set(client_origin.x - window_rect.left);
-            self.top_offset.set(client_origin.y - window_rect.top);
+            self.top_offset
+                .set(client_origin.y - window_rect.top - maximized_top);
         } else {
             self.left_offset.set(self.width_offset.get() / 2);
             self.top_offset.set(self.height_offset.get() / 2);
