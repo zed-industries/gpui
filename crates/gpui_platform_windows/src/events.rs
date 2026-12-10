@@ -799,18 +799,23 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
+        if !self.hide_title_bar || self.state.is_fullscreen() {
             return None;
         }
 
         unsafe {
-            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-            let saved_top = (*params).rgrc[0].top;
+            let rect = if wparam.0 == 0 {
+                lparam.0 as *mut RECT
+            } else {
+                &raw mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0]
+            };
+            let saved = *rect;
             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            (*params).rgrc[0].top = saved_top;
+            // No frame at the top. A maximized window extends past the monitor
+            // by its frame on every side, so keep that much at the top.
+            (*rect).top = saved.top;
             if self.state.is_maximized() {
-                let dpi = GetDpiForWindow(handle);
-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
+                (*rect).top += (*rect).left - saved.left;
             }
             Some(result.0 as isize)
         }
@@ -916,7 +921,7 @@ impl WindowsWindowInner {
         self.state.scale_factor.set(new_scale_factor);
         self.state
             .border_offset
-            .update(handle, self.hide_title_bar)
+            .update(handle, new_dpi as u32, self.hide_title_bar)
             .log_err();
 
         self.state
@@ -1264,7 +1269,11 @@ impl WindowsWindowInner {
             self.state.click_state.system_update(wparam.0);
             self.state
                 .border_offset
-                .update(handle, self.hide_title_bar)
+                .update(
+                    handle,
+                    unsafe { GetDpiForWindow(handle) },
+                    self.hide_title_bar,
+                )
                 .log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
