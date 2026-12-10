@@ -492,6 +492,7 @@ mod tests {
                 is_minimizable: true,
                 focus: false,
                 show: false,
+                window_background: WindowBackgroundAppearance::Opaque,
                 display_id: None,
                 window_min_size: None,
                 app_id: None,
