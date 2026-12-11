@@ -44,9 +44,10 @@ calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee
 # fails but eglGetError reports EGL_SUCCESS, which some drivers do. Not upstream.
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 
-# Windows with the `screen-capture` feature: fixes monitor names in the screen
-# capture source list. Upstream fixed this in windows-capture 2.x
-# (NiiightmareXD/windows-capture#148), but scap still depends on 1.x.
+# Windows with the `screen-capture` feature, GPUI 0.3.0 and earlier only: fixes
+# monitor names in the screen capture source list. Upstream fixed this in
+# windows-capture 2.x (NiiightmareXD/windows-capture#148), but scap still depends
+# on 1.x. Later GPUI versions don't include screen capture.
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
 
 # Web with the `multithreaded` feature, GPUI 0.3.0 and earlier only: silences
