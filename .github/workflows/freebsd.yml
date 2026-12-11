@@ -1,0 +1,55 @@
+name: FreeBSD
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/scripts/linux-window-smoke.sh'
+      - '.github/workflows/freebsd.yml'
+  merge_group:
+  push:
+    branches: [import/gpui, 'v[0-9]+.[0-9]+.x']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD 15.1 amd64 (headless, X11 and Wayland)
+    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=gpui-smoke-freebsd
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '15.1'
+          cpu: 16
+          mem: 24576
+          copyback: false
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: ${{ hashFiles('rust-toolchain.toml') }}
+          prepare: |
+            set -eu
+            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri pkgconf rustup-init sway vulkan-loader wayland xorg-vfbserver
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            "$HOME/.cargo/bin/cargo" --version
+          run: |
+            set -eu
+            export PATH="$HOME/.cargo/bin:$PATH"
+            export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+            freebsd-version -ku
+            cargo build --locked -p gpui_platform --no-default-features
+            cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
+            bash .github/scripts/linux-window-smoke.sh x11
+            cargo test --locked -p gpui_platform_linux --no-default-features --features wayland --lib
+            bash .github/scripts/linux-window-smoke.sh wayland
