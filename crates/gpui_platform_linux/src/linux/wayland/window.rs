@@ -1619,7 +1619,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        if self.is_blocked() && !matches!(input, PlatformInput::MouseCancel(_)) {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();

@@ -205,6 +205,36 @@ impl InputEvent for MouseUpEvent {
 
 impl MouseEvent for MouseUpEvent {}
 
+/// A mouse press ended without a release, like `pointercancel` on the web.
+///
+/// The platform sends this when it takes an ongoing press away from the
+/// window, for example when another window captures the mouse. No
+/// [`MouseUpEvent`] follows for the canceled press. Listeners should end the
+/// press as they would on mouse up, clearing pressed styles, pending clicks and
+/// drags, but without completing a click or drop.
+///
+/// It is dispatched like other mouse events, and also releases any pointer
+/// capture taken with [`Window::capture_pointer`](crate::Window::capture_pointer)
+/// and stops the active drag.
+#[derive(Clone, Debug, Default)]
+pub struct MouseCancelEvent {
+    /// The last known position of the mouse on the window.
+    pub position: Point<Pixels>,
+
+    /// The modifiers that were held down when the press was canceled.
+    pub modifiers: Modifiers,
+}
+
+impl Sealed for MouseCancelEvent {}
+
+impl InputEvent for MouseCancelEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::MouseCancel(self)
+    }
+}
+
+impl MouseEvent for MouseCancelEvent {}
+
 impl MouseUpEvent {
     /// Returns true if this mouse up event should focus the element.
     pub fn is_focusing(&self) -> bool {
@@ -820,6 +850,8 @@ pub enum PlatformInput {
     MouseDown(MouseDownEvent),
     /// The mouse was released.
     MouseUp(MouseUpEvent),
+    /// A mouse press ended without a release.
+    MouseCancel(MouseCancelEvent),
     /// Mouse pressure.
     MousePressure(MousePressureEvent),
     /// The mouse was moved.
@@ -851,6 +883,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged { .. } => None,
             PlatformInput::MouseDown(event) => Some(event),
             PlatformInput::MouseUp(event) => Some(event),
+            PlatformInput::MouseCancel(event) => Some(event),
             PlatformInput::MouseMove(event) => Some(event),
             PlatformInput::MousePressure(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
@@ -871,6 +904,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged(event) => Some(event),
             PlatformInput::MouseDown(_) => None,
             PlatformInput::MouseUp(_) => None,
+            PlatformInput::MouseCancel(_) => None,
             PlatformInput::MouseMove(_) => None,
             PlatformInput::MousePressure(_) => None,
             PlatformInput::MouseExited(_) => None,
@@ -893,6 +927,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged(_) => "modifiers_changed",
             PlatformInput::MouseDown(_) => "mouse_down",
             PlatformInput::MouseUp(_) => "mouse_up",
+            PlatformInput::MouseCancel(_) => "mouse_cancel",
             PlatformInput::MousePressure(_) => "mouse_pressure",
             PlatformInput::MouseMove(_) => "mouse_move",
             PlatformInput::MouseExited(_) => "mouse_exited",

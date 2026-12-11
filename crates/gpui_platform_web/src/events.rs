@@ -4,9 +4,9 @@ use std::rc::Rc;
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
-    TouchPhase, point, px,
+    MouseButton, MouseCancelEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchEvent, TouchId, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
@@ -465,8 +465,18 @@ impl WebWindowInner {
                     predicted_position: None,
                     force: None,
                 }));
-            } else {
-                this.pressed_button.set(None);
+            } else if this.pressed_button.take().is_some() {
+                let position = pointer_position_in_element(&event);
+                let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+                {
+                    let mut current_state = this.state.borrow_mut();
+                    current_state.mouse_position = position;
+                    current_state.modifiers = modifiers;
+                }
+                this.dispatch_input(PlatformInput::MouseCancel(MouseCancelEvent {
+                    position,
+                    modifiers,
+                }));
             }
         })
     }

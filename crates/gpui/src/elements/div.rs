@@ -21,7 +21,7 @@ use crate::{
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseButton, MouseCancelEvent, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
     Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
     TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
@@ -249,6 +249,22 @@ impl Interactivity {
         self.mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    (listener)(event, window, cx)
+                }
+            }));
+    }
+
+    /// Bind the given callback to the mouse cancel event, during the bubble phase.
+    /// The imperative API equivalent to [`InteractiveElement::on_mouse_cancel`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_mouse_cancel(
+        &mut self,
+        listener: impl Fn(&MouseCancelEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.mouse_cancel_listeners
+            .push(Box::new(move |event, phase, _hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble {
                     (listener)(event, window, cx)
                 }
             }));
@@ -968,6 +984,18 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().capture_any_mouse_up(listener);
+        self
+    }
+
+    /// Bind the given callback to the mouse cancel event, during the bubble phase.
+    /// The fluent API equivalent to [`Interactivity::on_mouse_cancel`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_mouse_cancel(
+        mut self,
+        listener: impl Fn(&MouseCancelEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_mouse_cancel(listener);
         self
     }
 
@@ -1773,6 +1801,8 @@ pub(crate) type MouseDownListener =
     Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 pub(crate) type MouseUpListener =
     Box<dyn Fn(&MouseUpEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
+pub(crate) type MouseCancelListener =
+    Box<dyn Fn(&MouseCancelEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 pub(crate) type MousePressureListener =
     Box<dyn Fn(&MousePressureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 pub(crate) type MouseMoveListener =
@@ -2264,6 +2294,7 @@ pub struct Interactivity {
     pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
     pub(crate) mouse_down_listeners: Vec<MouseDownListener>,
     pub(crate) mouse_up_listeners: Vec<MouseUpListener>,
+    pub(crate) mouse_cancel_listeners: Vec<MouseCancelListener>,
     pub(crate) mouse_pressure_listeners: Vec<MousePressureListener>,
     pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
     pub(crate) mouse_exit_listeners: Vec<MouseExitListener>,
@@ -2530,6 +2561,7 @@ impl Interactivity {
             || self.group_hover_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
+            || !self.mouse_cancel_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
             || !self.mouse_down_listeners.is_empty()
             || !self.mouse_move_listeners.is_empty()
@@ -2924,6 +2956,13 @@ impl Interactivity {
             })
         }
 
+        for listener in self.mouse_cancel_listeners.drain(..) {
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &MouseCancelEvent, phase, window, cx| {
+                listener(event, phase, &hitbox, window, cx);
+            })
+        }
+
         for listener in self.mouse_pressure_listeners.drain(..) {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &MousePressureEvent, phase, window, cx| {
@@ -3212,6 +3251,17 @@ impl Interactivity {
                 }
 
                 window.on_mouse_event({
+                    let pending_mouse_down = pending_mouse_down.clone();
+                    move |_: &MouseCancelEvent, phase, window, _cx| {
+                        if phase == DispatchPhase::Capture
+                            && pending_mouse_down.borrow_mut().take().is_some()
+                        {
+                            window.refresh();
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
                     let mut captured_mouse_down = None;
                     let hitbox = hitbox.clone();
                     move |event: &MouseUpEvent, phase, window, cx| match phase {
@@ -3373,6 +3423,15 @@ impl Interactivity {
 
             {
                 let active_state = active_state.clone();
+                window.on_mouse_event({
+                    let active_state = active_state.clone();
+                    move |_: &MouseCancelEvent, phase, window, _cx| {
+                        if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
+                            *active_state.borrow_mut() = ElementClickedState::default();
+                            window.refresh();
+                        }
+                    }
+                });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
                         *active_state.borrow_mut() = ElementClickedState::default();

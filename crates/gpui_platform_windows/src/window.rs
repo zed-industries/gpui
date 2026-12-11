@@ -97,6 +97,7 @@ pub struct WindowsWindowState {
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pub(crate) pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pub(crate) releasing_mouse_capture: Cell<bool>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -207,6 +208,7 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
+            releasing_mouse_capture: Cell::new(false),
         })
     }
 
