@@ -6,11 +6,15 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight, GlyphId,
-    LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem,
-    WindowTextSystem, font, px,
+    FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight,
+    GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    mem,
+    sync::{Arc, Mutex},
+};
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 const IBM_PLEX: &[u8] =
@@ -367,6 +371,235 @@ fn separators_take_no_space_in_shaped_lines() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// cosmic-text shapes neighboring spans whose family, stretch, style, weight and features match
+/// as one, whatever their other attributes, so ligatures form across runs on Linux.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn ligatures_break_between_font_runs() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|&(font_id, len)| FontRun { font_id, len })
+            .collect();
+        glyph_ids(&text_system.layout_line(text, px(16.), &runs))
+    };
+
+    let greater_than = glyphs(">", &[(lilex, 1)]);
+    let [greater_than] = greater_than[..] else {
+        anyhow::bail!("> shaped to {greater_than:?}");
+    };
+    assert_ne!(
+        glyphs(">>>", &[(lilex, 3)]),
+        [greater_than; 3],
+        ">>> in one run"
+    );
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
+        [greater_than; 3]
+    );
+    let ligature = glyphs(">>", &[(lilex, 2)]);
+    assert_ne!(ligature, [greater_than; 2], ">> in one run");
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 2), (lilex, 1)]),
+        [&ligature[..], &[greater_than]].concat()
+    );
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 1), (lilex, 2)]),
+        [&[greater_than], &ligature[..]].concat()
+    );
+
+    for fallbacks in [Vec::new(), vec!["IBM Plex Sans".into()]] {
+        let same_font = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
+            ..font("Lilex")
+        })?;
+        assert_ne!(lilex, same_font);
+        assert_eq!(
+            glyphs(">>>", &[(lilex, 1), (same_font, 1), (lilex, 1)]),
+            [greater_than; 3],
+            "runs of distinct font ids for the same font"
+        );
+    }
+
+    let ibm_plex = text_system.font_id(&font("IBM Plex Sans"))?;
+    assert_eq!(
+        glyphs(">>", &[(lilex, 1), (ibm_plex, 0), (lilex, 1)]),
+        [greater_than; 2],
+        "an empty run between two runs of one font"
+    );
+    Ok(())
+}
+
+/// cosmic-text shapes neighboring spans whose family, stretch, style, weight and features match
+/// as one, whatever their other attributes, so ligatures form across runs on Linux.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn ligatures_break_between_font_runs_falling_back_to_one_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(COLOR_FONT),
+    ])?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    let lilex_glyphs = |text: &str| {
+        glyph_ids(&text_system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                font_id: lilex,
+                len: text.len(),
+            }],
+        ))
+    };
+    let greater_than = lilex_glyphs(">");
+    let ligature = lilex_glyphs(">>");
+    assert_ne!(ligature, [&greater_than[..], &greater_than[..]].concat());
+
+    let [variable, color] = ["GpuiTestVariable", "GpuiTestColor"].map(|family| {
+        text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..font(family)
+        })
+    });
+    let (variable, color) = (variable?, color?);
+    let glyphs = |runs: &[(FontId, usize)]| -> Vec<GlyphId> {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|&(font_id, len)| FontRun { font_id, len })
+            .collect();
+        glyph_ids(&text_system.layout_line(">>", px(16.), &runs))
+    };
+    assert_eq!(
+        glyphs(&[(variable, 2)]),
+        ligature,
+        "one run falling back to Lilex"
+    );
+    assert_eq!(
+        glyphs(&[(variable, 1), (color, 1)]),
+        [&greater_than[..], &greater_than[..]].concat(),
+        "runs of different fonts both falling back to Lilex"
+    );
+    Ok(())
+}
+
+/// A byte order mark shapes no glyph and takes no space: the glyphs around it sit where they would
+/// without it, each at its own character's index.
+///
+/// U+FEFF is a default-ignorable code point. CoreText and DirectWrite leave it out of the shaped
+/// glyphs. HarfBuzz, and so cosmic-text on Linux, hides it instead: it shapes it as the font's
+/// space glyph with a zero advance, and only removes it with
+/// `BufferFlags::REMOVE_DEFAULT_IGNORABLES`, which cosmic-text neither sets nor exposes. That glyph
+/// draws nothing and takes no space, but it sits at the same x as the glyph after it, so
+/// `LineLayout::closest_index_for_x` at that x returns the mark's index on Linux and the following
+/// character's index elsewhere: a click between "a" and "b" in "a\u{feff}b" puts the caret before
+/// the mark on Linux and after it on macOS and Windows. Until cosmic-text can remove the glyph, only
+/// CoreText and DirectWrite are checked for shaping no glyph at the mark.
+#[test]
+fn byte_order_marks_shape_no_glyphs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let letters = ['a', 'b'].map(|letter| text_system.glyph_for_char(font_id, letter));
+    let [Some(a), Some(b)] = letters else {
+        anyhow::bail!("IBM Plex Sans has no glyphs for a and b: {letters:?}");
+    };
+    let shape = |text: &str, run_lengths: &[usize]| {
+        let runs: Vec<_> = run_lengths
+            .iter()
+            .map(|&len| FontRun { len, font_id })
+            .collect();
+        text_system.layout_line(text, px(14.), &runs)
+    };
+    let ab = shape("ab", &[2]);
+    let ab_positions: Vec<Pixels> = ab
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.position.x))
+        .collect();
+    let close = |left: Pixels, right: Pixels| (left - right).abs() < px(0.01);
+
+    for (text, run_lengths, expected_letters) in [
+        ("\u{feff}", &[3][..], Vec::new()),
+        ("a\u{feff}b", &[5], vec![(a, 0), (b, 4)]),
+        ("\u{feff}ab", &[3, 2], vec![(a, 3), (b, 4)]),
+    ] {
+        let layout = shape(text, run_lengths);
+        let context = format!("{text:?} in runs of {run_lengths:?}");
+        assert_eq!(layout.len, text.len(), "{context}");
+        let (marks, letters): (Vec<_>, Vec<_>) = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .partition(|glyph| text[glyph.index..].starts_with('\u{feff}'));
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert!(marks.is_empty(), "{context}: glyphs at the mark: {marks:?}");
+        }
+        assert_eq!(
+            letters
+                .iter()
+                .map(|glyph| (glyph.id, glyph.index))
+                .collect::<Vec<_>>(),
+            expected_letters,
+            "{context}"
+        );
+        let expected_width = if expected_letters.is_empty() {
+            Pixels::ZERO
+        } else {
+            ab.width
+        };
+        assert!(
+            close(layout.width, expected_width),
+            "{context}: width {:?}, expected {expected_width:?}",
+            layout.width
+        );
+        if !expected_letters.is_empty() {
+            let positions: Vec<Pixels> = letters.iter().map(|glyph| glyph.position.x).collect();
+            assert!(
+                positions.len() == ab_positions.len()
+                    && positions
+                        .iter()
+                        .zip(&ab_positions)
+                        .all(|(&x, &ab_x)| close(x, ab_x)),
+                "{context}: glyphs at {positions:?}, \"ab\" at {ab_positions:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glyph_indices_stay_within_text_across_font_runs() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let ibm_plex = text_system.font_id(&font("IBM Plex Sans"))?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    for (text, runs) in [
+        ("hello", vec![(ibm_plex, 5)]),
+        ("hello world", vec![(ibm_plex, 5), (ibm_plex, 6)]),
+        ("hello world", vec![(ibm_plex, 5), (lilex, 6)]),
+        ("abc", vec![(ibm_plex, 1), (ibm_plex, 1), (ibm_plex, 1)]),
+        ("", Vec::new()),
+    ] {
+        let runs: Vec<_> = runs
+            .into_iter()
+            .map(|(font_id, len)| FontRun { font_id, len })
+            .collect();
+        let layout = text_system.layout_line(text, px(16.), &runs);
+        assert_eq!(layout.len, text.len(), "{text:?} in {runs:?}");
+        let indices: Vec<_> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        let expected: Vec<_> = text.char_indices().map(|(index, _)| index).collect();
+        assert_eq!(indices, expected, "{text:?} in {runs:?}");
     }
     Ok(())
 }
@@ -802,6 +1035,74 @@ impl FaceGlyph {
     }
 }
 
+/// Shaping a line again after adding fonts lays it out afresh instead of returning the layout
+/// cached before, because the added fonts can change which font a run resolves to.
+#[test]
+fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "cached text".into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+
+    let first_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    let cached_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    assert!(std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**cached_layout
+    ));
+
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+
+    let refreshed_layout = window_text_system.shape_line(text, px(14.), &runs, None);
+    assert!(!std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**refreshed_layout
+    ));
+    Ok(())
+}
+
+/// A grapheme no font covers is reported whole to the missing-glyph sink, with the spacing class
+/// of the font its run asked for, and nothing is reported once the sink is removed.
+#[test]
+fn graphemes_no_font_covers_are_reported() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let sink = Arc::new(CollectedMissingGlyphs::default());
+    text_system.set_missing_glyph_sink(Some(sink.clone()));
+    let uncovered = UNCOVERED_GRAPHEME;
+    let text = format!("a{uncovered}b");
+    for (family, font_class) in [
+        ("IBM Plex Sans", FallbackFontClass::Proportional),
+        ("Lilex", FallbackFontClass::Monospace),
+    ] {
+        let font_id = text_system.font_id(&font(family))?;
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        text_system.layout_line(&text, px(16.), &runs);
+        assert_eq!(
+            sink.take(),
+            [MissingGlyph::new(uncovered.into(), font_class)],
+            "{family}"
+        );
+    }
+
+    text_system.set_missing_glyph_sink(None);
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let runs = [FontRun {
+        font_id,
+        len: text.len(),
+    }];
+    text_system.layout_line(&text, px(16.), &runs);
+    assert_eq!(sink.take(), []);
+    Ok(())
+}
+
 /// The glyph shaped for the character at `index`.
 fn shaped_glyph_at(
     text_system: &dyn PlatformTextSystem,
@@ -908,6 +1209,16 @@ fn text_system_with_ibm_plex() -> Result<Arc<dyn PlatformTextSystem>> {
     Ok(text_system)
 }
 
+/// The ids of every glyph in `layout`, in order.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn glyph_ids(layout: &LineLayout) -> Vec<GlyphId> {
+    layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+        .collect()
+}
+
 /// Lays `text` out in a single IBM Plex Sans run at 14px.
 fn layout_text(text_system: &dyn PlatformTextSystem, text: &str) -> Result<LineLayout> {
     let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
@@ -938,4 +1249,27 @@ fn ink_width(
         dilation: 0,
     })?;
     Ok(bounds.size.width.0)
+}
+
+/// A grapheme no font has a glyph for: a noncharacter, which fonts don't map, followed by a
+/// combining mark that most fonts do map.
+const UNCOVERED_GRAPHEME: &str = "\u{10FFFF}\u{0301}";
+
+/// Missing glyphs reported to the sink since the last [`CollectedMissingGlyphs::take`].
+#[derive(Default)]
+struct CollectedMissingGlyphs(Mutex<Vec<MissingGlyph>>);
+
+impl CollectedMissingGlyphs {
+    fn take(&self) -> Vec<MissingGlyph> {
+        mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+impl MissingGlyphSink for CollectedMissingGlyphs {
+    fn report(&self, missing_glyphs: Vec<MissingGlyph>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(missing_glyphs);
+    }
 }
