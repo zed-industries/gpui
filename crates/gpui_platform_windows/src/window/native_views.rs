@@ -24,7 +24,7 @@ use windows::Win32::{
 };
 
 use super::WindowsWindowInner;
-use crate::{WM_GPUI_HIT_TEST_NATIVE_VIEW, get_window_long, set_window_long};
+use crate::{WM_GPUI_HIT_TEST_NATIVE_VIEW, get_window_long, logical_point, set_window_long};
 
 type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
 
@@ -38,6 +38,8 @@ pub(crate) struct NativeViews {
     shown: RefCell<Vec<(NativeViewId, Placement)>>,
     /// The view GPUI has focused, which is the one that should have keyboard input.
     focused: Cell<Option<NativeViewId>>,
+    /// A view that is disabled to keep the mouse from a window inside it.
+    disabled: Cell<Option<HWND>>,
     pub(crate) hit_test_callback: Cell<Option<HitTestCallback>>,
     pub(crate) focused_callback: Cell<Option<Box<dyn FnMut(NativeViewId)>>>,
     pub(crate) key_down_before_callback: Cell<Option<Box<dyn FnMut(KeyDownEvent) -> bool>>>,
@@ -189,6 +191,57 @@ impl NativeViews {
         Some(*id)
     }
 
+    /// Keeps the mouse from a window inside a view that another thread owns,
+    /// such as a WebView2's, wherever GPUI doesn't route the mouse to the view.
+    ///
+    /// Such a window answers hit tests itself, so the view is disabled while
+    /// the cursor is there, which sends the mouse input to `window` instead.
+    /// Called for each frame, so the mouse is routed one frame late at most.
+    pub(crate) fn sync_mouse(&self, window: HWND, scale_factor: f32) {
+        if self.views.borrow().is_empty() {
+            return;
+        }
+        let mut on_screen = POINT::default();
+        // SAFETY: This writes the cursor's position to a live `POINT`.
+        let has_cursor = unsafe { GetCursorPos(&mut on_screen) }.is_ok();
+        let mut cursor = on_screen;
+        // SAFETY: As above.
+        let has_cursor = has_cursor && unsafe { ScreenToClient(window, &mut cursor) }.as_bool();
+        let under_cursor = has_cursor
+            .then(|| self.shown_at(cursor))
+            .flatten()
+            .and_then(|id| self.hwnd(id));
+
+        let disabled = self.disabled.get();
+        if let Some(disabled) = disabled
+            && under_cursor != Some(disabled)
+        {
+            self.disabled.set(None);
+            // SAFETY: Enabling fails harmlessly if the window has been destroyed.
+            _ = unsafe { EnableWindow(disabled, true) };
+        }
+        let Some(view) = under_cursor else {
+            return;
+        };
+        let is_disabled = self.disabled.get() == Some(view);
+        // SAFETY: These only read window handles, and fail for a dead one.
+        let has_other_threads_window = || unsafe {
+            let inside = WindowFromPoint(on_screen);
+            IsChild(view, inside).as_bool()
+                && GetWindowThreadProcessId(inside, None) != GetCurrentThreadId()
+        };
+        if !is_disabled && !has_other_threads_window() {
+            return;
+        }
+        let position = logical_point(cursor.x as f32, cursor.y as f32, scale_factor);
+        let reaches_view = self.hit_test(view, position);
+        if reaches_view == is_disabled {
+            self.disabled.set((!reaches_view).then_some(view));
+            // SAFETY: As above.
+            _ = unsafe { EnableWindow(view, reaches_view) };
+        }
+    }
+
     /// Asks the shown views to paint. Windows doesn't ask a layered child
     /// window that was shown while its parent was hidden.
     pub(crate) fn repaint(&self) {
@@ -288,6 +341,11 @@ impl Drop for Attachment {
                 .retain(|(id, _)| *id != self.id);
             if native_views.focused.get() == Some(self.id) {
                 native_views.set_focused(window.hwnd, None);
+            }
+            if native_views.disabled.get() == Some(self.hwnd) {
+                native_views.disabled.set(None);
+                // SAFETY: Enabling fails harmlessly if the window has been destroyed.
+                _ = unsafe { EnableWindow(self.hwnd, true) };
             }
         }
         // SAFETY: Windows destroys a view with the GPUI window it is a child

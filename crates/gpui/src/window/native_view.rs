@@ -84,9 +84,13 @@ impl NativeViewId {
 ///
 /// What is said above about input holds with these differences:
 ///
-/// - An element over the view takes the mouse from the view's own window, but
-///   not from a window inside it that belongs to another thread or process,
-///   as the browser of a WebView2 does.
+/// - Where an element over the view takes the mouse from a window inside the
+///   view that another thread or process owns, as the browser of a WebView2
+///   is, the view's window is disabled while the cursor is there, and the
+///   mouse follows the element up to a frame late.
+/// - Keyboard input goes to the view's own window, which passes it on to a
+///   window inside it, as `ICoreWebView2Controller::MoveFocus` does for a
+///   WebView2.
 /// - A key the view doesn't use isn't dispatched to GPUI afterwards. Key
 ///   bindings apply while the view has keyboard input only if they are pending
 ///   or for a reserved action.

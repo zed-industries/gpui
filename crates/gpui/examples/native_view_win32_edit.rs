@@ -107,8 +107,10 @@ mod example {
 
     impl Render for Example {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let keyboard_input = if self.edit.focus_handle(cx).is_focused(window) {
-                "the edit control"
+            let keyboard_input = if self.edit.focus_handle(cx).is_focused(window)
+                || self.note.focus_handle(cx).is_focused(window)
+            {
+                "an edit control"
             } else {
                 "GPUI"
             };

@@ -1600,6 +1600,9 @@ impl WindowsWindowInner {
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
+        self.state
+            .native_views
+            .sync_mouse(handle, self.state.scale_factor.get());
         self.state.direct_manipulation.update();
 
         let events = self.state.direct_manipulation.drain_events();
