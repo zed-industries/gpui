@@ -288,6 +288,20 @@ impl Render for WindowDemo {
                 })
                 .detach();
             }))
+            .child(button("Prompt (long path)", |window, cx| {
+                let path =
+                    "C:/Users/me/Documents/a-fairly-long-repository-name/.worktrees/feature-branch";
+                let detail = format!("fatal: '{path}' is already checked out at '{path}'");
+                let answer = window.prompt(
+                    PromptLevel::Critical,
+                    "Failed to change branch",
+                    Some(&detail),
+                    &["OK"],
+                    cx,
+                );
+                // Dropping the receiver would close the prompt.
+                cx.spawn(async move |_| answer.await.ok()).detach();
+            }))
             .child(button("Prompt (non-English)", |window, cx| {
                 let answer = window.prompt(
                     PromptLevel::Info,

@@ -13,14 +13,21 @@ use futures::{
     future::{Either, select},
     lock::Mutex,
 };
-use gpui::ForegroundExecutor;
+use gpui::{ClipboardItem, ForegroundExecutor};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Threading::GetCurrentThreadId},
+        System::{
+            Com::*,
+            DataExchange::{
+                AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
+            },
+            Threading::GetCurrentThreadId,
+        },
         UI::{
-            Controls::{TASKDIALOG_NOTIFICATIONS, TDN_BUTTON_CLICKED},
+            Controls::{TASKDIALOG_NOTIFICATIONS, TDN_BUTTON_CLICKED, TDN_CREATED, TDN_DESTROYED},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
@@ -194,13 +201,145 @@ fn cancellation_requested() -> bool {
     })
 }
 
+/// Lets a TaskDialog break lines after path separators. It wraps only at
+/// whitespace and cuts any longer word off with an ellipsis, which hides most
+/// of a long path.
+const LINE_BREAK_HINT: char = '\u{200B}';
+const RESTORE_COPIED_TEXT_SUBCLASS_ID: usize = 1;
+
+thread_local! {
+    /// Pairs of (text as shown, original text) for this thread's open TaskDialog.
+    static HINTED_TEXT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Prepares prompt text for a TaskDialog shown on this thread. While it lives,
+/// [`task_dialog_callback`] puts the original text back into copies made from
+/// the dialog (Ctrl+C), so the line break hints don't end up in pasted paths.
+pub(crate) struct TaskDialogText(());
+
+impl TaskDialogText {
+    pub(crate) fn new() -> Self {
+        HINTED_TEXT.with_borrow_mut(Vec::clear);
+        Self(())
+    }
+
+    pub(crate) fn hint(&self, text: &str) -> String {
+        let hinted = add_line_break_hints(text);
+        if hinted != text {
+            HINTED_TEXT.with_borrow_mut(|texts| texts.push((hinted.clone(), text.to_owned())));
+        }
+        hinted
+    }
+}
+
+impl Drop for TaskDialogText {
+    fn drop(&mut self) {
+        HINTED_TEXT.with_borrow_mut(Vec::clear);
+    }
+}
+
+fn add_line_break_hints(text: &str) -> String {
+    let mut hinted = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        hinted.push(ch);
+        if is_path_separator(ch)
+            && chars
+                .peek()
+                .is_some_and(|next| !next.is_whitespace() && !is_path_separator(*next))
+        {
+            hinted.push(LINE_BREAK_HINT);
+        }
+    }
+    hinted
+}
+
+fn is_path_separator(ch: char) -> bool {
+    matches!(ch, '/' | '\\')
+}
+
+fn restore_original_text(copied: &str, hinted_text: &[(String, String)]) -> Option<String> {
+    let mut restored = None;
+    for (hinted, original) in hinted_text {
+        let text = restored.as_deref().unwrap_or(copied);
+        if text.contains(hinted.as_str()) {
+            restored = Some(text.replace(hinted.as_str(), original));
+        }
+    }
+    restored
+}
+
+unsafe extern "system" fn restore_copied_text(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_CLIPBOARDUPDATE && clipboard_owned_by_current_thread() {
+        let copied = crate::clipboard::read_from_clipboard().and_then(|item| item.text());
+        if let Some(restored) = copied.and_then(|copied| {
+            HINTED_TEXT.with_borrow(|hinted_text| restore_original_text(&copied, hinted_text))
+        }) {
+            crate::clipboard::write_to_clipboard(ClipboardItem::new_string(restored));
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn clipboard_owned_by_current_thread() -> bool {
+    unsafe {
+        GetClipboardOwner().is_ok_and(|owner| {
+            !owner.is_invalid() && GetWindowThreadProcessId(owner, None) == GetCurrentThreadId()
+        })
+    }
+}
+
+fn watch_copies(dialog: HWND) {
+    if HINTED_TEXT.with_borrow(Vec::is_empty) {
+        return;
+    }
+    unsafe {
+        if SetWindowSubclass(
+            dialog,
+            Some(restore_copied_text),
+            RESTORE_COPIED_TEXT_SUBCLASS_ID,
+            0,
+        )
+        .as_bool()
+        {
+            AddClipboardFormatListener(dialog).log_err();
+        }
+    }
+}
+
+fn stop_watching_copies(dialog: HWND) {
+    if HINTED_TEXT.with_borrow(Vec::is_empty) {
+        return;
+    }
+    unsafe {
+        RemoveClipboardFormatListener(dialog).ok();
+        let _ = RemoveWindowSubclass(
+            dialog,
+            Some(restore_copied_text),
+            RESTORE_COPIED_TEXT_SUBCLASS_ID,
+        );
+    }
+}
+
 pub(crate) unsafe extern "system" fn task_dialog_callback(
-    _: HWND,
+    dialog: HWND,
     notification: TASKDIALOG_NOTIFICATIONS,
     button: WPARAM,
     _: LPARAM,
     has_cancel_button: isize,
 ) -> HRESULT {
+    if notification == TDN_CREATED {
+        watch_copies(dialog);
+    } else if notification == TDN_DESTROYED {
+        stop_watching_copies(dialog);
+    }
     // WM_CLOSE requires TDF_ALLOW_DIALOG_CANCELLATION, which also enables Esc/X.
     // Only allow those user gestures when the prompt offered a Cancel button.
     if notification == TDN_BUTTON_CLICKED
@@ -257,6 +396,43 @@ mod tests {
             }
         }
         CANCELLATION.with(|slot| slot.take());
+    }
+
+    #[test]
+    fn line_break_hints_follow_path_separators_inside_words() {
+        assert_eq!(
+            add_line_break_hints("at 'C:/a/b' or C:\\x\\y"),
+            "at 'C:/\u{200B}a/\u{200B}b' or C:\\\u{200B}x\\\u{200B}y"
+        );
+        assert_eq!(
+            add_line_break_hints("a / b a/ \\\\x"),
+            "a / b a/ \\\\\u{200B}x"
+        );
+        assert_eq!(add_line_break_hints("Failed to open"), "Failed to open");
+    }
+
+    #[test]
+    fn copied_dialog_text_gets_original_strings_back() {
+        let text = TaskDialogText::new();
+        let msg = "Failed to change branch";
+        let detail = "'C:/a/b' is checked out at 'C:/a/c'";
+        assert_eq!(text.hint(msg), msg);
+        let hinted_detail = text.hint(detail);
+        let copied = format!("[Main Instruction]\n{msg}\n\n[Content]\n{hinted_detail}\n\n[OK]");
+
+        let restored =
+            HINTED_TEXT.with_borrow(|hinted_text| restore_original_text(&copied, hinted_text));
+
+        assert_eq!(
+            restored.as_deref(),
+            Some(format!("[Main Instruction]\n{msg}\n\n[Content]\n{detail}\n\n[OK]").as_str())
+        );
+        assert_eq!(
+            HINTED_TEXT.with_borrow(|hinted_text| restore_original_text("unrelated", hinted_text)),
+            None
+        );
+        drop(text);
+        assert!(HINTED_TEXT.with_borrow(Vec::is_empty));
     }
 
     #[test]
