@@ -894,11 +894,17 @@ impl PlatformWindow for WindowsWindow {
                     SetFocus(Some(hwnd)).ok();
                 }
 
-                // premium ragebait by windows, this is needed because the window
-                // must have received an input event to be able to set itself to foreground
-                // so let's just simulate user input as that seems to be the most reliable way
-                // some more info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                // bonus: this bug also doesn't manifest if you have vs attached to the process
+                // Windows lets a process take the foreground only in some cases, such as
+                // when it received the last input event or already owns the foreground
+                // window. Try that first: the Alt press below goes to every application,
+                // which can trigger their Alt shortcuts or show their windows.
+                if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+                    return;
+                }
+
+                // Otherwise, simulate user input so that this process may take the
+                // foreground. More info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
+                // This doesn't reproduce with a debugger attached to the process.
                 let inputs = [
                     INPUT {
                         r#type: INPUT_KEYBOARD,
