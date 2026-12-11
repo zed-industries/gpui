@@ -14,6 +14,7 @@ use std::{borrow::Cow, sync::Arc};
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 
 /// Every character with Bidi_Class=B, which starts a new bidirectional paragraph.
 const PARAGRAPH_SEPARATORS: &[char] = &[
@@ -202,6 +203,203 @@ fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
     assert_eq!(layout.len, text.len());
     assert!(layout.width > Pixels::ZERO);
     Ok(())
+}
+
+/// A tab advances to the next multiple of four times the space advance of the line's first font,
+/// and cursor movement and hit testing treat it as one character spanning that distance.
+#[test]
+fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    for family in ["IBM Plex Sans", "Lilex"] {
+        let font = font(family);
+        for font_size in [px(12.), px(16.), px(24.)] {
+            let tab_interval = tab_interval(
+                &*platform_text_system,
+                platform_text_system.font_id(&font)?,
+                font_size,
+            )?;
+            for text in [
+                "\t",
+                "\t\t",
+                "\t\tab",
+                "a\tb",
+                "abcd\te",
+                "ab\t",
+                "ab\t\t",
+                "a\tb\tc",
+                "é\t𐐀\tz",
+                "a \tb  ",
+            ] {
+                for split_runs in [false, true] {
+                    let runs = if split_runs {
+                        text.chars()
+                            .map(|character| TextRun {
+                                len: character.len_utf8(),
+                                font: font.clone(),
+                                ..Default::default()
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            ..Default::default()
+                        }]
+                    };
+                    let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
+                    let mut cursor = shaped.cursor();
+                    let mut expected_x = px(0.);
+                    for (index, character) in text.char_indices() {
+                        let end = index + character.len_utf8();
+                        let expected_end = if character == '\t' {
+                            tab_interval * ((expected_x / tab_interval).floor() + 1.)
+                        } else {
+                            let character_run = TextRun {
+                                len: character.len_utf8(),
+                                font: font.clone(),
+                                ..Default::default()
+                            };
+                            expected_x
+                                + text_system
+                                    .shape_line(
+                                        character.to_string().into(),
+                                        font_size,
+                                        &[character_run],
+                                        None,
+                                    )
+                                    .width
+                        };
+                        assert!(
+                            (shaped.x_for_index(index) - expected_x).abs() < px(0.01),
+                            "{family}, {font_size:?}, {text:?}, split runs: {split_runs}, \
+                             index {index}: expected x {expected_x:?}, got {:?}",
+                            shaped.x_for_index(index)
+                        );
+                        assert_eq!(
+                            shaped.index_for_x(expected_x + px(0.02)),
+                            Some(index),
+                            "{family}, {font_size:?}, {text:?}, index {index}"
+                        );
+                        let piece = cursor.take_until(end);
+                        assert_eq!(piece.text.as_ref(), character.to_string());
+                        assert!(
+                            (piece.width - (expected_end - expected_x)).abs() < px(0.01),
+                            "{family}, {font_size:?}, {text:?}, index {index}: \
+                             expected width {:?}, got {:?}",
+                            expected_end - expected_x,
+                            piece.width
+                        );
+                        expected_x = expected_end;
+                    }
+                    assert!(
+                        (shaped.width - expected_x).abs() < px(0.01),
+                        "{family}, {font_size:?}, {text:?}: expected width {expected_x:?}, \
+                         got {:?}",
+                        shaped.width
+                    );
+                    assert_eq!(shaped.x_for_index(text.len()), shaped.width);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tab interval comes from the line's first font, even for tabs in runs of another font,
+/// and line and paragraph separators between tabs take no space.
+#[test]
+fn tab_stops_use_the_initial_font() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    for (initial_family, other_family) in [("Lilex", "IBM Plex Sans"), ("IBM Plex Sans", "Lilex")] {
+        let initial_font = font(initial_family);
+        let other_font = font(other_family);
+        for font_size in [px(12.), px(24.)] {
+            let tab_interval = tab_interval(
+                &*platform_text_system,
+                platform_text_system.font_id(&initial_font)?,
+                font_size,
+            )?;
+            let letter_width = text_system
+                .shape_line(
+                    "b".into(),
+                    font_size,
+                    &[TextRun {
+                        len: 1,
+                        font: other_font.clone(),
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .width;
+            for text in ["\t\tb\t", "\t\u{2028}\tb\t", "\t\u{2029}\tb\t"] {
+                let shaped = text_system.shape_line(
+                    text.into(),
+                    font_size,
+                    &[
+                        TextRun {
+                            len: 1,
+                            font: initial_font.clone(),
+                            ..Default::default()
+                        },
+                        TextRun {
+                            len: text.len() - 1,
+                            font: other_font.clone(),
+                            ..Default::default()
+                        },
+                    ],
+                    None,
+                );
+                let second_tab = text.len() - 3;
+                let context =
+                    format!("{initial_family} then {other_family}, {font_size:?}, {text:?}");
+                assert!(
+                    (shaped.x_for_index(second_tab) - tab_interval).abs() < px(0.01),
+                    "{context}: second tab starts at {:?}, expected {tab_interval:?}",
+                    shaped.x_for_index(second_tab)
+                );
+                assert!(
+                    (shaped.x_for_index(second_tab + 1) - tab_interval * 2.).abs() < px(0.01),
+                    "{context}: 'b' starts at {:?}, expected {:?}",
+                    shaped.x_for_index(second_tab + 1),
+                    tab_interval * 2.
+                );
+                assert!(
+                    (shaped.x_for_index(second_tab + 2) - (tab_interval * 2. + letter_width)).abs()
+                        < px(0.01),
+                    "{context}: last tab starts at {:?}, expected {:?}",
+                    shaped.x_for_index(second_tab + 2),
+                    tab_interval * 2. + letter_width
+                );
+                assert!(
+                    (shaped.width - tab_interval * 3.).abs() < px(0.01),
+                    "{context}: width {:?}, expected {:?}",
+                    shaped.width,
+                    tab_interval * 3.
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Four times the advance of `font_id`'s space at `font_size`, from the font's own metrics.
+fn tab_interval(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    font_size: Pixels,
+) -> Result<Pixels> {
+    let space = text_system
+        .glyph_for_char(font_id, ' ')
+        .context("no space glyph")?;
+    let advance = text_system.advance(font_id, space)?.width;
+    let units_per_em = text_system.font_metrics(font_id).units_per_em;
+    Ok(font_size * (4. * advance / units_per_em as f32))
 }
 
 fn text_system_with_ibm_plex() -> Result<Arc<dyn PlatformTextSystem>> {

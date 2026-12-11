@@ -54,6 +54,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui_platform_apple: Tab stops are four times the space advance from the font's own metrics, as on Windows and Linux. They no longer include the size-specific tracking CoreText applies to some fonts, such as the system font, so a tab can be slightly narrower than four laid-out spaces in those fonts. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.

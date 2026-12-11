@@ -644,18 +644,31 @@ impl AppleTextSystemState {
                 .tab_paragraph_styles
                 .entry((first_run.font_id, font_size))
                 .or_insert_with(|| {
-                    let mut space = CFMutableAttributedString::new();
-                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
                     let font = &self.fonts[first_run.font_id.0];
-                    unsafe {
-                        space.set_attribute(
-                            CFRange::init(0, 1),
-                            kCTFontAttributeName,
-                            &font.native_font().clone_with_font_size(font_size.into()),
-                        );
-                    }
-                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                    let interval = 4.0 * space.get_typographic_bounds().width;
+                    // Use the space's advance from the font's own metrics, as DirectWrite and
+                    // cosmic-text do, rather than a laid-out space, which includes CoreText's
+                    // size-specific tracking.
+                    let space_advance = font
+                        .glyph_for_char(' ')
+                        .and_then(|glyph| font.advance(glyph).ok())
+                        .map(|advance| advance.x() / font.metrics().units_per_em as f32);
+                    let interval = match space_advance {
+                        Some(space_advance) => 4.0 * f64::from(space_advance * f32::from(font_size)),
+                        None => {
+                            let mut space = CFMutableAttributedString::new();
+                            space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+                            unsafe {
+                                space.set_attribute(
+                                    CFRange::init(0, 1),
+                                    kCTFontAttributeName,
+                                    &font.native_font().clone_with_font_size(font_size.into()),
+                                );
+                            }
+                            let space =
+                                CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                            4.0 * space.get_typographic_bounds().width
+                        }
+                    };
                     let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
                     let tab_stops = tab_stops.as_concrete_TypeRef();
                     let settings = [
@@ -1041,88 +1054,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_layout_line_tabs_use_four_space_intervals_at_font_size() {
-        let fonts = AppleTextSystem::new();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        for size in [12., 24.] {
-            let space = fonts.layout_line(" ", px(size), &[FontRun { font_id, len: 1 }]);
-            let interval = 4. * f32::from(space.width);
-            let position_after_tabs = |text: &str| {
-                let layout = fonts.layout_line(
-                    text,
-                    px(size),
-                    &[FontRun {
-                        font_id,
-                        len: text.len(),
-                    }],
-                );
-                let marker_index = text.find('X').unwrap();
-                let marker = layout
-                    .runs
-                    .iter()
-                    .flat_map(|run| &run.glyphs)
-                    .find(|glyph| glyph.index == marker_index)
-                    .unwrap();
-                f32::from(marker.position.x)
-            };
-            assert!((position_after_tabs("\tX") - interval).abs() < 0.01);
-            assert!((position_after_tabs("\t\tX") - 2. * interval).abs() < 0.01);
-            assert!((position_after_tabs(" \tX") - interval).abs() < 0.01);
-
-            let trailing = fonts.layout_line("\t\t", px(size), &[FontRun { font_id, len: 2 }]);
-            assert!((f32::from(trailing.width) - 2. * interval).abs() < 0.01);
-        }
-    }
-
-    #[test]
-    fn test_layout_line_tabs_use_initial_font_across_runs() {
-        let fonts = AppleTextSystem::new();
-        let first = fonts.font_id(&font("Helvetica")).unwrap();
-        let second = fonts.font_id(&font("Times")).unwrap();
-        let size = px(18.);
-        let first_space = fonts.layout_line(
-            " ",
-            size,
-            &[FontRun {
-                font_id: first,
-                len: 1,
-            }],
-        );
-        let second_space = fonts.layout_line(
-            " ",
-            size,
-            &[FontRun {
-                font_id: second,
-                len: 1,
-            }],
-        );
-        assert!((f32::from(first_space.width) - f32::from(second_space.width)).abs() > 0.01);
-
-        let text = " \t\tX";
-        let layout = fonts.layout_line(
-            text,
-            size,
-            &[
-                FontRun {
-                    font_id: first,
-                    len: 1,
-                },
-                FontRun {
-                    font_id: second,
-                    len: text.len() - 1,
-                },
-            ],
-        );
-        let marker = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .find(|glyph| glyph.index == text.find('X').unwrap())
-            .unwrap();
-        assert!((f32::from(marker.position.x) - 8. * f32::from(first_space.width)).abs() < 0.01);
     }
 
     #[test]
