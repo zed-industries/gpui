@@ -3,8 +3,10 @@ name: run_tests
 on:
   pull_request:
   merge_group:
+  # The merge queue tests the exact commit that lands on main, so pushes to main
+  # are not tested again. These branches don't go through the merge queue.
   push:
-    branches: [main, import/gpui, 'v[0-9]+.[0-9]+.x']
+    branches: [import/gpui, 'v[0-9]+.[0-9]+.x']
 
 permissions:
   contents: read
