@@ -39,9 +39,9 @@ jobs:
         name: Set up CI
         uses: ./.github/actions/ci-setup
         with:
-          r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && github.repository == 'zed-industries/gpui' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCOUNT_ID || '' }}
-          r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && github.repository == 'zed-industries/gpui' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_ACCESS_KEY_ID || '' }}
-          r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && github.repository == 'zed-industries/gpui' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/import/gpui') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
+          r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
+          r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
       - &linux_deps
         name: Install Linux dependencies
@@ -55,8 +55,11 @@ jobs:
         name: Run workspace tests
         # `test-support` doesn't compile in entity leak tracking, so without
         # this, leak assertions outside gpui's own unit tests check nothing.
+        # `#[gpui::test]` installs a logger filtered by `RUST_LOG`, and nextest
+        # prints a test's captured output only when it fails.
         env:
           GPUI_LEAK_DETECTION: '1'
+          RUST_LOG: info
         run: cargo nextest run --locked --workspace --no-fail-fast --no-tests=warn
       - &cache_stats
         name: Show sccache statistics

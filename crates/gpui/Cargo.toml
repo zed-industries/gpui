@@ -1,6 +1,6 @@
 [package]
 name = "gpui"
-version = "0.2.2"
+version.workspace = true
 edition.workspace = true
 description = "Zed's GPU-accelerated UI framework"
 repository.workspace = true
@@ -10,6 +10,8 @@ homepage = "https://gpui.rs"
 readme = "README.md"
 keywords = ["desktop", "gui", "immediate"]
 categories = ["gui"]
+# The examples load this at runtime; it is most of the packaged size.
+exclude = ["examples/image/black-cat-typing.gif"]
 
 
 [lints]
@@ -23,6 +25,7 @@ test-support = [
     "wayland",
     "x11",
     "proptest",
+    "dep:env_logger",
     "dep:futures-concurrency",
     "dep:postage",
     "dep:web-time",
@@ -47,10 +50,10 @@ windows-manifest = ["dep:embed-resource"]
 profiler = ["dep:hdrhistogram"]
 stacker = ["dep:stacksafe"]
 hot-reload = [
+    "dep:async-io",
     "dep:async-tungstenite",
     "dep:dioxus-cli-config",
     "dep:dioxus-devtools-types",
-    "dep:smol",
     "dep:subsecond",
 ]
 
@@ -67,12 +70,14 @@ bitflags.workspace = true
 bench_metrics = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["add", "add_assign", "mul", "mul_assign", "not"] }
+env_logger = { workspace = true, optional = true }
 etagere.workspace = true
 futures.workspace = true
 futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
+icu_properties.workspace = true
 icu_segmenter.workspace = true
 image.workspace = true
 inventory.workspace = true
@@ -87,7 +92,6 @@ proptest = { workspace = true, optional = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true
@@ -133,10 +137,10 @@ async-channel = { workspace = true, features = ["std"] }
 pollster.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies]
+async-io = { workspace = true, optional = true }
 async-tungstenite = { workspace = true, optional = true }
 dioxus-cli-config = { version = "=0.7.10", optional = true }
 dioxus-devtools-types = { version = "=0.7.10", optional = true }
-smol = { workspace = true, optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

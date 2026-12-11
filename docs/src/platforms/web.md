@@ -10,13 +10,17 @@ WebGL2 support.
 
 ## Run the gallery {#run-the-gallery}
 
-Install [rustup](https://rustup.rs/) and [Trunk](https://trunkrs.dev/), then run
+Install [rustup](https://rustup.rs/) and [Trunk](https://trunk-rs.github.io/trunk/), then run
 these commands from the GPUI repository root:
 
 ```sh
+script/sync-lockfile crates/gpui_platform_web/examples/hello_web
 cd crates/gpui_platform_web/examples/hello_web
 trunk serve
 ```
+
+The gallery is its own Cargo workspace. `script/sync-lockfile` gives it the
+dependency versions pinned in the repository's `Cargo.lock`.
 
 Open the [local gallery](http://localhost:8080/) and choose **Hello world**.
 Trunk rebuilds the example and reloads the page when you edit its source.

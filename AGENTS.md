@@ -30,6 +30,15 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   the foreground executor.
 - Don't make blocking OS calls on the foreground thread: XPC and notification
   services, modal dialogs, the credential store, and system font refreshes.
+- Run work on GPUI's executors, not on threads from `std::thread`. Work that
+  needs a thread of its own, such as blocking calls into a COM apartment, goes
+  on `BackgroundExecutor::scheduler_executor().dedicated().name(..).spawn(..)`,
+  which the test scheduler can drive.
+- When code must pick an implementation for every target, write one
+  `cfg_select!` with a `_` arm for the rest, not a run of `#[cfg]` blocks
+  closed by a hand-written `not(any(...))`. `cfg_select!` takes the first
+  matching arm, so adding a platform can't leave a target matching two blocks
+  or none.
 - Backends differ in which callbacks fire and when (for example, Wayland does
   not send a resize callback for every configure). Check each backend instead
   of assuming another backend's ordering.
@@ -59,19 +68,35 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tests and benchmarks
 
+- Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
+  not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then
   make the fix and confirm the test passes. Drive the real event sequence rather
   than calling the fixed function directly.
 - In GPUI tests that drive `run_until_parked()`, use
-  `cx.background_executor().timer(duration)` rather than `smol::Timer::after`.
+  `cx.background_executor().timer(duration)` rather than `async_io::Timer::after` or `smol::Timer::after`.
   The test dispatcher needs to see the timer to advance the task.
 - Use `cx.is_test()` for behavior that must differ under tests, not
   `cfg(feature = "test-support")`: applications may compile `test-support` into
   production builds. Gate test-only helpers with
   `cfg(any(test, feature = "test-support"))`.
-- Never assert wall-clock durations in tests. Use the test scheduler's clock.
+- Never assert wall-clock durations in tests, and never sleep in a test to wait
+  for, order or make time pass for other work. Wait on a channel, barrier or
+  task, and advance the test scheduler's clock. Sleep only when real elapsed
+  time is the behavior under test, such as a timeout or a profiler measuring a
+  slow poll, and then assert only lower bounds, which a sleep always meets.
 - Keep performance benchmarks on `bench-support`, not `test-support`. The
   deterministic test scheduler is not representative of the platform executor.
+- The `gpui-test` and `gpui-bench` skills serve both work in this repository
+  and applications built on GPUI, so keep details that only apply here out of
+  them. Benchmark specifics for this repository go in
+  `gpui-bench-contributing`, which agents load alongside `gpui-bench` here.
+- `SCHEDULER_NONINTERACTIVE=1` suppresses the seed progress output of
+  `gpui_scheduler::TestScheduler::many` in the `gpui_scheduler` crate's own
+  tests. It does not affect `#[gpui::test]`.
 - The browser gallery in `crates/gpui_platform_web/examples/hello_web` has its own Cargo
   workspace and toolchain. Test it from that directory; root workspace tests
   do not build or run the gallery.
+- The gallery and `website/demos/counter` don't commit a `Cargo.lock`.
+  `script/sync-lockfile <dir>` derives one from the root lockfile, so update
+  only the root `Cargo.lock` when dependencies change.

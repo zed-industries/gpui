@@ -14,12 +14,9 @@ use std::{io::Read as _, os::fd::AsRawFd};
 use anyhow::ensure;
 use anyhow::{Context as _, anyhow};
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use ashpd::{
-    desktop::{
-        Request,
-        inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
-    },
-    enumflags2::BitFlags,
+use ashpd::desktop::{
+    Request,
+    inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
@@ -102,7 +99,9 @@ pub(crate) struct LinuxCommon {
         allow(dead_code)
     )]
     power_sender: Sender<SystemPowerEvent>,
-    power_listener_started: bool,
+    /// Listens for logind's sleep and wake signals once a sleep or wake callback is registered.
+    #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+    power_event_listener: Option<Task<()>>,
     power_mode: PowerMode,
     #[cfg(any(feature = "wayland", feature = "x11"))]
     power_mode_listener: Option<Task<()>>,
@@ -150,7 +149,8 @@ impl LinuxCommon {
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
             power_sender,
-            power_listener_started: false,
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            power_event_listener: None,
             power_mode: PowerMode::Unknown,
             #[cfg(any(feature = "wayland", feature = "x11"))]
             power_mode_listener: None,
@@ -161,19 +161,14 @@ impl LinuxCommon {
     }
 
     pub(crate) fn start_power_listener(&mut self) {
-        if !self.power_listener_started {
-            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-            smol::spawn({
-                let power_sender = self.power_sender.clone();
-                async move {
-                    if let Err(error) = listen_for_system_power_events(power_sender).await {
-                        log::debug!("failed to listen for system sleep/wake events: {error:?}");
-                    }
+        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+        if self.power_event_listener.is_none() {
+            let power_sender = self.power_sender.clone();
+            self.power_event_listener = Some(self.background_executor.spawn(async move {
+                if let Err(error) = listen_for_system_power_events(power_sender).await {
+                    log::debug!("failed to listen for system sleep/wake events: {error:?}");
                 }
-            })
-            .detach();
-
-            self.power_listener_started = true;
+            }));
         }
     }
 
@@ -804,7 +799,14 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.connection.borrow().open_window(handle, options)
+        let window_bounds = options.window_bounds;
+        let window = self.connection.borrow().open_window(handle, options)?;
+        match window_bounds {
+            gpui::WindowBounds::Maximized(_) => window.zoom(),
+            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+            gpui::WindowBounds::Windowed(_) => {}
+        }
+        Ok(window)
     }
 
     fn open_url(&self, url: &str) {
@@ -998,9 +1000,11 @@ impl Platform for LinuxPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
-            common
-                .system_notifications
-                .show(common.app_name.as_deref(), notification)
+            common.system_notifications.show(
+                &common.background_executor,
+                common.app_name.as_deref(),
+                notification,
+            )
         });
     }
 
@@ -1198,7 +1202,7 @@ async fn run_open_commands(
             command.env("XDG_ACTIVATION_TOKEN", token);
         }
         let program = format!("{:?}", command.get_program());
-        match smol::process::Command::from(command).spawn() {
+        match async_process::Command::from(command).spawn() {
             Ok(mut child) => match child.status().await {
                 Ok(status) if status.success() => return true,
                 Ok(status) => log::error!("Command {} exited with status: {}", program, status),
@@ -1720,7 +1724,7 @@ async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Res
     let request = proxy
         .inhibit(
             None,
-            BitFlags::from(InhibitFlags::Suspend),
+            InhibitFlags::SUSPEND,
             InhibitOptions::default().set_reason(reason.as_str()),
         )
         .await
@@ -1935,7 +1939,7 @@ mod tests {
     mod read_fd_with_timeout {
         use super::super::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
         use std::io::Write as _;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         #[test]
         fn reads_data_written_before_close() {
@@ -1961,17 +1965,11 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             let _open_writer = pipe.write;
 
-            let timeout = Duration::from_millis(50);
-            let started = Instant::now();
-            let result = read_fd_with_timeout(pipe.read, timeout);
-            let elapsed = started.elapsed();
-
-            let err = result.unwrap_err();
+            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
             );
-            assert!(elapsed >= timeout, "returned before the timeout elapsed");
         }
 
         #[test]

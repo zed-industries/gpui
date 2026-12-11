@@ -1,10 +1,12 @@
 [package]
 name = "gpui_platform_windows"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
+description = "The Windows platform backend for GPUI"
 repository.workspace = true
+readme = "README.md"
 
 [lints]
 workspace = true
@@ -17,6 +19,7 @@ doctest = false
 default = ["gpui/default", "d3d11"]
 # Without a renderer, the Windows platform can run headless but cannot open windows.
 d3d11 = ["dep:gpui_renderer_d3d11"]
+bench-support = ["gpui/bench-support", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "gpui_renderer_d3d11?/test-support"]
 screen-capture = ["gpui/screen-capture", "scap"]
 
@@ -72,3 +75,6 @@ optional = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-pc-windows-msvc"]

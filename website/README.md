@@ -29,7 +29,7 @@ The homepage counter runs in its own iframe and starts only after you choose
 **Run the demo**. The code shown on the left is the Rust source the demo
 actually compiles.
 
-Install [rustup](https://rustup.rs/) and [Trunk](https://trunkrs.dev/). From
+Install [rustup](https://rustup.rs/) and [Trunk](https://trunk-rs.github.io/trunk/). From
 `website/`, run `rustup target add wasm32-unknown-unknown`, then
 `pnpm demo:build` before opening or refreshing the site. Trunk writes static
 assets to `public/demos/counter/`, which Astro copies into the production build.
@@ -49,6 +49,12 @@ The demo embeds IBM Plex Sans. Its license is in
 Astro renders `/docs/` from `../docs/src/` in this checkout. `SUMMARY.md`
 supplies the chapter sidebar, and code excerpts come from
 `../crates/gpui/examples/`. There is no separate docs download or mdBook build.
+
+Each docs page is also served as Markdown: replace the trailing `/` with `.md`
+(`/docs/installation/` → `/docs/installation.md`; the introduction is
+`/docs.md`). The Markdown keeps the expanded snippets and links to the other
+`.md` pages. The build lists each file in `dist/_headers` so Cloudflare Pages
+serves it as `text/markdown; charset=utf-8`.
 
 Run `pnpm test:docs` to build and verify the generated pages. If you edit one
 of the Rust examples while the dev server is running, restart it to refresh
