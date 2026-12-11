@@ -803,6 +803,7 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
+        let mut attrs_spans = 0;
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
@@ -860,17 +861,22 @@ impl CosmicTextSystemState {
                     Some(ix) => &fallback_attrs[ix],
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
+                attrs_spans += 1;
             }
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
         );
+        // A word can only have two attrs runs when the list has two spans.
+        if attrs_spans > 1 {
+            order_runs_in_rtl_words(&mut line);
+        }
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -1335,6 +1341,42 @@ fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb:
             .unwrap_or(false)
     })
     .unwrap_or(false)
+}
+
+/// Puts the glyphs of every right-to-left word of `line` back in order where the word has
+/// more than one attrs run (a font or weight that changes inside the word).
+///
+/// cosmic-text 0.19.0 (`ShapeWord::build`) shapes such a word one run at a time and appends
+/// each run's glyphs to the word in logical order, but a right-to-left run comes out of the
+/// shaper in visual order, so the runs of the word end up swapped: a word whose last letter is
+/// bold is drawn with that letter on the right of the rest, where it should be on the left.
+/// `ShapeSpan::build` then reverses the glyphs of every word on a right-to-left line, which
+/// keeps the runs swapped.
+///
+/// What a word's glyphs must be is one order over the whole word: by `start` ascending on a
+/// right-to-left line (the layout walks them backwards there) and descending on a left-to-right
+/// line. Within a run the shaper's clusters already are in that order, so a stable sort by
+/// `start` only moves whole runs and keeps the glyphs of one cluster (a letter and its marks)
+/// as they are. A word that is in order is not touched.
+///
+/// Delete this when cosmic-text orders the runs of a word itself.
+fn order_runs_in_rtl_words(line: &mut ShapeLine) {
+    let ascending = line.rtl;
+    for span in &mut line.spans {
+        if !span.level.is_rtl() {
+            continue;
+        }
+        for word in &mut span.words {
+            let glyphs = &mut word.glyphs;
+            if ascending {
+                if !glyphs.is_sorted_by(|a, b| a.start <= b.start) {
+                    glyphs.sort_by_key(|glyph| glyph.start);
+                }
+            } else if !glyphs.is_sorted_by(|a, b| a.start >= b.start) {
+                glyphs.sort_by_key(|glyph| std::cmp::Reverse(glyph.start));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2239,6 +2281,196 @@ mod tests {
         assert_eq!(explicit_runs.ascent, gpui::px(20.5));
         assert_eq!(explicit_runs.descent, gpui::px(5.5));
 
+        Ok(())
+    }
+
+    // The tests below put a style change inside a right-to-left word. The repo has no font with
+    // Arabic or Hebrew glyphs, so the letters are drawn as `.notdef` glyphs of IBM Plex Sans:
+    // shaping, bidi and the order of the glyphs do not depend on whether a font covers a letter.
+    const IBM_PLEX_SEMIBOLD: &[u8] =
+        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
+
+    // Five letters, 10 bytes.
+    const RTL_WORD: &str = "\u{0622}\u{06cc}\u{0641}\u{0648}\u{0646}";
+
+    fn weights_text_system() -> Result<CosmicTextSystem> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(IBM_PLEX_SEMIBOLD),
+        ])?;
+        Ok(text_system)
+    }
+
+    /// Lays `text` out with one font run per entry of `lens` (their sum is the text's length).
+    /// The first run is regular (bold when `first_bold`), the next the other weight, and so on.
+    /// A weight that changes inside a word makes it more than one attrs run for cosmic-text.
+    fn layout_in_weights(
+        text_system: &CosmicTextSystem,
+        text: &str,
+        lens: &[usize],
+        first_bold: bool,
+    ) -> Result<LineLayout> {
+        assert_eq!(lens.iter().sum::<usize>(), text.len(), "{text:?}");
+        let regular = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let bold = text_system.font_id(&gpui::font("IBM Plex Sans").bold())?;
+        assert_ne!(regular, bold);
+        let runs = lens
+            .iter()
+            .enumerate()
+            .map(|(ix, &len)| FontRun {
+                len,
+                font_id: if (ix % 2 == 0) == first_bold {
+                    bold
+                } else {
+                    regular
+                },
+            })
+            .collect::<Vec<_>>();
+        Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
+    }
+
+    /// `(byte index, x)` of every glyph of the line, sorted by byte index.
+    fn glyphs_by_index(layout: &LineLayout) -> Vec<(usize, f32)> {
+        let mut glyphs = layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
+            .collect::<Vec<_>>();
+        glyphs.sort_by_key(|&(index, _)| index);
+        glyphs
+    }
+
+    /// The glyphs whose byte index is in `range`, which must be one glyph for every character
+    /// of `text` there.
+    fn glyphs_in(glyphs: &[(usize, f32)], text: &str, range: Range<usize>) -> Vec<(usize, f32)> {
+        let found = glyphs
+            .iter()
+            .copied()
+            .filter(|(index, _)| range.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found.len(),
+            text[range.clone()].chars().count(),
+            "one glyph per character of {:?}: {glyphs:?}",
+            &text[range]
+        );
+        found
+    }
+
+    /// Right-to-left: x strictly decreases as the byte index increases.
+    #[track_caller]
+    fn assert_drawn_right_to_left(glyphs: &[(usize, f32)]) {
+        for pair in glyphs.windows(2) {
+            assert!(
+                pair[0].1 > pair[1].1,
+                "glyph at byte {} (x={}) must be right of the one at byte {} (x={}): {glyphs:?}",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+    }
+
+    #[test]
+    fn a_right_to_left_word_with_a_bold_tail_keeps_its_letters_in_order() -> Result<()> {
+        let text_system = weights_text_system()?;
+        for (lens, first_bold) in [(&[8, 2], false), (&[2, 8], true), (&[6, 4], false)] {
+            let layout = layout_in_weights(&text_system, RTL_WORD, lens, first_bold)?;
+            let glyphs = glyphs_by_index(&layout);
+            let word = glyphs_in(&glyphs, RTL_WORD, 0..RTL_WORD.len());
+            assert_drawn_right_to_left(&word);
+            // The last letter is the leftmost of the line.
+            let leftmost = glyphs.iter().map(|glyph| glyph.1).fold(f32::MAX, f32::min);
+            assert_eq!(word.last().map(|glyph| glyph.1), Some(leftmost), "{lens:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_right_to_left_word_of_three_runs_keeps_its_letters_in_order() -> Result<()> {
+        let text_system = weights_text_system()?;
+        // Six letters, 12 bytes.
+        let text = "\u{06af}\u{0648}\u{0634}\u{06cc}\u{0647}\u{0627}";
+        assert_eq!(text.len(), 12);
+        for (lens, first_bold) in [(&[4, 4, 4], false), (&[2, 6, 4], true), (&[2, 2, 8], false)] {
+            let layout = layout_in_weights(&text_system, text, lens, first_bold)?;
+            let glyphs = glyphs_by_index(&layout);
+            let word = glyphs_in(&glyphs, text, 0..text.len());
+            assert_drawn_right_to_left(&word);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_right_to_left_word_keeps_its_letters_in_order_beside_other_words() -> Result<()> {
+        let text_system = weights_text_system()?;
+
+        // Digits after the word are left of it and read left to right.
+        let text = format!("{RTL_WORD} 13");
+        let layout = layout_in_weights(&text_system, &text, &[8, 2, 3], false)?;
+        let glyphs = glyphs_by_index(&layout);
+        let word = glyphs_in(&glyphs, &text, 0..RTL_WORD.len());
+        assert_drawn_right_to_left(&word);
+        let digits = glyphs_in(&glyphs, &text, 11..13);
+        assert!(digits[0].1 < digits[1].1, "{digits:?}");
+        assert!(digits[1].1 < word.last().unwrap().1, "{digits:?} {word:?}");
+
+        // On a left-to-right line the word is still right to left, and right of the text before it.
+        let text = format!("a {RTL_WORD}");
+        let layout = layout_in_weights(&text_system, &text, &[10, 2], false)?;
+        let glyphs = glyphs_by_index(&layout);
+        let word = glyphs_in(&glyphs, &text, 2..text.len());
+        assert_drawn_right_to_left(&word);
+        let a = glyphs_in(&glyphs, &text, 0..1)[0].1;
+        assert!(a < word.last().unwrap().1, "a at {a}, word {word:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_left_to_right_word_with_a_bold_tail_keeps_its_letters_in_order() -> Result<()> {
+        let text_system = weights_text_system()?;
+        // On a right-to-left line (the first word is) and on a left-to-right one.
+        for text in ["abcd", "\u{0622} abcd"] {
+            let start = text.len() - 4;
+            let layout = layout_in_weights(&text_system, text, &[start + 2, 2], false)?;
+            let glyphs = glyphs_by_index(&layout);
+            let word = glyphs_in(&glyphs, text, start..text.len());
+            for pair in word.windows(2) {
+                assert!(pair[0].1 < pair[1].1, "{text:?}: {word:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The same text in one run and in two draws its glyphs in the same order.
+    #[test]
+    fn one_run_and_two_runs_draw_a_right_to_left_word_in_the_same_order() -> Result<()> {
+        let text_system = weights_text_system()?;
+        let regular = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        for (text, lens) in [
+            (RTL_WORD.to_string(), vec![8, 2]),
+            (format!("{RTL_WORD} 13"), vec![8, 2, 3]),
+            (format!("a {RTL_WORD}"), vec![10, 2]),
+        ] {
+            let one_run = text_system.layout_line(
+                &text,
+                gpui::px(14.0),
+                &[FontRun {
+                    len: text.len(),
+                    font_id: regular,
+                }],
+            );
+            let two_runs = layout_in_weights(&text_system, &text, &lens, false)?;
+            let order = |layout: &LineLayout| {
+                let mut glyphs = glyphs_by_index(layout);
+                glyphs.sort_by(|a, b| a.1.total_cmp(&b.1));
+                glyphs.into_iter().map(|glyph| glyph.0).collect::<Vec<_>>()
+            };
+            assert_eq!(order(&one_run), order(&two_runs), "{text:?}");
+        }
         Ok(())
     }
 }
