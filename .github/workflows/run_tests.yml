@@ -24,7 +24,7 @@ jobs:
   # Pull requests only run the jobs their changed paths can affect. Pushes and
   # the merge queue run everything.
   changes:
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       native: ${{ steps.classify.outputs.native }}
@@ -60,7 +60,7 @@ jobs:
           fi | tee -a "$GITHUB_OUTPUT"
 
   style:
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -101,13 +101,15 @@ jobs:
   miri_scheduler:
     needs: changes
     if: needs.changes.outputs.miri == 'true'
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
-      - uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
-        with: { cache: rust, path: '~/.rustup' }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: rustup-miri-nightly-2026-09-09
       - run: rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src
       - run: cargo +nightly-2026-09-09 miri clean
       - run: cargo +nightly-2026-09-09 miri test --locked -p gpui_scheduler
@@ -115,7 +117,7 @@ jobs:
   dependencies_and_licenses:
     needs: changes
     if: needs.changes.outputs.deps == 'true'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -133,7 +135,7 @@ jobs:
   api_docs:
     needs: changes
     if: needs.changes.outputs.native_linux == 'true'
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -155,7 +157,7 @@ jobs:
   check_scripts:
     needs: changes
     if: needs.changes.outputs.scripts == 'true'
-    runs-on: namespace-profile-8x16-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -184,7 +186,7 @@ jobs:
   tests_pass:
     if: always()
     needs: [changes, style, native, platform, miri_scheduler, dependencies_and_licenses, api_docs, check_scripts]
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       # A job may only be skipped when `changes` did not ask for it. Anything

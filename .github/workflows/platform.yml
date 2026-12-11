@@ -28,9 +28,7 @@ jobs:
   linux:
     if: inputs.linux
     name: Linux ${{ matrix.backend }} window
-    # Jobs on one runner profile share a cache volume, and the job that
-    # finishes last replaces it. A cache tag gives this build its own volume.
-    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=gpui-smoke-${{ matrix.backend }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -67,7 +65,7 @@ jobs:
   windows:
     if: inputs.windows
     name: Windows window
-    runs-on: namespace-profile-16x32-windows-2022-gpui
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -105,7 +103,7 @@ jobs:
   metal:
     if: inputs.metal
     name: Headless Metal atlas uploads
-    runs-on: namespace-profile-mac-large;overrides.cache-tag=gpui-metal
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       BENCH_MEASUREMENT: wall-time
@@ -135,9 +133,7 @@ jobs:
   wasm:
     if: inputs.web
     name: Stable Wasm and threaded Chromium
-    # Jobs on one runner profile share a cache volume, and the job that
-    # finishes last replaces it. A cache tag gives this build its own volume.
-    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-wasm
+    runs-on: ubuntu-22.04
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -147,11 +143,13 @@ jobs:
         with: *cache
       # The gallery is its own workspace, so its build is outside ./target.
       - name: Cache the gallery build and Trunk's tools
-        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/gpui_platform_web/examples/hello_web/target
             ~/.cache/trunk
+          key: wasm-gallery-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: wasm-gallery-
       - name: Check single-threaded Wasm on the workspace toolchain
         run: |
           rustup target add wasm32-unknown-unknown
@@ -202,7 +200,7 @@ jobs:
   ios-simulator:
     if: inputs.ios
     name: iOS simulator app and native text input
-    runs-on: namespace-profile-mac-large-xcode26
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
