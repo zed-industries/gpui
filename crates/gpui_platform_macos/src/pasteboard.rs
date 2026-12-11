@@ -171,7 +171,9 @@ impl Pasteboard {
             [ClipboardEntry::Image(image)] => {
                 self.write_image(image);
             }
-            [ClipboardEntry::ExternalPaths(_)] => {}
+            [ClipboardEntry::ExternalPaths(paths)] => {
+                self.write_files(paths);
+            }
             _ => {
                 // Agus NB: We're currently only writing string entries to the clipboard when we have more than one.
                 //
@@ -199,6 +201,26 @@ impl Pasteboard {
 
                 self.write_plaintext(&combined);
             }
+        }
+    }
+
+    fn write_files(&self, paths: &ExternalPaths) {
+        let path_strings = paths
+            .paths()
+            .iter()
+            .map(|path| NSString::from_str(&path.to_string_lossy()))
+            .collect::<Vec<_>>();
+        let paths_array = NSArray::from_retained_slice(&path_strings);
+        #[expect(
+            deprecated,
+            reason = "Preserve the existing file-copy pasteboard format"
+        )]
+        let filenames_type = unsafe { NSFilenamesPboardType };
+        let types = NSArray::from_slice(&[filenames_type]);
+        unsafe {
+            self.inner.declareTypes_owner(&types, None);
+            self.inner
+                .setPropertyList_forType(&paths_array, filenames_type);
         }
     }
 
@@ -441,6 +463,32 @@ mod tests {
                 assert_eq!(s.metadata, None);
             }
             other => panic!("expected String, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_write_external_paths() {
+        let pasteboard = Pasteboard::unique();
+        let paths = [
+            PathBuf::from("/file.txt"),
+            PathBuf::from("/some file with spaces.txt"),
+            PathBuf::from("/dir/image.png"),
+        ];
+
+        let item = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                paths.iter().cloned().collect(),
+            ))],
+        };
+        pasteboard.write(item);
+
+        let item = pasteboard.read().expect("should read clipboard item");
+
+        match &item.entries[0] {
+            ClipboardEntry::ExternalPaths(ep) => {
+                assert_eq!(ep.paths(), &paths);
+            }
+            other => panic!("expected ExternalPaths, got {:?}", other),
         }
     }
 
