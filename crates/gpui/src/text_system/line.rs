@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WindowTextSystem,
+    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -536,6 +536,7 @@ fn paint_line(
         &mut Window,
     ),
 ) -> Result<()> {
+    window.invalidator.debug_assert_paint();
     let content_mask = window.content_mask();
     if is_outside_content_mask(
         origin,
@@ -544,9 +545,8 @@ fn paint_line(
         decoration_runs,
         wrap_boundaries,
         &content_mask.bounds,
-        window,
+        window.text_system(),
     ) {
-        window.invalidator.debug_assert_paint();
         return Ok(());
     }
 
@@ -606,7 +606,6 @@ fn paint_line(
                             underline_style,
                             window,
                         );
-                        glyph_state = window.glyph_paint_state();
                         if glyph.index < run_end {
                             underline_origin.x = origin.x;
                             underline_origin.y += line_height;
@@ -721,7 +720,6 @@ fn paint_line(
                             &underline_style,
                             window,
                         );
-                        glyph_state = window.glyph_paint_state();
                     }
 
                     if let Some((mut strikethrough_origin, strikethrough_style)) =
@@ -816,38 +814,45 @@ fn is_outside_content_mask(
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
     mask: &Bounds<Pixels>,
-    window: &Window,
+    text_system: &WindowTextSystem,
 ) -> bool {
-    if !(line_height >= px(0.)) {
+    // Culling relies on wrapped rows only moving down, which a negative or NaN line height breaks.
+    if line_height < px(0.) || line_height.0.is_nan() {
         return false;
     }
-    if origin.y < mask.bottom() {
-        let mut last_row_y = origin.y;
+    let below_mask = origin.y >= mask.bottom();
+    // Most lines start inside the mask, so rule them out before scanning the decorations.
+    if !below_mask && origin.y >= mask.top() {
+        return false;
+    }
+    if decoration_runs
+        .iter()
+        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
+    {
+        return false;
+    }
+    if below_mask {
+        return true;
+    }
+    let mut last_row_y = origin.y;
+    // Add `line_height` once per wrap, as paint_line does, rather than multiplying by the wrap
+    // count: in f32 the two can differ by a few ULPs, and the cull decision has to match the
+    // per-glyph check exactly, even for a glyph that only touches the mask's edge. The loop also
+    // stops at the first row that reaches the mask.
+    for _ in wrap_boundaries {
+        last_row_y += line_height;
         if last_row_y >= mask.top() {
             return false;
         }
-        // Match paint_line's repeated += rounding instead of multiplying by len.
-        for _ in wrap_boundaries {
-            last_row_y += line_height;
-            if last_row_y >= mask.top() {
-                return false;
-            }
-        }
-        let text_system = window.text_system();
-        if !layout.runs.iter().all(|run| {
-            last_row_y
-                + text_system
-                    .bounding_box(run.font_id, layout.font_size)
-                    .size
-                    .height
-                <= mask.top()
-        }) {
-            return false;
-        }
     }
-    !decoration_runs
-        .iter()
-        .any(|run| run.underline.is_some() || run.strikethrough.is_some())
+    layout.runs.iter().all(|run| {
+        last_row_y
+            + text_system
+                .bounding_box(run.font_id, layout.font_size)
+                .size
+                .height
+            <= mask.top()
+    })
 }
 
 /// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
@@ -1816,7 +1821,7 @@ mod tests {
                         culled,
                         &wraps,
                         &mask,
-                        window
+                        window.text_system()
                     ));
                     assert_eq!(paint(origin, &plain, window), "[]");
                     assert_eq!(
@@ -1838,92 +1843,6 @@ mod tests {
                 }
                 assert!(painted_lines > 0);
             });
-        });
-    }
-
-    #[test]
-    fn test_underline_handler_background_change_updates_subpixel_rendering() {
-        let mut cx = TestAppContext::build_with_text_system(
-            crate::TestDispatcher::new(0),
-            None,
-            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
-        );
-        test_underline_handler_at_scales(&mut cx, |window, cx| {
-            window
-                .platform_window
-                .as_test()
-                .unwrap()
-                .set_subpixel_rendering_supported(true);
-            window.set_background_appearance(crate::WindowBackgroundAppearance::Opaque);
-            cx.set_text_rendering_mode(crate::TextRenderingMode::Subpixel);
-
-            let line = ShapedLine {
-                layout: Arc::new(LineLayout {
-                    font_size: px(16.),
-                    width: px(16.),
-                    ascent: px(12.),
-                    descent: px(4.),
-                    runs: vec![ShapedRun {
-                        font_id: FontId(1),
-                        glyphs: [
-                            ShapedGlyph {
-                                id: GlyphId(1),
-                                position: point(px(0.), px(0.)),
-                                index: 0,
-                                is_emoji: false,
-                            },
-                            ShapedGlyph {
-                                id: GlyphId(2),
-                                position: point(px(8.), px(0.)),
-                                index: 1,
-                                is_emoji: false,
-                            },
-                        ]
-                        .into_iter()
-                        .collect(),
-                    }],
-                    len: 2,
-                }),
-                text: "AB".into(),
-                decoration_runs: smallvec::smallvec![
-                    DecorationRun {
-                        len: 1,
-                        color: black(),
-                        background_color: None,
-                        underline: Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(black()),
-                            wavy: false,
-                        }),
-                        strikethrough: None,
-                    },
-                    DecorationRun {
-                        len: 1,
-                        color: black(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    },
-                ],
-            };
-
-            window.next_frame.scene.clear();
-            line.paint_with_underline_handler(
-                point(px(4.), px(4.)),
-                px(20.),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-                |_, _, _, _, window| {
-                    window
-                        .set_background_appearance(crate::WindowBackgroundAppearance::Transparent);
-                },
-            )
-            .unwrap();
-
-            assert_eq!(window.next_frame.scene.subpixel_sprites.len(), 1);
-            assert_eq!(window.next_frame.scene.monochrome_sprites.len(), 1);
         });
     }
 

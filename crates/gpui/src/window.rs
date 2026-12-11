@@ -1453,16 +1453,20 @@ enum InputModality {
     Touch,
 }
 
-/// What painting a glyph needs from the window, resolved lazily on the first visible
-/// non-emoji glyph and cached across the rest of a `paint_line` call.
+/// What painting a glyph needs from the window.
 pub(crate) struct GlyphPaintState {
     content_mask: ContentMask<ScaledPixels>,
-    can_use_subpixel_rendering: Option<bool>,
     resolved_font: Option<(FontId, Pixels)>,
     subpixel_rendering: bool,
     raw_color: Option<Hsla>,
     color: Hsla,
     dilation: u8,
+}
+
+/// Subpixel text needs both platform support and an opaque background to blend against.
+fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
+    platform_window.is_subpixel_rendering_supported()
+        && platform_window.background_appearance() == WindowBackgroundAppearance::Opaque
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
@@ -1547,6 +1551,9 @@ pub struct Window {
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    /// Whether the platform window can show subpixel text, read once per frame because some
+    /// platforms borrow or lock the window to answer.
+    can_use_subpixel_rendering: bool,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -2060,6 +2067,7 @@ impl Window {
         platform_window.set_background_appearance(window_background);
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
+        let can_use_subpixel_rendering = can_use_subpixel_rendering(platform_window.as_ref());
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
 
         #[cfg(not(target_family = "wasm"))]
@@ -2757,6 +2765,7 @@ impl Window {
             text_system,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
+            can_use_subpixel_rendering,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
@@ -3783,6 +3792,9 @@ impl Window {
     }
 
     /// Sets the window background appearance.
+    ///
+    /// Text is drawn with the rendering mode chosen for the appearance at the start of the frame,
+    /// so a change made while painting applies to text from the next frame.
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
@@ -4224,6 +4236,7 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -5718,7 +5731,6 @@ impl Window {
     pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
         GlyphPaintState {
             content_mask: self.snapped_content_mask(),
-            can_use_subpixel_rendering: None,
             resolved_font: None,
             subpixel_rendering: false,
             raw_color: None,
@@ -5738,15 +5750,7 @@ impl Window {
     ) -> Result<()> {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
-            // Some platforms lock the window to read its background appearance, so it's read at
-            // most once per state, and only when the platform supports subpixel rendering.
-            let can_use_subpixel_rendering =
-                *state.can_use_subpixel_rendering.get_or_insert_with(|| {
-                    self.platform_window.is_subpixel_rendering_supported()
-                        && self.platform_window.background_appearance()
-                            == WindowBackgroundAppearance::Opaque
-                });
-            state.subpixel_rendering = can_use_subpixel_rendering
+            state.subpixel_rendering = self.can_use_subpixel_rendering
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()
