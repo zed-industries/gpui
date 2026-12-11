@@ -941,7 +941,7 @@ fn wayland_socket_path(environment: &GraphicalEnvironment) -> anyhow::Result<Pat
 fn wl_seat_version(version: u32) -> anyhow::Result<u32> {
     // We rely on the wl_pointer.frame event
     const WL_SEAT_MIN_VERSION: u32 = 5;
-    const WL_SEAT_MAX_VERSION: u32 = 9;
+    const WL_SEAT_MAX_VERSION: u32 = 10;
 
     if version < WL_SEAT_MIN_VERSION {
         anyhow::bail!(
@@ -2262,6 +2262,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         drop(state);
                         focused_window.handle_input(input);
                     }
+                    wl_keyboard::KeyState::Repeated => {
+                        if let Some(input) =
+                            repeated_key_input(keymap_state, state.modifiers, keycode)
+                        {
+                            drop(state);
+                            focused_window.handle_input(input);
+                        }
+                    }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
@@ -2280,6 +2288,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             _ => {}
         }
     }
+}
+
+fn repeated_key_input(
+    keymap_state: &xkb::State,
+    modifiers: Modifiers,
+    keycode: Keycode,
+) -> Option<PlatformInput> {
+    if keymap_state.key_get_one_sym(keycode).is_modifier_key() {
+        return None;
+    }
+
+    Some(PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: keystroke_from_xkb(keymap_state, modifiers, keycode),
+        is_held: true,
+        prefer_character_input: false,
+    }))
 }
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
@@ -3297,6 +3321,53 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn binds_seat_version_with_server_side_key_repeat() {
+        assert_eq!(wl_seat_version(10).expect("repeated key state"), 10);
+        assert_eq!(wl_seat_version(11).expect("newer seat version"), 10);
+    }
+
+    fn us_keymap() -> xkb::Keymap {
+        // Compiles the layout from local XKB files, unlike the keymaps compositors send.
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            "us",
+            "",
+            None,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile")
+    }
+
+    #[test]
+    fn dispatches_repeats_of_a_press_an_input_method_consumed() {
+        let keymap = us_keymap();
+        let keymap_state = xkb::State::new(&keymap);
+        let backspace = keymap
+            .key_by_name("BKSP")
+            .expect("test key should exist in the keymap");
+        let left_shift = keymap
+            .key_by_name("LFSH")
+            .expect("test key should exist in the keymap");
+
+        // An input method consumed the press of Backspace while it deleted composed text, then
+        // let the compositor's repeats through, so no press precedes this repeat.
+        let input = repeated_key_input(&keymap_state, Modifiers::default(), backspace);
+        assert!(
+            matches!(
+                &input,
+                Some(PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: true, .. }))
+                    if keystroke.key == "backspace"
+            ),
+            "expected a held Backspace key down, got {input:?}"
+        );
+
+        assert!(repeated_key_input(&keymap_state, Modifiers::default(), left_shift).is_none());
     }
 
     #[derive(Clone)]
