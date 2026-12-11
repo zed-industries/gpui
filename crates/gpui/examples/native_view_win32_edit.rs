@@ -7,7 +7,10 @@
 //!   hides and shows the card whatever the control does with keys.
 //! - Click the bar at the top, which takes keyboard input from the control, then
 //!   click back into the control.
-//! - Resize the window. The control follows its element.
+//! - Resize the window. The controls follow their elements.
+//!
+//! A second, smaller edit control is painted after the first, so it shows above
+//! it, and its element is larger than the box that clips it.
 
 #[cfg(target_os = "windows")]
 #[path = "example_support/fonts.rs"]
@@ -28,59 +31,73 @@ mod example {
                 SetLayeredWindowAttributes, WINDOW_STYLE, WS_EX_LAYERED, WS_POPUP,
             },
         },
-        core::w,
+        core::{PCWSTR, w},
     };
 
     actions!(native_view_win32_edit_example, [ToggleCard]);
 
     struct Example {
         edit: NativeView,
+        note: NativeView,
         bar_focus: FocusHandle,
         shows_card: bool,
         clicks: usize,
     }
 
+    fn edit_control(text: PCWSTR, window: &mut Window, cx: &mut App) -> NativeView {
+        let style = WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
+        // A GPUI window has no surface for its child windows to paint on, so a
+        // control that paints with GDI needs one of its own, which a layered
+        // window has. A window that presents a swap chain doesn't.
+        //
+        // SAFETY: This creates a window of a system class from static strings,
+        // on the thread that runs the app. It has no parent yet, and stays
+        // hidden until GPUI shows it.
+        let edit = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED,
+                w!("EDIT"),
+                text,
+                style,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("creating the edit control");
+        // SAFETY: The edit control is live and layered.
+        unsafe { SetLayeredWindowAttributes(edit, COLORREF(0), 255, LWA_ALPHA) }
+            .expect("making the edit control opaque");
+        let edit = NonNull::new(edit.0).expect("the edit control has a handle");
+        // SAFETY: The handle is the live edit control, which this thread created.
+        unsafe { NativeView::new(edit, window, cx) }
+            .expect("this example needs DirectComposition, which composites native views")
+    }
+
     impl Example {
         fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-            let style =
-                WS_POPUP | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
-            // A GPUI window has no surface for its child windows to paint on,
-            // so a control that paints with GDI needs one of its own, which a
-            // layered window has. A window that presents a swap chain doesn't.
-            //
-            // SAFETY: This creates a window of a system class from static
-            // strings, on the thread that runs the app. It has no parent yet,
-            // and stays hidden until GPUI shows it.
-            let edit = unsafe {
-                CreateWindowExW(
-                    WS_EX_LAYERED,
-                    w!("EDIT"),
-                    w!("A Win32 edit control, beneath GPUI's content.\r\n\r\nType here."),
-                    style,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .expect("creating the edit control");
-            // SAFETY: The edit control is live and layered.
-            unsafe { SetLayeredWindowAttributes(edit, COLORREF(0), 255, LWA_ALPHA) }
-                .expect("making the edit control opaque");
-            let edit = NonNull::new(edit.0).expect("the edit control has a handle");
-            // SAFETY: The handle is the live edit control, which this thread created.
-            let edit = unsafe { NativeView::new(edit, window, cx) }
-                .expect("this example needs DirectComposition, which composites native views");
+            let edit = edit_control(
+                w!("A Win32 edit control, beneath GPUI's content.\r\n\r\nType here."),
+                window,
+                cx,
+            );
+            let note = edit_control(
+                w!("A second control, above the first and clipped by its box."),
+                window,
+                cx,
+            );
             edit.reserve_action::<ToggleCard>();
             edit.set_background(rgb(0xffffff), cx);
             window.focus(&edit.focus_handle(cx), cx);
 
             Self {
                 edit,
+                note,
                 bar_focus: cx.focus_handle(),
                 shows_card: true,
                 clicks: 0,
@@ -120,6 +137,16 @@ mod example {
                         .m(px(16.))
                         .relative()
                         .child(self.edit.clone())
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(24.))
+                                .bottom(px(24.))
+                                .w(px(220.))
+                                .h(px(72.))
+                                .overflow_hidden()
+                                .child(div().w(px(320.)).h(px(120.)).child(self.note.clone())),
+                        )
                         .when(self.shows_card, |this| {
                             this.child(
                                 div()

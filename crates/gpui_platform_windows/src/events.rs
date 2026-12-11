@@ -1468,6 +1468,11 @@ impl WindowsWindowInner {
         self.report_visibility();
         if wparam.0 == 1 {
             self.draw_window(handle, false);
+            // The window is visible once this message has been handled.
+            let this = self.clone();
+            self.executor
+                .spawn(async move { this.state.native_views.repaint() })
+                .detach();
         }
         None
     }

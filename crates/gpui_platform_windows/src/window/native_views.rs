@@ -189,6 +189,25 @@ impl NativeViews {
         Some(*id)
     }
 
+    /// Asks the shown views to paint. Windows doesn't ask a layered child
+    /// window that was shown while its parent was hidden.
+    pub(crate) fn repaint(&self) {
+        let shown = self.shown.borrow().clone();
+        for (id, _) in shown {
+            if let Some(hwnd) = self.hwnd(id) {
+                // SAFETY: This fails harmlessly if the window has been destroyed.
+                _ = unsafe {
+                    RedrawWindow(
+                        Some(hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                    )
+                };
+            }
+        }
+    }
+
     /// Tells GPUI that the user moved keyboard input to a view.
     pub(crate) fn notify_focused(&self, id: NativeViewId) {
         if let Some(mut callback) = self.focused_callback.take() {
