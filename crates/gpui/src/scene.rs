@@ -39,6 +39,8 @@ impl PaddedBool32 {
 }
 
 struct Layer {
+    /// Index of the layer's `StartLayer` in the scene's paint operations.
+    start: usize,
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
@@ -135,6 +137,7 @@ impl Scene {
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
+            start: self.paint_operations.len(),
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
@@ -145,22 +148,14 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
-        let layer = self
-            .layer_stack
-            .pop()
-            .and_then(|index| self.layers.get(index));
-        // A layer whose primitives directly follow its start has no nested
-        // layers, so replaying it can insert them all with these bounds.
+        let layer = self.layer_stack.pop().map(|index| &self.layers[index]);
+        // A layer whose primitives fill everything after its start has no
+        // nested layers, so replaying it can insert them all with these bounds.
         if let Some(layer) = layer
             && !layer.has_native_view
-            && let [primitives] = layer.primitives.as_slice()
-            && primitives.end == self.paint_operations.len()
-            && let Some(start @ PaintOperation::StartLayer(_)) = primitives
-                .start
-                .checked_sub(1)
-                .and_then(|start| self.paint_operations.get_mut(start))
+            && layer.primitives.as_slice() == [layer.start + 1..self.paint_operations.len()]
         {
-            *start = PaintOperation::StartLayer(Some(LayerBounds {
+            self.paint_operations[layer.start] = PaintOperation::StartLayer(Some(LayerBounds {
                 bounds: layer.bounds,
                 max_kind: layer.max_kind,
                 max_shared_kind: layer.max_shared_kind,
@@ -212,25 +207,25 @@ impl Scene {
             let PaintOperation::Primitive(primitive) = &paint_operations[index] else {
                 continue;
             };
-            let primitive = primitive.clone();
             if primitive.kind() == PrimitiveKind::NativeView {
-                self.insert_layer_part(std::mem::take(&mut part));
-                self.insert_layer_part(vec![primitive]);
+                self.insert_layer_part(&part);
+                part.clear();
+                self.insert_layer_part(&[primitive]);
             } else {
                 part.push(primitive);
             }
         }
-        self.insert_layer_part(part);
+        self.insert_layer_part(&part);
     }
 
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
+    fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
         let Some(first) = primitives.first() else {
             return;
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
+        for primitive in primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
@@ -239,7 +234,7 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
-        for primitive in &primitives {
+        for primitive in primitives {
             self.push_primitive(primitive, order);
         }
     }
@@ -256,9 +251,8 @@ impl Scene {
         }
 
         let kind = primitive.kind();
-        if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.layers.get_mut(layer)
-        {
+        if let Some(&layer) = self.layer_stack.last() {
+            let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
@@ -315,11 +309,10 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        let operations = &prev_scene.paint_operations[range];
+        let mut operations = &prev_scene.paint_operations[range];
         self.paint_operations.reserve(operations.len());
-        let mut index = 0;
-        while index < operations.len() {
-            match &operations[index] {
+        while let [operation, rest @ ..] = operations {
+            match operation {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
@@ -330,72 +323,67 @@ impl Scene {
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
-                    index += 1;
+                    operations = rest;
                 }
-                PaintOperation::StartLayer(layer_bounds) => {
-                    if self.layer_stack.is_empty()
-                        && let Some(layer_bounds) = layer_bounds
-                        && let Some(next_index) = self.try_replay_flat_layer(
-                            operations,
-                            layer_bounds,
-                            &prev_scene.animations,
-                            index + 1,
-                        )
-                    {
-                        index = next_index;
-                    } else {
-                        self.push_layer();
-                        index += 1;
+                PaintOperation::StartLayer(_) => {
+                    match self.try_replay_flat_layer(operations, &prev_scene.animations) {
+                        Some(consumed) => operations = &operations[consumed..],
+                        None => {
+                            self.push_layer();
+                            operations = rest;
+                        }
                     }
                 }
                 PaintOperation::EndLayer => {
                     self.pop_layer();
-                    index += 1;
+                    operations = rest;
                 }
             }
         }
     }
 
-    /// Replays a layer without nested layers in one insertion, returning the
-    /// index after its `EndLayer`.
+    /// Replays a layer without nested layers in one insertion when it is at
+    /// the top level, returning how many operations it consumed.
+    ///
+    /// `operations` starts at the layer's `StartLayer`.
     fn try_replay_flat_layer(
         &mut self,
         operations: &[PaintOperation],
-        layer_bounds: &LayerBounds,
         prev_animations: &[SpriteAnimation],
-        start: usize,
     ) -> Option<usize> {
-        let mut end = start;
-        loop {
-            match operations.get(end)? {
-                PaintOperation::Primitive(primitive) => {
-                    // Animated sprites have to be registered with this scene.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
-                        && prev_animations.get(sprite.animation.0 as usize).is_some()
-                    {
-                        return None;
-                    }
-                    end += 1;
-                }
-                PaintOperation::EndLayer => break,
-                PaintOperation::StartLayer(_) => return None,
-            }
+        if !self.layer_stack.is_empty() {
+            return None;
         }
-        if end > start {
+        let [PaintOperation::StartLayer(Some(layer_bounds)), body @ ..] = operations else {
+            return None;
+        };
+        // Animated sprites have to be registered with this scene.
+        let is_animated = |primitive: &Primitive| {
+            matches!(primitive, Primitive::MonochromeSprite(sprite)
+                if prev_animations.get(sprite.animation.0 as usize).is_some())
+        };
+        let end = body.iter().position(|operation| {
+            !matches!(operation, PaintOperation::Primitive(primitive) if !is_animated(primitive))
+        })?;
+        let (primitives, [PaintOperation::EndLayer, ..]) = body.split_at(end) else {
+            return None;
+        };
+        if !primitives.is_empty() {
             let order = self.primitive_bounds.insert(
                 layer_bounds.bounds,
                 layer_bounds.max_kind,
                 layer_bounds.max_shared_kind,
             );
-            for operation in &operations[start..end] {
+            for operation in primitives {
                 if let PaintOperation::Primitive(primitive) = operation {
                     self.push_primitive(primitive, order);
                 }
             }
         }
+        let consumed = end + 2;
         self.paint_operations
-            .extend(operations[start - 1..=end].iter().cloned());
-        Some(end + 1)
+            .extend(operations[..consumed].iter().cloned());
+        Some(consumed)
     }
 
     pub fn finish(&mut self) {
@@ -1452,6 +1440,30 @@ mod tests {
         scene.batches().map(|batch| batch.label()).collect()
     }
 
+    /// Whether each layer, in paint order, recorded its bounds for replay.
+    fn recorded_layer_bounds(scene: &Scene) -> Vec<bool> {
+        scene
+            .paint_operations
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::StartLayer(bounds) => Some(bounds.is_some()),
+                PaintOperation::Primitive(_) | PaintOperation::EndLayer => None,
+            })
+            .collect()
+    }
+
+    fn draw_orders(scene: &Scene) -> [Vec<DrawOrder>; 3] {
+        [
+            scene.quads.iter().map(|quad| quad.order).collect(),
+            scene
+                .underlines
+                .iter()
+                .map(|underline| underline.order)
+                .collect(),
+            scene.native_views.iter().map(|view| view.order).collect(),
+        ]
+    }
+
     #[test]
     fn a_native_view_in_a_layer_is_covered_by_what_the_layer_paints_after_it() {
         let mut scene = Scene::default();
@@ -1611,16 +1623,25 @@ mod tests {
         first.insert_primitive(quad(0.));
         first.pop_layer();
 
+        // Only layers without nested layers or native views record their
+        // bounds, which is what lets replay take the fast path.
+        let flat_layers = [true, false, false, true, false];
+        assert_eq!(recorded_layer_bounds(&first), flat_layers);
+
         let expected = batch_labels(&mut first);
 
         // Replay twice in a row to verify repeated replays preserve batching.
         let mut second = Scene::default();
         second.replay(0..first.len(), &first);
+        assert_eq!(recorded_layer_bounds(&second), flat_layers);
         assert_eq!(batch_labels(&mut second), expected);
+        assert_eq!(draw_orders(&second), draw_orders(&first));
 
         let mut third = Scene::default();
         third.replay(0..second.len(), &second);
+        assert_eq!(recorded_layer_bounds(&third), flat_layers);
         assert_eq!(batch_labels(&mut third), expected);
+        assert_eq!(draw_orders(&third), draw_orders(&first));
 
         // Replaying a flat layer inside an already-open layer falls back cleanly.
         let mut nested = Scene::default();
