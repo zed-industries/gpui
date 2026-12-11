@@ -1031,6 +1031,36 @@ impl FaceGlyph {
     }
 }
 
+/// Shaping a line again after adding fonts lays it out afresh instead of returning the layout
+/// cached before, because the added fonts can change which font a run resolves to.
+#[test]
+fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "cached text".into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+
+    let first_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    let cached_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    assert!(std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**cached_layout
+    ));
+
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+
+    let refreshed_layout = window_text_system.shape_line(text, px(14.), &runs, None);
+    assert!(!std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**refreshed_layout
+    ));
+    Ok(())
+}
+
 /// The glyph shaped for the character at `index`.
 fn shaped_glyph_at(
     text_system: &dyn PlatformTextSystem,
