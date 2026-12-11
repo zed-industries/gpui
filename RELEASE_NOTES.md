@@ -14,8 +14,9 @@ an application using GPUI could notice:
 - Bug fixes that applications could observe.
 - New platform support, or changes to system requirements or dependencies.
 
-Changes to CI, tests, examples, internal refactoring, and documentation don't
-need an entry.
+Changes to CI, tests, benchmarks, examples, internal refactoring, and
+documentation don't need an entry. Neither do changes to benchmark and test
+tooling, such as APIs behind the `bench-support` and `test-support` features.
 
 Write one line per change, prefixed with the main crate, in the section that
 fits:
