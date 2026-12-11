@@ -633,11 +633,11 @@ impl Primitive {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
-            Primitive::Shadow(_)
-            | Primitive::Quad(_)
-            | Primitive::Path(_)
+            Primitive::Quad(quad) => quad.transformation,
+            Primitive::Shadow(shadow) => shadow.transformation,
+            Primitive::PolychromeSprite(sprite) => sprite.transformation,
+            Primitive::Path(_)
             | Primitive::Underline(_)
-            | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
@@ -975,6 +975,11 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    /// The element transform this was painted under (`Window::with_element_transformation`),
+    /// in scaled pixels.
+    pub transformation: TransformationMatrix,
+    /// Keeps the record a whole number of 16-byte texels for the WebGL instance decoder.
+    pub transformation_pad: [u32; 2],
 }
 
 impl From<Quad> for Primitive {
@@ -1019,6 +1024,9 @@ pub struct Shadow {
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
     pub pad: u32, // align to 8 bytes
+    /// The element transform this was painted under (`Window::with_element_transformation`),
+    /// in scaled pixels.
+    pub transformation: TransformationMatrix,
 }
 
 impl From<Shadow> for Primitive {
@@ -1262,6 +1270,9 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    /// The element transform this was painted under (`Window::with_element_transformation`),
+    /// in scaled pixels.
+    pub transformation: TransformationMatrix,
 }
 
 impl From<PolychromeSprite> for Primitive {

@@ -207,6 +207,35 @@ fn distance_from_clip_rect_transformed(unit_vertex: vec2<f32>, bounds: Bounds, c
     return distance_from_clip_rect_impl(transformed, clip_bounds);
 }
 
+// Element transformations (`Window::with_element_transformation`) on quads,
+// shadows and polychrome sprites. A transformed primitive is drawn from its whole
+// transformed rectangle; the fragment maps its window position back into the
+// primitive's own space for the SDF and clips against the content mask itself.
+fn is_unit_transformation(t: TransformationMatrix) -> bool {
+    return all(t.rotation_scale[0] == vec2<f32>(1.0, 0.0))
+        && all(t.rotation_scale[1] == vec2<f32>(0.0, 1.0))
+        && all(t.translation == vec2<f32>(0.0));
+}
+
+fn apply_transformation(t: TransformationMatrix, p: vec2<f32>) -> vec2<f32> {
+    // Rust stores rotation_scale row-major, hence the transpose
+    return transpose(t.rotation_scale) * p + t.translation;
+}
+
+fn untransform_point(t: TransformationMatrix, p: vec2<f32>) -> vec2<f32> {
+    let m = transpose(t.rotation_scale);
+    let d = determinant(m);
+    if (d == 0.0) {
+        return vec2<f32>(-1.0e9);
+    }
+    let inv = mat2x2<f32>(vec2<f32>(m[1][1], -m[0][1]), vec2<f32>(-m[1][0], m[0][0])) * (1.0 / d);
+    return inv * (p - t.translation);
+}
+
+fn outside_bounds(p: vec2<f32>, b: Bounds) -> bool {
+    return any(p < b.origin) || any(p >= b.origin + b.size);
+}
+
 struct ClippedVertex {
     position: vec2<f32>,
     // The corner as a fraction of the original bounds.
@@ -521,6 +550,8 @@ struct Quad {
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+    transformation: TransformationMatrix,
+    transformation_pad: vec2<u32>,
 }
 
 fn has_rounded_corners(corner_radii: Corners) -> bool {
@@ -552,7 +583,8 @@ fn is_opaque_rectangle(quad: Quad) -> bool {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
+        && !has_border(quad.border_widths)
+        && is_unit_transformation(quad.transformation);
 }
 
 struct QuadVarying {
@@ -576,12 +608,17 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     }
 
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
-    out.position = to_device_position_impl(clipped.position);
+    let transformed = !is_unit_transformation(quad.transformation);
+    if (transformed) {
+        out.position = to_device_position_transformed(unit_vertex, quad.bounds, quad.transformation);
+    } else {
+        let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+        out.position = to_device_position_impl(clipped.position);
+    }
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
+    let simple = !transformed && !is_shaped(quad) && quad.background.tag == 0u;
     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
@@ -597,14 +634,21 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     }
 
     let quad = load_quad(input.quad_id);
+    var frag_position = input.position.xy;
+    if (!is_unit_transformation(quad.transformation)) {
+        if (outside_bounds(frag_position, quad.content_mask)) {
+            discard;
+        }
+        frag_position = untransform_point(quad.transformation, frag_position);
+    }
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
+    let background = background_color(prepared, quad.background, quad.bounds, frag_position);
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
     let size = quad.bounds.size;
     let half_size = size / 2.0;
-    let point = input.position.xy - quad.bounds.origin;
+    let point = frag_position - quad.bounds.origin;
     let center_to_point = point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -1006,6 +1050,7 @@ struct Shadow {
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
     pad: u32, // align to 8 bytes
+    transformation: TransformationMatrix,
 }
 
 struct ShadowVarying {
@@ -1088,8 +1133,12 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     var shadow = load_shadow(instance_id);
 
     var out = ShadowVarying();
-    let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
-    out.position = to_device_position_impl(clipped.position);
+    if (!is_unit_transformation(shadow.transformation)) {
+        out.position = to_device_position_transformed(unit_vertex, shadow.bounds, shadow.transformation);
+    } else {
+        let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+        out.position = to_device_position_impl(clipped.position);
+    }
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
@@ -1104,23 +1153,30 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     let shadow = load_shadow(input.shadow_id);
+    var frag_position = input.position.xy;
+    if (!is_unit_transformation(shadow.transformation)) {
+        if (outside_bounds(frag_position, shadow.content_mask)) {
+            discard;
+        }
+        frag_position = untransform_point(shadow.transformation, frag_position);
+    }
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        let distance = quad_sdf(frag_position, shadow.shape_bounds, shadow.shape_corner_radii);
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
         let blur = PreparedBlurredRoundedRect(input.blur_shape, input.blur_r1,
                                               input.blur_exponent, input.blur_scale);
-        alpha = blurred_rounded_rect(input.position.xy - center, blur);
+        alpha = blurred_rounded_rect(frag_position - center, blur);
     }
 
     if (shadow.inset != 0u) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        let element_distance = quad_sdf(frag_position, shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
     }
 
@@ -1416,6 +1472,7 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    transformation: TransformationMatrix,
 }
 
 
@@ -1442,10 +1499,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = load_poly_sprite(instance_id);
 
     var out = PolySpriteVarying();
-    let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
-    let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+    let transformed = !is_unit_transformation(sprite.transformation);
+    if (transformed) {
+        out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+        out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    } else {
+        let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+        out.position = to_device_position_impl(clipped.position);
+        out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
+    }
+    let simple = !transformed && !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
@@ -1463,10 +1526,17 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
+    var frag_position = input.position.xy;
+    if (!is_unit_transformation(sprite.transformation)) {
+        if (outside_bounds(frag_position, sprite.content_mask)) {
+            discard;
+        }
+        frag_position = untransform_point(sprite.transformation, frag_position);
+    }
     if (sprite.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    let distance = quad_sdf(frag_position, sprite.bounds, sprite.corner_radii);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 

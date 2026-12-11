@@ -337,6 +337,8 @@ mod tests {
             border_color: color,
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
+            transformation: gpui::TransformationMatrix::unit(),
+            transformation_pad: [0; 2],
         }
     }
 
