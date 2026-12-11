@@ -483,6 +483,9 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        // Tiles inserted during paint are uploaded in one coalesced rectangle per
+        // atlas page before any draw samples them.
+        self.atlas.flush();
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;

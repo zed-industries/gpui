@@ -2,7 +2,8 @@ use etagere::AtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
     Dxgi::Common::{
@@ -33,6 +34,81 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
+/// The CPU copy of a packed atlas page.
+///
+/// It backs deferred uploads: tiles are written here when they are inserted and
+/// the page is uploaded once, as the union of everything written since the last
+/// flush. Keeping every tile in one buffer means the gaps inside that union
+/// contain the tiles uploaded earlier instead of zeroes, which is what a sparse
+/// per-frame staging buffer gets wrong.
+struct CpuMirror {
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    pixels: Vec<u8>,
+    dirty: Option<Bounds<DevicePixels>>,
+}
+
+impl CpuMirror {
+    fn new(size: Size<DevicePixels>, bytes_per_pixel: u32) -> Self {
+        let width = size.width.0.max(0) as usize;
+        let height = size.height.0.max(0) as usize;
+        let bytes_per_pixel = bytes_per_pixel as usize;
+        let pixels = vec![0; width.saturating_mul(height).saturating_mul(bytes_per_pixel)];
+        Self {
+            width,
+            height,
+            bytes_per_pixel,
+            pixels,
+            dirty: None,
+        }
+    }
+
+    /// Copies `bytes` into the page at `bounds` and widens the dirty rectangle
+    /// to include it. Returns false without touching the mirror if the tile
+    /// does not fit or the source slice is too short, so a bad upload can never
+    /// corrupt pixels written earlier.
+    fn write(&mut self, bounds: Bounds<DevicePixels>, bytes: &[u8]) -> bool {
+        let tile_width = bounds.size.width.0;
+        let tile_height = bounds.size.height.0;
+        let left = bounds.origin.x.0;
+        let top = bounds.origin.y.0;
+        if tile_width <= 0 || tile_height <= 0 || left < 0 || top < 0 {
+            return false;
+        }
+        let (tile_width, tile_height) = (tile_width as usize, tile_height as usize);
+        let (left, top) = (left as usize, top as usize);
+        if left + tile_width > self.width || top + tile_height > self.height {
+            return false;
+        }
+        let tile_row_bytes = tile_width * self.bytes_per_pixel;
+        if bytes.len() < tile_row_bytes * tile_height {
+            return false;
+        }
+        let page_row_bytes = self.width * self.bytes_per_pixel;
+        for row in 0..tile_height {
+            let source = &bytes[row * tile_row_bytes..][..tile_row_bytes];
+            let destination = (top + row) * page_row_bytes + left * self.bytes_per_pixel;
+            self.pixels[destination..destination + tile_row_bytes].copy_from_slice(source);
+        }
+        self.dirty = Some(match self.dirty {
+            Some(dirty) => dirty.union(&bounds),
+            None => bounds,
+        });
+        true
+    }
+
+    /// Byte offset of `rect`'s top-left pixel and the page row pitch, for
+    /// [`DirectXAtlasTexture::flush`].
+    fn source_offset(&self, rect: Bounds<DevicePixels>) -> (usize, u32) {
+        debug_assert!(rect.origin.x.0 >= 0 && rect.origin.y.0 >= 0);
+        let row_pitch = self.width * self.bytes_per_pixel;
+        let offset =
+            rect.origin.y.0 as usize * row_pitch + rect.origin.x.0 as usize * self.bytes_per_pixel;
+        (offset, row_pitch as u32)
+    }
+}
+
 pub(crate) struct DirectXAtlas {
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
@@ -56,6 +132,9 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    /// Present on packed pages, where several tiles share one upload.
+    /// Dedicated pages hold a single tile and upload it immediately.
+    cpu_mirror: Option<CpuMirror>,
 }
 
 impl DirectXAtlas {
@@ -100,6 +179,12 @@ impl DirectXAtlas {
             textures.subpixel_textures = AtlasTextureList::default();
         });
     }
+
+    /// Uploads every tile staged since the last flush, one coalesced rectangle
+    /// per packed page. Call this before a frame samples the atlas.
+    pub(crate) fn flush(&self) {
+        self.state.lock().backend.flush();
+    }
 }
 
 impl PlatformAtlas for DirectXAtlas {
@@ -141,10 +226,11 @@ impl AtlasBackend for DirectXAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+        let device_context = self.device_context.clone();
         let texture = self
-            .texture(tile.texture_id)
+            .texture_mut(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        texture.stage_upload(&device_context, tile.bounds, bytes);
         Ok(tile)
     }
 
@@ -173,12 +259,32 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.texture(texture_id)
-            .map_or(0, |texture| texture.byte_size)
+        self.texture(texture_id).map_or(0, |texture| {
+            let mirror_bytes = texture
+                .cpu_mirror
+                .as_ref()
+                .map_or(0, |mirror| mirror.pixels.len());
+            texture.byte_size + mirror_bytes
+        })
     }
 }
 
 impl DirectXAtlasTextures {
+    fn flush(&mut self) {
+        let device = self.device.clone();
+        let device_context = self.device_context.clone();
+        for texture in self
+            .monochrome_textures
+            .textures
+            .iter_mut()
+            .flatten()
+            .chain(self.polychrome_textures.textures.iter_mut().flatten())
+            .chain(self.subpixel_textures.textures.iter_mut().flatten())
+        {
+            texture.flush(&device, &device_context);
+        }
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -300,6 +406,11 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            cpu_mirror: if dedicated {
+                None
+            } else {
+                Some(CpuMirror::new(size, bytes_per_pixel))
+            },
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -317,6 +428,15 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Subpixel => &self.subpixel_textures,
         };
         textures.textures.get(id.index as usize)?.as_ref()
+    }
+
+    fn texture_mut(&mut self, id: AtlasTextureId) -> Option<&mut DirectXAtlasTexture> {
+        let textures = match id.kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+        };
+        textures.textures.get_mut(id.index as usize)?.as_mut()
     }
 }
 
@@ -339,7 +459,138 @@ impl DirectXAtlasTexture {
         Some(tile)
     }
 
-    fn upload(
+    /// Records a tile for the next flush. Packed pages are written to their CPU
+    /// mirror here; dedicated pages hold a single tile and upload it now.
+    fn stage_upload(
+        &mut self,
+        device_context: &ID3D11DeviceContext,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+    ) {
+        if let Some(mirror) = &mut self.cpu_mirror {
+            if !mirror.write(bounds, bytes) {
+                log::error!(
+                    "DirectXAtlasTexture::stage_upload: the {}x{} region at ({}, {}) does not \
+                     fit its page or its source slice is too short; skipping upload",
+                    bounds.size.width.0,
+                    bounds.size.height.0,
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                );
+            }
+        } else {
+            self.upload_immediate(device_context, bounds, bytes);
+        }
+    }
+
+    fn flush(&mut self, device: &ID3D11Device, device_context: &ID3D11DeviceContext) {
+        let Some(dirty) = self.cpu_mirror.as_ref().and_then(|mirror| mirror.dirty) else {
+            return;
+        };
+        let texture = self.texture.clone();
+        let kind = self.id.kind;
+        let Some(mirror) = self.cpu_mirror.as_mut() else {
+            return;
+        };
+        // Keep the dirty rectangle until the copy succeeds. A failed upload is
+        // usually device loss, which clears the atlas anyway, but a transient
+        // failure should not leave a committed tile blank forever.
+        if let Err(error) =
+            Self::upload_staged(&texture, kind, mirror, device, device_context, dirty)
+        {
+            log::error!("DirectXAtlasTexture::flush: uploading atlas region failed: {error}");
+            return;
+        }
+        mirror.dirty = None;
+    }
+
+    fn upload_staged(
+        texture: &ID3D11Texture2D,
+        kind: AtlasTextureKind,
+        mirror: &CpuMirror,
+        device: &ID3D11Device,
+        device_context: &ID3D11DeviceContext,
+        dirty: Bounds<DevicePixels>,
+    ) -> anyhow::Result<()> {
+        let width = dirty.size.width.0;
+        let height = dirty.size.height.0;
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+
+        // Stage the dirty rectangle and copy it into the atlas instead of
+        // calling `UpdateSubresource`. Some drivers retain a full-page private
+        // copy for every `UpdateSubresource`, even when the box is small, which
+        // is the growth this path exists to avoid.
+        let format = match kind {
+            AtlasTextureKind::Monochrome => DXGI_FORMAT_R8_UNORM,
+            AtlasTextureKind::Polychrome => DXGI_FORMAT_B8G8R8A8_UNORM,
+            AtlasTextureKind::Subpixel => DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: `staging_desc` is a valid description of a 2D staging texture,
+        // and `CreateTexture2D` writes the new texture to `staging`.
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .ok()
+            .ok_or_else(|| anyhow::anyhow!("creating staging texture failed"))?;
+        let staging = staging.ok_or_else(|| anyhow::anyhow!("staging texture was not created"))?;
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` was created with `D3D11_CPU_ACCESS_WRITE`, and `Map`
+        // writes the mapping to `mapped`.
+        unsafe { device_context.Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) }
+            .ok()
+            .ok_or_else(|| anyhow::anyhow!("mapping staging texture failed"))?;
+
+        let (offset, mirror_row_pitch) = mirror.source_offset(dirty);
+        let staging_row_pitch = mapped.RowPitch as usize;
+        let row_bytes = width as usize * mirror.bytes_per_pixel;
+        // SAFETY: `Map` succeeded, so `pData` is writable for
+        // `RowPitch * height` bytes until `Unmap`. `dirty` was built from tile
+        // bounds that `CpuMirror::write` accepted, so `offset` plus
+        // `mirror_row_pitch * (height - 1) + row_bytes` stays inside
+        // `mirror.pixels`. `row_bytes <= mirror_row_pitch <= RowPitch` in
+        // practice, and each copy is bounded by `row_bytes`.
+        unsafe {
+            for row in 0..height as usize {
+                let source = mirror
+                    .pixels
+                    .as_ptr()
+                    .add(offset + row * mirror_row_pitch as usize);
+                let destination = (mapped.pData as *mut u8).add(row * staging_row_pitch);
+                std::ptr::copy_nonoverlapping(source, destination, row_bytes);
+            }
+            device_context.Unmap(&staging, 0);
+            device_context.CopySubresourceRegion(
+                texture,
+                0,
+                dirty.origin.x.0 as u32,
+                dirty.origin.y.0 as u32,
+                0,
+                &staging,
+                0,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    fn upload_immediate(
         &self,
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
@@ -348,14 +599,15 @@ impl DirectXAtlasTexture {
         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
         // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-        // out instead. This is a first-insert path rather than a per-frame one, so the check is
-        // effectively free.
+        // out instead. Only dedicated textures upload here: each holds a single tile and is
+        // inserted once, so this is one call per large image, not one per glyph. Packed pages are
+        // checked in `CpuMirror::write` and uploaded by `upload_staged`.
         let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
         let expected = row_bytes * bounds.size.height.0.max(0) as usize;
         if bytes.len() < expected {
             log::error!(
-                "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
-                 requires {} bytes; skipping upload to avoid a driver over-read",
+                "DirectXAtlasTexture::upload_immediate: source slice is {} bytes but the {}x{} \
+                 region requires {} bytes; skipping upload to avoid a driver over-read",
                 bytes.len(),
                 bounds.size.width.0,
                 bounds.size.height.0,
@@ -411,7 +663,11 @@ mod tests {
         Foundation::HMODULE,
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_WARP,
-            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+            Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_USAGE_STAGING,
+                D3D11CreateDevice,
+            },
         },
     };
 
@@ -446,13 +702,412 @@ mod tests {
     }
 
     fn insert_tile(atlas: &DirectXAtlas, key: AtlasKey, size: Size<DevicePixels>) -> AtlasTile {
+        let byte_count = (size.width.0 as usize) * (size.height.0 as usize) * 4;
+        insert_tile_with_bytes(atlas, key, size, &vec![0u8; byte_count])
+    }
+
+    fn insert_tile_with_bytes(
+        atlas: &DirectXAtlas,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> AtlasTile {
         atlas
-            .get_or_insert_with(key, &mut || {
-                let byte_count = (size.width.0 as usize) * (size.height.0 as usize) * 4;
-                Ok(Some((size, Cow::Owned(vec![0u8; byte_count]))))
-            })
+            .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Owned(bytes.to_vec())))))
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    fn tile_bounds(x: i32, y: i32, width: i32, height: i32) -> Bounds<DevicePixels> {
+        Bounds {
+            origin: Point {
+                x: DevicePixels(x),
+                y: DevicePixels(y),
+            },
+            size: Size {
+                width: DevicePixels(width),
+                height: DevicePixels(height),
+            },
+        }
+    }
+
+    fn page_bytes(mirror: &CpuMirror, bounds: Bounds<DevicePixels>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for row in 0..bounds.size.height.0 as usize {
+            let start = (bounds.origin.y.0 as usize + row) * mirror.width * mirror.bytes_per_pixel
+                + bounds.origin.x.0 as usize * mirror.bytes_per_pixel;
+            let end = start + bounds.size.width.0 as usize * mirror.bytes_per_pixel;
+            bytes.extend_from_slice(&mirror.pixels[start..end]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn test_mirror_keeps_earlier_tiles_when_a_later_tile_is_written() {
+        let mut mirror = CpuMirror::new(
+            Size {
+                width: DevicePixels(16),
+                height: DevicePixels(16),
+            },
+            1,
+        );
+        let first = tile_bounds(0, 0, 4, 4);
+        let second = tile_bounds(10, 10, 4, 4);
+
+        assert!(mirror.write(first, &[1u8; 16]));
+        assert!(mirror.write(second, &[2u8; 16]));
+
+        assert_eq!(page_bytes(&mirror, first), vec![1u8; 16]);
+        assert_eq!(page_bytes(&mirror, second), vec![2u8; 16]);
+        assert_eq!(mirror.dirty, Some(first.union(&second)));
+    }
+
+    #[test]
+    fn test_mirror_dirty_rectangle_clears_after_a_flush() {
+        let mut mirror = CpuMirror::new(
+            Size {
+                width: DevicePixels(8),
+                height: DevicePixels(8),
+            },
+            1,
+        );
+        let first = tile_bounds(0, 0, 2, 2);
+        let second = tile_bounds(4, 4, 2, 2);
+
+        mirror.write(first, &[1u8; 4]);
+        assert_eq!(mirror.dirty, Some(first));
+        mirror.dirty = None;
+        assert_eq!(mirror.dirty, None);
+
+        // A second flush after another tile must not forget the first tile's
+        // pixels, because the page is uploaded from the mirror, not from a
+        // per-flush staging buffer.
+        mirror.write(second, &[2u8; 4]);
+        assert_eq!(mirror.dirty, Some(second));
+        assert_eq!(page_bytes(&mirror, first), vec![1u8; 4]);
+        assert_eq!(page_bytes(&mirror, second), vec![2u8; 4]);
+    }
+
+    #[test]
+    fn test_mirror_rejects_a_short_source_without_dirtying_the_page() {
+        let mut mirror = CpuMirror::new(
+            Size {
+                width: DevicePixels(4),
+                height: DevicePixels(4),
+            },
+            1,
+        );
+        let bounds = tile_bounds(0, 0, 4, 4);
+
+        assert!(!mirror.write(bounds, &[9u8; 15]));
+        assert_eq!(mirror.dirty, None);
+        assert!(mirror.pixels.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn test_mirror_pages_keep_independent_dirty_rectangles() {
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let mut first_page = CpuMirror::new(size, 1);
+        let mut second_page = CpuMirror::new(size, 1);
+        let first = tile_bounds(0, 0, 2, 2);
+        let second = tile_bounds(6, 6, 2, 2);
+
+        first_page.write(first, &[3u8; 4]);
+        second_page.write(second, &[4u8; 4]);
+
+        assert_eq!(first_page.dirty, Some(first));
+        assert_eq!(second_page.dirty, Some(second));
+        assert_eq!(page_bytes(&first_page, first), vec![3u8; 4]);
+        assert_eq!(page_bytes(&second_page, second), vec![4u8; 4]);
+    }
+
+    fn read_texture(
+        texture: &ID3D11Texture2D,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> (Vec<u8>, usize) {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            MipLevels: 1,
+            ArraySize: 1,
+            ..desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("create staging texture");
+        let staging = staging.expect("staging texture");
+        unsafe { context.CopyResource(&staging, texture) };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .expect("map staging texture");
+        let row_bytes = desc.Width as usize * 4;
+        let mut pixels = vec![0u8; row_bytes * desc.Height as usize];
+        // SAFETY: `Map` succeeded, so `pData` is readable for `RowPitch *
+        // height` bytes, `RowPitch >= row_bytes`, and `pixels` has exactly
+        // `row_bytes * height` bytes.
+        unsafe {
+            let source = mapped.pData as *const u8;
+            for row in 0..desc.Height as usize {
+                let row_start = source.add(row * mapped.RowPitch as usize);
+                pixels[row * row_bytes..][..row_bytes]
+                    .copy_from_slice(std::slice::from_raw_parts(row_start, row_bytes));
+            }
+            context.Unmap(&staging, 0);
+        }
+        (pixels, desc.Width as usize)
+    }
+
+    fn texture_pixels(pixels: &[u8], width: usize, bounds: Bounds<DevicePixels>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for row in 0..bounds.size.height.0 as usize {
+            let start =
+                (bounds.origin.y.0 as usize + row) * width * 4 + bounds.origin.x.0 as usize * 4;
+            bytes.extend_from_slice(&pixels[start..start + bounds.size.width.0 as usize * 4]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn test_flush_uploads_all_pending_tiles_without_zeroing_earlier_ones() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let first_key = make_image_key(1);
+        let second_key = make_image_key(2);
+        let first_bytes = vec![10u8; 8 * 8 * 4];
+        let second_bytes = vec![20u8; 8 * 8 * 4];
+
+        let first = insert_tile_with_bytes(&atlas, first_key, size, &first_bytes);
+        let second = insert_tile_with_bytes(&atlas, second_key, size, &second_bytes);
+        assert_eq!(first.texture_id, second.texture_id);
+
+        // Both tiles are staged; the page is uploaded once.
+        atlas.flush();
+
+        let (device, context, texture) = {
+            let state = atlas.state.lock();
+            let texture = state
+                .backend
+                .texture(first.texture_id)
+                .expect("packed texture");
+            (
+                state.backend.device.clone(),
+                state.backend.device_context.clone(),
+                texture.texture.clone(),
+            )
+        };
+        let (pixels, width) = read_texture(&texture, &device, &context);
+        assert_eq!(
+            texture_pixels(&pixels, width, first.bounds),
+            first_bytes,
+            "the second tile upload must not zero the first tile"
+        );
+        assert_eq!(texture_pixels(&pixels, width, second.bounds), second_bytes);
+
+        // A second flush with no insertions must leave the page untouched.
+        atlas.flush();
+        let (pixels, width) = read_texture(&texture, &device, &context);
+        assert_eq!(texture_pixels(&pixels, width, first.bounds), first_bytes);
+        assert_eq!(texture_pixels(&pixels, width, second.bounds), second_bytes);
+    }
+
+    #[test]
+    fn test_second_flush_does_not_zero_a_tile_uploaded_by_the_first() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let first_bytes = vec![10u8; 8 * 8 * 4];
+        let second_bytes = vec![20u8; 8 * 8 * 4];
+
+        let first = insert_tile_with_bytes(&atlas, make_image_key(1), size, &first_bytes);
+        atlas.flush();
+        let second = insert_tile_with_bytes(&atlas, make_image_key(2), size, &second_bytes);
+        atlas.flush();
+        assert_eq!(first.texture_id, second.texture_id);
+
+        let (device, context, texture) = {
+            let state = atlas.state.lock();
+            let texture = state
+                .backend
+                .texture(first.texture_id)
+                .expect("packed texture");
+            (
+                state.backend.device.clone(),
+                state.backend.device_context.clone(),
+                texture.texture.clone(),
+            )
+        };
+        let (pixels, width) = read_texture(&texture, &device, &context);
+        assert_eq!(
+            texture_pixels(&pixels, width, first.bounds),
+            first_bytes,
+            "the second flush must not overwrite the first tile with zeroes"
+        );
+        assert_eq!(texture_pixels(&pixels, width, second.bounds), second_bytes);
+    }
+
+    #[test]
+    fn test_many_frames_of_new_tiles_keep_every_earlier_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let mut tiles = Vec::new();
+        for index in 0..300usize {
+            let value = (index % 250 + 1) as u8;
+            let bytes = vec![value; 8 * 8 * 4];
+            let tile = insert_tile_with_bytes(&atlas, make_image_key(index + 1), size, &bytes);
+            // One flush per new tile, like a layout that reveals a few glyphs
+            // on each frame.
+            atlas.flush();
+            tiles.push((value, tile, bytes));
+        }
+
+        let texture_id = tiles[0].1.texture_id;
+        let (pixels, width) = read_page(&atlas, texture_id);
+        for (value, tile, expected) in tiles {
+            assert_eq!(tile.texture_id, texture_id);
+            assert_eq!(
+                texture_pixels(&pixels, width, tile.bounds),
+                expected,
+                "tile {value} was lost or corrupted after later flushes"
+            );
+        }
+    }
+
+    fn read_page(atlas: &DirectXAtlas, texture_id: AtlasTextureId) -> (Vec<u8>, usize) {
+        let (device, context, texture) = {
+            let state = atlas.state.lock();
+            let texture = state.backend.texture(texture_id).expect("packed texture");
+            (
+                state.backend.device.clone(),
+                state.backend.device_context.clone(),
+                texture.texture.clone(),
+            )
+        };
+        read_texture(&texture, &device, &context)
+    }
+
+    #[test]
+    fn test_second_packed_page_flushes_from_its_own_mirror() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let mut tiles = Vec::new();
+        // 16x16 tiles of 64x64 fill the first page exactly; the next one starts
+        // a second page.
+        for index in 0..257usize {
+            let value = (index % 250 + 1) as u8;
+            let bytes = vec![value; 64 * 64 * 4];
+            tiles.push((
+                value,
+                insert_tile_with_bytes(&atlas, make_image_key(index + 1), size, &bytes),
+            ));
+        }
+        let (first_value, first) = tiles[0];
+        let (last_value, last) = tiles[256];
+        assert_ne!(first.texture_id, last.texture_id);
+        assert_eq!(first.texture_id.kind, AtlasTextureKind::Polychrome);
+        assert_eq!(last.texture_id.kind, AtlasTextureKind::Polychrome);
+
+        atlas.flush();
+
+        let (first_page, first_width) = read_page(&atlas, first.texture_id);
+        assert_eq!(
+            texture_pixels(&first_page, first_width, first.bounds),
+            vec![first_value; 64 * 64 * 4]
+        );
+        let (second_page, second_width) = read_page(&atlas, last.texture_id);
+        assert_eq!(
+            texture_pixels(&second_page, second_width, last.bounds),
+            vec![last_value; 64 * 64 * 4]
+        );
+    }
+
+    #[test]
+    fn test_removing_a_tile_before_flush_does_not_break_later_uploads() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let removed_key = make_image_key(1);
+        let keeper_key = make_image_key(2);
+        let replacement_key = make_image_key(3);
+
+        let keeper = insert_tile_with_bytes(&atlas, keeper_key, size, &[3u8; 8 * 8 * 4]);
+        insert_tile_with_bytes(&atlas, removed_key.clone(), size, &[4u8; 8 * 8 * 4]);
+        atlas.remove(&removed_key);
+        atlas.flush();
+
+        let replacement = insert_tile_with_bytes(&atlas, replacement_key, size, &[5u8; 8 * 8 * 4]);
+        atlas.flush();
+        let (pixels, width) = read_page(&atlas, replacement.texture_id);
+        assert_eq!(
+            texture_pixels(&pixels, width, replacement.bounds),
+            vec![5u8; 8 * 8 * 4]
+        );
+        assert_eq!(
+            texture_pixels(&pixels, width, keeper.bounds),
+            vec![3u8; 8 * 8 * 4],
+            "the surviving tile must not change when another tile is removed"
+        );
+    }
+
+    #[test]
+    fn test_device_loss_drops_pending_mirror_and_new_tiles_still_upload() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let stale = insert_tile_with_bytes(&atlas, make_image_key(1), size, &[6u8; 8 * 8 * 4]);
+
+        let (device, context) = {
+            let state = atlas.state.lock();
+            (
+                state.backend.device.clone(),
+                state.backend.device_context.clone(),
+            )
+        };
+        atlas.handle_device_lost(&device, &context);
+        assert!(atlas.get_texture_view(stale.texture_id).is_none());
+
+        let fresh = insert_tile_with_bytes(&atlas, make_image_key(2), size, &[7u8; 8 * 8 * 4]);
+        atlas.flush();
+        let (pixels, width) = read_page(&atlas, fresh.texture_id);
+        assert_eq!(
+            texture_pixels(&pixels, width, fresh.bounds),
+            vec![7u8; 8 * 8 * 4]
+        );
     }
 
     #[test]

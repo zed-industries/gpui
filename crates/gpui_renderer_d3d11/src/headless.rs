@@ -304,10 +304,13 @@ mod profiler {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::*;
     use gpui::{
-        BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, PlatformHeadlessRenderer, Point,
-        Quad,
+        AtlasKey, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, MonochromeSprite,
+        PlatformHeadlessRenderer, Point, Quad, RenderSvgParams, SharedString, SpriteAnimationId,
+        TransformationMatrix,
     };
 
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
@@ -371,6 +374,56 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_renderer_flushes_new_atlas_tiles_before_drawing() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let tile_size = device_size(4, 4);
+        let key = AtlasKey::Svg(RenderSvgParams {
+            path: SharedString::from("issue-110-flush-test"),
+            size: tile_size,
+        });
+        let tile = atlas
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((tile_size, Cow::Owned(vec![255u8; 4 * 4]))))
+            })?
+            .expect("atlas tile");
+
+        let bounds = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 4.0.into(),
+                height: 4.0.into(),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 1.0,
+            },
+            transformation: TransformationMatrix::default(),
+        });
+        scene.finish();
+
+        // No manual atlas flush here: `render` must upload the staged tile
+        // before it samples the atlas.
+        let image = renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+        assert_pixel(&image, 1, 1, [255, 255, 255, 255]);
+        assert_pixel(&image, 6, 6, BLACK);
         Ok(())
     }
 
