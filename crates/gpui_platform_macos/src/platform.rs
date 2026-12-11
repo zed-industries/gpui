@@ -719,23 +719,6 @@ impl Platform for MacPlatform {
         self.0.lock().on_displays_changed = Some(callback);
     }
 
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        let min_version = objc2_foundation::NSOperatingSystemVersion {
-            majorVersion: 12,
-            minorVersion: 3,
-            patchVersion: 0,
-        };
-        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(min_version)
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>> {
-        crate::screen_capture::get_sources(self.1)
-    }
-
     fn active_window(&self) -> Option<AnyWindowHandle> {
         MacWindow::active_window()
     }
@@ -767,7 +750,7 @@ impl Platform for MacPlatform {
             )
         };
 
-        let window_bounds = options.window_bounds;
+        let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
         let window = MacWindow::open(
             handle,
             options,
@@ -777,10 +760,8 @@ impl Platform for MacPlatform {
             renderer_context,
             self.1,
         )?;
-        match window_bounds {
-            gpui::WindowBounds::Maximized(_) => window.zoom(),
-            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
-            gpui::WindowBounds::Windowed(_) => {}
+        if is_fullscreen {
+            window.toggle_fullscreen();
         }
         Ok(Box::new(window))
     }
