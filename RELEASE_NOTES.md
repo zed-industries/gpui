@@ -47,9 +47,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui_platform: Add the `text-system` feature and `current_text_system`, which builds the current platform's real text system without a `Platform`: CoreText on macOS, DirectWrite on Windows and cosmic-text on Linux. A headless Windows platform shapes no text, and the macOS platform can only be created on the main thread. ([#377](https://github.com/zed-industries/gpui/pull/377))
-- gpui_platform_macos: Re-export `AppleTextSystem` when the `font-kit` feature is on. ([#377](https://github.com/zed-industries/gpui/pull/377))
-- gpui_platform_windows: Add `text_system`, which returns a new DirectWrite text system without a `WindowsPlatform`. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))

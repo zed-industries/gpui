@@ -21,21 +21,25 @@ const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatu
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FeatureDefault {
+    /// Applied by default. Some text systems can't turn it off, so setting it to 0 isn't checked.
+    Required,
+    /// Applied by default and turned off by setting it to 0.
     On,
+    /// Applied only when set to 1.
     Off,
 }
 
 /// The features `GpuiTestFeatures` implements, each changing only the letter next to it. See
 /// `crates/gpui/test_fonts/make_test_features_font.py`.
 const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
-    ("ccmp", 'a', FeatureDefault::On),
-    ("locl", 'b', FeatureDefault::On),
-    ("rlig", 'c', FeatureDefault::On),
-    ("rvrn", 'd', FeatureDefault::On),
+    ("ccmp", 'a', FeatureDefault::Required),
+    ("locl", 'b', FeatureDefault::Required),
+    ("rlig", 'c', FeatureDefault::Required),
+    ("rvrn", 'd', FeatureDefault::Required),
     ("calt", 'e', FeatureDefault::On),
     ("clig", 'f', FeatureDefault::On),
     ("liga", 'g', FeatureDefault::On),
-    ("rclt", 'h', FeatureDefault::On),
+    ("rclt", 'h', FeatureDefault::Required),
     ("dlig", 'i', FeatureDefault::Off),
     ("smcp", 'j', FeatureDefault::Off),
     ("ss01", 'k', FeatureDefault::Off),
@@ -43,13 +47,13 @@ const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
     ("swsh", 'm', FeatureDefault::Off),
     ("onum", 'n', FeatureDefault::Off),
     ("zero", 'o', FeatureDefault::Off),
-    ("kern", 'p', FeatureDefault::On),
-    ("mark", 'q', FeatureDefault::On),
-    ("mkmk", 'r', FeatureDefault::On),
-    ("curs", 's', FeatureDefault::On),
-    ("dist", 't', FeatureDefault::On),
-    ("abvm", 'u', FeatureDefault::On),
-    ("blwm", 'v', FeatureDefault::On),
+    ("kern", 'p', FeatureDefault::Required),
+    ("mark", 'q', FeatureDefault::Required),
+    ("mkmk", 'r', FeatureDefault::Required),
+    ("curs", 's', FeatureDefault::Required),
+    ("dist", 't', FeatureDefault::Required),
+    ("abvm", 'u', FeatureDefault::Required),
+    ("blwm", 'v', FeatureDefault::Required),
 ];
 
 /// Every character with Bidi_Class=B, which starts a new bidirectional paragraph.
@@ -460,15 +464,14 @@ fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
             let shaped = shaped_letter(&*text_system, font_id, &text, font_size)?;
             Ok(shaped.differs_from(&unchanged))
         };
-        let expected_by_default = match default {
-            FeatureDefault::On => true,
-            FeatureDefault::Off => false,
+        let by_default = ("by default", None, default != FeatureDefault::Off);
+        let set_to_0 = ("set to 0", Some(0), false);
+        let set_to_1 = ("set to 1", Some(1), true);
+        let checks = match default {
+            FeatureDefault::Required => vec![by_default, set_to_1],
+            FeatureDefault::On | FeatureDefault::Off => vec![by_default, set_to_0, set_to_1],
         };
-        for (setting, value, expected) in [
-            ("by default", None, expected_by_default),
-            ("set to 0", Some(0), false),
-            ("set to 1", Some(1), true),
-        ] {
+        for (setting, value, expected) in checks {
             let applied = applies(value)?;
             if applied != expected {
                 let outcome = if applied { "applied" } else { "not applied" };
