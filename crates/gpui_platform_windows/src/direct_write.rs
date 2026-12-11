@@ -1889,49 +1889,30 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     })
 }
 
+/// Features that apply unless a font's features turn them off.
+///
+/// A layout given an `IDWriteTypography` applies only the features it lists, besides the ones
+/// DirectWrite always applies, so these are listed explicitly. They match the features CoreText
+/// and HarfBuzz apply to every script; DirectWrite applies `curs`, `abvm` and `blwm` only to some
+/// scripts on its own.
+const DEFAULT_FEATURES: [&str; 7] = ["liga", "clig", "calt", "kern", "curs", "abvm", "blwm"];
+
 // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_font_feature_tag
 fn apply_font_features(
     direct_write_features: &IDWriteTypography,
     features: &FontFeatures,
 ) -> Result<()> {
     let tag_values = features.tag_value_list();
-
-    // DirectWrite enables these features by default, but a layout given an `IDWriteTypography`
-    // applies only the features it lists, so list them unless they're turned off.
-    let mut feature_liga = make_direct_write_feature("liga", 1);
-    let mut feature_clig = make_direct_write_feature("clig", 1);
-    let mut feature_calt = make_direct_write_feature("calt", 1);
-    let mut feature_kern = make_direct_write_feature("kern", 1);
-
-    for (tag, value) in tag_values {
-        if tag.as_str() == "liga" && *value == 0 {
-            feature_liga.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "clig" && *value == 0 {
-            feature_clig.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "calt" && *value == 0 {
-            feature_calt.parameter = 0;
-            continue;
-        }
-        if tag.as_str() == "kern" && *value == 0 {
-            feature_kern.parameter = 0;
-            continue;
-        }
-
+    let defaults = DEFAULT_FEATURES
+        .into_iter()
+        .filter(|default| !tag_values.iter().any(|(tag, _)| tag == default))
+        .map(|default| (default, 1));
+    let requested = tag_values.iter().map(|(tag, value)| (tag.as_str(), *value));
+    for (tag, value) in requested.chain(defaults) {
         unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, *value))?;
+            direct_write_features.AddFontFeature(make_direct_write_feature(tag, value))?;
         }
     }
-    unsafe {
-        direct_write_features.AddFontFeature(feature_liga)?;
-        direct_write_features.AddFontFeature(feature_clig)?;
-        direct_write_features.AddFontFeature(feature_calt)?;
-        direct_write_features.AddFontFeature(feature_kern)?;
-    }
-
     Ok(())
 }
 
