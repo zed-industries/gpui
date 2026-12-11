@@ -50,7 +50,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
-- gpui_platform_windows: `NativeView` composites a child window, given by its `HWND`, beneath a window's GPUI content on Windows, as it does an `NSView` on macOS. Once a window has a native view, its GPUI content is composed above all of its child windows. See the `NativeView` docs for how input differs from macOS.
+- gpui_platform_windows: `NativeView` composites a child window, given by its `HWND`, beneath a window's GPUI content on Windows, as it does an `NSView` on macOS. Once a window has a native view, its GPUI content is composed above all of its child windows. See the `NativeView` docs for how input differs from macOS. ([#407](https://github.com/zed-industries/gpui/pull/407))
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
 
 ### Changed
