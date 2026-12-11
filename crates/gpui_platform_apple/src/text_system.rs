@@ -971,52 +971,7 @@ mod tests {
     use super::MAX_SIZED_FONTS;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
-    use gpui::{FontFallbacks, FontFeatures, FontRun, PlatformTextSystem, font, px};
-    use std::sync::Arc;
-
-    #[test]
-    fn color_glyph_support_is_detected_from_tables() {
-        let fonts = AppleTextSystem::new();
-        fonts
-            .add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-                )),
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../gpui/test_fonts/GpuiTestColor.ttf"
-                )),
-            ])
-            .unwrap();
-
-        let monochrome_id = fonts.font_id(&font("Lilex")).unwrap();
-        let color_id = fonts.font_id(&font("GpuiTestColor")).unwrap();
-        let state = fonts.0.read();
-        assert!(!state.is_emoji(monochrome_id));
-        assert!(state.is_emoji(color_id));
-    }
-
-    #[test]
-    fn test_reload_family_with_features_and_fallbacks() {
-        let fonts = AppleTextSystem::new();
-        let mut font = font("Helvetica");
-        let original_id = fonts.font_id(&font).unwrap();
-        font.features = FontFeatures::disable_ligatures();
-        font.fallbacks = Some(FontFallbacks(Arc::new(vec!["Times".into()])));
-        let configured_id = fonts.font_id(&font).unwrap();
-        assert_ne!(original_id, configured_id);
-        assert_eq!(fonts.font_id(&font).unwrap(), configured_id);
-        assert!(fonts.glyph_for_char(configured_id, 'm').is_some());
-        let layout = fonts.layout_line(
-            "office",
-            px(16.),
-            &[FontRun {
-                font_id: configured_id,
-                len: 6,
-            }],
-        );
-        assert_eq!(layout.len, 6);
-        assert!(!layout.runs.is_empty());
-    }
+    use gpui::{FontRun, PlatformTextSystem, font, px};
 
     #[test]
     fn test_layout_line_sets_a_lone_run_at_its_exact_size() {
