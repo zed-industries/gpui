@@ -19,6 +19,7 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use ttf_parser::RasterImageFormat;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -68,7 +69,7 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
-    has_color_glyphs: bool,
+    color_glyphs: ColorGlyphs,
     /// Every face of each fallback family, in the order the families were
     /// requested, so a character any face covers falls back to its family.
     /// Each family's faces are ordered by how closely they match this face,
@@ -493,7 +494,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                color_glyphs: ColorGlyphs::of(self.font_system.db(), database_id),
                 user_fallback_chain,
                 weight,
                 variable,
@@ -746,7 +747,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                color_glyphs: ColorGlyphs::of(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 weight,
                 variable,
@@ -988,7 +989,7 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font.has_color_glyphs,
+                is_emoji: loaded_font.color_glyphs.contains(glyph.glyph_id),
             };
 
             if let Some(last_run) = runs
@@ -1326,16 +1327,54 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
-    db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+/// The glyphs a font draws in color, from its `COLR`, `CBDT` and `sbix` tables, in ascending order.
+#[derive(Default)]
+struct ColorGlyphs(Box<[u16]>);
+
+impl ColorGlyphs {
+    fn of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> Self {
+        db.with_face_data(id, |data, face_index| {
+            ttf_parser::Face::parse(data, face_index)
+                .map(|face| Self::of_face(&face))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    fn of_face(face: &ttf_parser::Face) -> Self {
+        let tables = face.tables();
+        if tables.colr.is_none() && tables.cbdt.is_none() && tables.sbix.is_none() {
+            return Self::default();
+        }
+        let has_color_image = |glyph_id| {
+            face.glyph_raster_image(glyph_id, u16::MAX)
+                .is_some_and(|image| is_color_image(image.format))
+        };
+        Self(
+            (0..face.number_of_glyphs())
+                .map(ttf_parser::GlyphId)
+                .filter(|&glyph_id| face.is_color_glyph(glyph_id) || has_color_image(glyph_id))
+                .map(|ttf_parser::GlyphId(glyph_id)| glyph_id)
+                .collect(),
+        )
+    }
+
+    fn contains(&self, glyph_id: u16) -> bool {
+        self.0.binary_search(&glyph_id).is_ok()
+    }
+}
+
+fn is_color_image(format: RasterImageFormat) -> bool {
+    match format {
+        RasterImageFormat::PNG | RasterImageFormat::BitmapPremulBgra32 => true,
+        RasterImageFormat::BitmapMono
+        | RasterImageFormat::BitmapMonoPacked
+        | RasterImageFormat::BitmapGray2
+        | RasterImageFormat::BitmapGray2Packed
+        | RasterImageFormat::BitmapGray4
+        | RasterImageFormat::BitmapGray4Packed
+        | RasterImageFormat::BitmapGray8 => false,
+    }
 }
 
 #[cfg(test)]

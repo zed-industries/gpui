@@ -1054,6 +1054,28 @@ fn missing_weights_and_styles_select_the_face_the_family_has() -> Result<()> {
     Ok(())
 }
 
+/// GPUI's generic family names select the bundled fonts they stand for.
+#[test]
+fn generic_family_names_select_the_bundled_fonts() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    for (alias, family) in [
+        (".ZedSans", "IBM Plex Sans"),
+        ("Zed Plex Sans", "IBM Plex Sans"),
+        (".ZedMono", "Lilex"),
+        ("Zed Plex Mono", "Lilex"),
+    ] {
+        let alias_id = text_system.font_id(&font(alias))?;
+        let family_id = text_system.font_id(&font(family))?;
+        assert_eq!(
+            expected_glyph(&*text_system, alias_id, 'm'),
+            expected_glyph(&*text_system, family_id, 'm'),
+            "{alias} selects {family}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn all_font_names_lists_added_families() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -1095,7 +1117,7 @@ fn adding_fonts_resolves_families_that_failed_to_resolve_before() -> Result<()> 
 }
 
 #[test]
-fn color_fonts_shape_emoji_glyphs() -> Result<()> {
+fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
     let font_size = px(16.);
@@ -1122,11 +1144,15 @@ fn color_fonts_shape_emoji_glyphs() -> Result<()> {
     }
     let color_glyphs = shaped("GpuiTestColor")?;
     assert_eq!(color_glyphs.len(), 2);
-    for (expected_id, glyph_id, _) in &color_glyphs {
-        assert_eq!(Some(*glyph_id), *expected_id);
+    for ((expected_id, glyph_id, is_emoji), (character, has_color_layers)) in
+        color_glyphs.into_iter().zip([('A', true), ('m', false)])
+    {
+        assert_eq!(Some(glyph_id), expected_id);
+        assert_eq!(
+            is_emoji, has_color_layers,
+            "only glyphs with color layers are emoji, but {character:?} has is_emoji {is_emoji}"
+        );
     }
-    let (_, _, a_is_emoji) = color_glyphs[0];
-    assert!(a_is_emoji, "'A' has a color glyph");
 
     let color_id = text_system.font_id(&font("GpuiTestColor"))?;
     let raster_bounds = |character| -> Result<_> {
