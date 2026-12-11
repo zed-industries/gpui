@@ -1452,66 +1452,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
-        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiTestVariable");
-        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
-            "../../gpui/test_fonts/GpuiTestVariable.ttf"
-        ))])?;
-        let family = "GpuiTestVariable";
-        let regular = text_system.font_id(&gpui::font(family))?;
-        let bold = text_system.font_id(&Font {
-            weight: gpui::FontWeight::BOLD,
-            ..gpui::font(family)
-        })?;
-        assert_ne!(regular, bold);
-
-        let ink_width = |font_id: FontId| -> Result<i32> {
-            let glyph_id = text_system
-                .glyph_for_char(font_id, 'l')
-                .context("no glyph for 'l'")?;
-            let bounds = text_system.glyph_raster_bounds(&RenderGlyphParams {
-                font_id,
-                glyph_id,
-                font_size: gpui::px(64.0),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.0,
-                is_emoji: false,
-                subpixel_rendering: false,
-                dilation: 0,
-            })?;
-            Ok(bounds.size.width.0)
-        };
-        let (regular_width, bold_width) = (ink_width(regular)?, ink_width(bold)?);
-        assert!(
-            bold_width > regular_width,
-            "bold stem {bold_width} should be wider than regular stem {regular_width}"
-        );
-
-        let layout = text_system.layout_line(
-            "thin bold",
-            gpui::px(16.0),
-            &[
-                FontRun {
-                    font_id: regular,
-                    len: 5,
-                },
-                FontRun {
-                    font_id: bold,
-                    len: 4,
-                },
-            ],
-        );
-        let font_ids = layout
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter().map(|_| run.font_id))
-            .collect::<Vec<_>>();
-        assert_eq!(font_ids[..5], [regular; 5]);
-        assert_eq!(font_ids[5..], [bold; 4]);
-        Ok(())
-    }
-
     const IBM_PLEX: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");

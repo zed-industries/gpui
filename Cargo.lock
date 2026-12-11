@@ -2240,6 +2240,7 @@ dependencies = [
  "criterion",
  "gpui",
  "gpui_bench_metrics",
+ "gpui_platform",
  "gpui_platform_ios",
  "gpui_platform_linux",
  "gpui_platform_macos",
