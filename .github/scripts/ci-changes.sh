@@ -8,7 +8,7 @@
 # directories are checked in full until they are classified here.
 set -euo pipefail
 
-native_linux=false     # tests, Clippy, doctests, examples and API docs on Linux
+native_linux=false     # tests, Clippy, doctests and API docs on Linux
 native_macos=false     # tests and Clippy on macOS
 native_windows=false   # tests and Clippy on Windows
 miri=false      # Miri on the scheduler
@@ -64,8 +64,8 @@ classify() {
         crates/gpui_platform_macos/*) native_macos=true metal=true ;;
         crates/gpui_platform_apple/*) native_macos=true metal=true ;;
 
-        # The iOS simulator smoke runs daily in ios.yml instead of on pull requests.
-        crates/gpui_platform_ios/* | .github/workflows/ios.yml | .github/scripts/ios-simulator-smoke.sh) ;;
+        # The iOS simulator smoke runs in daily.yml instead of on pull requests.
+        crates/gpui_platform_ios/* | .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
 
         # These backends also compile on the native hosts.
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;

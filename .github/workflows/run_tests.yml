@@ -104,10 +104,6 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.rustup
-          key: rustup-miri-nightly-2026-09-09
       - run: rustup toolchain install nightly-2026-09-09 --profile minimal --component miri --component rust-src
       - run: cargo +nightly-2026-09-09 miri clean
       - run: cargo +nightly-2026-09-09 miri test --locked -p gpui_scheduler

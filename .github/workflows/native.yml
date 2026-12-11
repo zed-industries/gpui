@@ -7,6 +7,8 @@ on:
       linux: { type: boolean, required: true }
       macos: { type: boolean, required: true }
       windows: { type: boolean, required: true }
+      # Clippy for Intel macOS runs in the daily workflow, not on every change.
+      macos_intel: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -100,26 +102,25 @@ jobs:
 
   macos_clippy:
     if: inputs.macos
-    name: Clippy (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    name: Clippy (macOS)
+    runs-on: macos-15
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            runner: macos-15
-          - platform: macOS Intel
-            runner: macos-15
-            target: x86_64-apple-darwin
     steps:
       - *checkout
       - *setup
-      - name: Install the Intel macOS target
-        if: matrix.target != ''
-        run: rustup target add ${{ matrix.target }}
-      - name: Run Clippy on all targets and features
-        run: cargo clippy --locked --workspace --release --all-targets --all-features ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- --deny warnings
+      - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
+      - *cache_stats
+
+  macos_intel_clippy:
+    if: inputs.macos_intel
+    name: Clippy (macOS Intel)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo clippy --locked --workspace --release --all-targets --all-features --target x86_64-apple-darwin -- --deny warnings
       - *cache_stats
 
   windows_clippy:
@@ -179,19 +180,6 @@ jobs:
       - *linux_deps
       - name: Run workspace doctests
         run: cargo test --locked --workspace --doc --no-fail-fast
-      - *cache_stats
-
-  examples:
-    if: inputs.linux
-    name: Examples
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - name: Build workspace examples
-        run: cargo build --locked --workspace --examples
       - *cache_stats
 
   linux_features:

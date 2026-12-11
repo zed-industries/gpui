@@ -16,13 +16,24 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Cache the Rust toolchain
+    # Caches saved by pull requests and the merge queue are only visible to
+    # their own branch, so only the daily workflow on main saves the registry,
+    # and every other run restores it. Rustup installs the pinned toolchain
+    # from rust-toolchain.toml on first use, which is about as fast as
+    # restoring it from a cache.
+    - name: Cache the Cargo registry
+      if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.rustup
-        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
-    - name: Cache the Cargo registry
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
+    - name: Restore the Cargo registry
+      if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/registry/index
