@@ -820,11 +820,12 @@ impl PlatformWindow for WindowsWindow {
                     };
                     config.pszWindowTitle = title;
                     config.Anonymous1.pszMainIcon = main_icon;
-                    let instruction = HSTRING::from(msg);
+                    let dialog_text = crate::dialog::TaskDialogText::new();
+                    let instruction = HSTRING::from(dialog_text.hint(&msg));
                     config.pszMainInstruction = PCWSTR::from_raw(instruction.as_ptr());
                     let hints_encoded;
                     if let Some(ref hints) = detail_string {
-                        hints_encoded = HSTRING::from(hints);
+                        hints_encoded = HSTRING::from(dialog_text.hint(hints));
                         config.pszContent = PCWSTR::from_raw(hints_encoded.as_ptr());
                     };
                     let mut button_id_map = Vec::with_capacity(answers.len());
