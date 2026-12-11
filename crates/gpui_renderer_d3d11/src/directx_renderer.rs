@@ -82,6 +82,7 @@ enum RenderTargetKind {
     Window {
         hwnd: HWND,
         disable_direct_composition: bool,
+        draw_above_child_windows: bool,
     },
     /// A texture that is read back or discarded, never presented.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -240,6 +241,7 @@ impl D3D11Renderer {
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
+        draw_above_child_windows: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -250,6 +252,7 @@ impl D3D11Renderer {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition,
+                draw_above_child_windows,
             },
             directx_devices,
             font_rendering_params,
@@ -1042,6 +1045,7 @@ impl DirectXResources {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition: true,
+                draw_above_child_windows: _,
             } => Some(create_swap_chain(
                 &devices.dxgi_factory,
                 &devices.device,
@@ -1174,9 +1178,9 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND, topmost: bool) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, topmost) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1486,6 +1490,7 @@ fn create_direct_composition(
     let RenderTargetKind::Window {
         hwnd,
         disable_direct_composition: false,
+        draw_above_child_windows,
     } = target
     else {
         return Ok(None);
@@ -1498,8 +1503,8 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    let composition = DirectComposition::new(dxgi_device, hwnd, draw_above_child_windows)
+        .context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;

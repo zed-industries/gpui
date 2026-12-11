@@ -3190,6 +3190,11 @@ pub struct WindowOptions {
 
     /// Whether to render the window using the Display P3 color space on macOS.
     pub use_display_p3: bool,
+
+    /// Draw GPUI content above native child windows on Windows. Child windows then show only
+    /// where GPUI content is transparent, so `window_background` must not be opaque.
+    /// Has no effect when `GPUI_DISABLE_DIRECT_COMPOSITION` is set.
+    pub draw_above_child_windows: bool,
 }
 
 /// The variables that can be configured when creating a new window
@@ -3259,6 +3264,9 @@ pub struct WindowParams {
 
     #[cfg(target_os = "macos")]
     pub use_display_p3: bool,
+
+    #[cfg(target_os = "windows")]
+    pub draw_above_child_windows: bool,
 }
 
 /// Represents the status of how a window should be opened.
@@ -3327,6 +3335,7 @@ impl Default for WindowOptions {
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,
+            draw_above_child_windows: false,
         }
     }
 }

@@ -58,11 +58,13 @@ impl D3D11Session {
         &self,
         hwnd: HWND,
         font_params: FontRenderingParams,
+        draw_above_child_windows: bool,
     ) -> Result<D3D11Renderer> {
         D3D11Renderer::new(
             hwnd,
             &self.devices,
             self.disable_direct_composition,
+            draw_above_child_windows,
             font_params,
             self.invalidate_devices.clone(),
         )
