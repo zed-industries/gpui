@@ -67,6 +67,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_linux: Held keys keep repeating on GNOME 49 and later when the window didn't receive the initial press, such as when an input method consumed it while composing CJK text. GPUI now binds `wl_seat` version 10 on Wayland and dispatches the key repeats the compositor sends, which Mutter sends only to clients that bind version 10.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_platform_apple: Keep a byte order mark (U+FEFF) that starts a font run on macOS and iOS. gpui dropped it before Core Text shaped the line, so every glyph after it in the line reported the index of the character before it, and hit testing and cursor positions there were off by one character. ([#383](https://github.com/zed-industries/gpui/pull/383))
