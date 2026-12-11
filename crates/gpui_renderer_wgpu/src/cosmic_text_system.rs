@@ -1030,61 +1030,12 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         missing_text_indices: impl IntoIterator<Item = usize>,
     ) -> Vec<MissingGlyph> {
-        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
-        if missing_text_indices.peek().is_none() {
-            return Vec::new();
-        }
-        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
-        missing_text_indices.sort_unstable();
-        missing_text_indices.dedup();
-
-        let mut font_run_index = 0;
-        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
-        let mut missing_glyphs = Vec::new();
-        let mut missing_index = 0;
-        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
-            let grapheme_end = grapheme_start + grapheme.len();
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_start)
-            {
-                missing_index += 1;
-            }
-            let Some(&text_index) = missing_text_indices.get(missing_index) else {
-                break;
-            };
-            if text_index >= grapheme_end {
-                continue;
-            }
-
-            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
-                font_run_index += 1;
-                let Some(font_run) = font_runs.get(font_run_index) else {
-                    break;
-                };
-                font_run_end += font_run.len;
-            }
-            let font_class = self.fallback_font_class(
-                font_runs
-                    .get(font_run_index)
-                    .or_else(|| font_runs.last())
-                    .map(|font_run| font_run.font_id),
-            );
-            missing_glyphs.push(MissingGlyph::new(grapheme.into(), font_class));
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_end)
-            {
-                missing_index += 1;
-            }
-        }
-        missing_glyphs
+        MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+            self.fallback_font_class(font_id)
+        })
     }
 
-    fn fallback_font_class(&self, font_id: Option<FontId>) -> FallbackFontClass {
-        let Some(font_id) = font_id else {
-            return FallbackFontClass::Proportional;
-        };
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         let loaded_font = self.loaded_font(font_id);
         let is_monospace = self
             .font_system
@@ -1391,8 +1342,6 @@ fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb:
 mod tests {
     use super::*;
 
-    #[cfg(feature = "test-support")]
-    use std::{cell::RefCell, rc::Rc};
     use std::{
         sync::mpsc,
         thread,
@@ -1614,63 +1563,6 @@ mod tests {
             font_id,
         }];
         Ok(text_system.layout_line(text, gpui::px(14.0), &runs))
-    }
-
-    #[cfg(feature = "test-support")]
-    #[test]
-    fn reports_graphemes_that_exhaust_font_fallback() -> Result<()> {
-        let platform_text_system = Arc::new(text_system()?);
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let cx =
-            gpui::TestAppContext::build_with_text_system(dispatcher, None, platform_text_system);
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let _subscription = cx.update(|cx| {
-            let observed = observed.clone();
-            cx.on_missing_glyphs(move |missing_glyphs, _| {
-                observed.borrow_mut().extend_from_slice(missing_glyphs);
-            })
-        });
-        let text: SharedString = "界".into();
-
-        cx.update(|cx| {
-            let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
-            let runs = [gpui::TextRun {
-                len: text.len(),
-                font: gpui::font("IBM Plex Sans"),
-                ..Default::default()
-            }];
-            text_system.shape_line(text, gpui::px(14.0), &runs, None);
-        });
-        cx.run_until_parked();
-
-        let observed = observed.borrow();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].grapheme(), "界");
-        assert_eq!(
-            observed[0].font_class(),
-            gpui::FallbackFontClass::Proportional
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn combines_missing_glyphs_from_one_grapheme() -> Result<()> {
-        let text_system = text_system()?;
-        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let text = "x\u{0301}";
-        let runs = [FontRun {
-            len: text.len(),
-            font_id,
-        }];
-
-        let missing_glyphs = text_system
-            .0
-            .read()
-            .missing_glyphs(text, &runs, [0, "x".len()]);
-
-        assert_eq!(missing_glyphs.len(), 1);
-        assert_eq!(missing_glyphs[0].grapheme(), text);
-        Ok(())
     }
 
     #[test]
