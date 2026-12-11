@@ -3463,7 +3463,7 @@ impl ClipboardItem {
                 .iter()
                 .flat_map(|entry| match entry {
                     ClipboardEntry::ExternalPaths(paths) => paths.paths(),
-                    _ => &[],
+                    ClipboardEntry::String(_) | ClipboardEntry::Image(_) => &[],
                 })
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
