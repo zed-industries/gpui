@@ -644,31 +644,18 @@ impl AppleTextSystemState {
                 .tab_paragraph_styles
                 .entry((first_run.font_id, font_size))
                 .or_insert_with(|| {
+                    let mut space = CFMutableAttributedString::new();
+                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
                     let font = &self.fonts[first_run.font_id.0];
-                    // Use the space's advance from the font's own metrics, as DirectWrite and
-                    // cosmic-text do, rather than a laid-out space, which includes CoreText's
-                    // size-specific tracking.
-                    let space_advance = font
-                        .glyph_for_char(' ')
-                        .and_then(|glyph| font.advance(glyph).ok())
-                        .map(|advance| advance.x() / font.metrics().units_per_em as f32);
-                    let interval = match space_advance {
-                        Some(space_advance) => 4.0 * f64::from(space_advance * f32::from(font_size)),
-                        None => {
-                            let mut space = CFMutableAttributedString::new();
-                            space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                            unsafe {
-                                space.set_attribute(
-                                    CFRange::init(0, 1),
-                                    kCTFontAttributeName,
-                                    &font.native_font().clone_with_font_size(font_size.into()),
-                                );
-                            }
-                            let space =
-                                CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                            4.0 * space.get_typographic_bounds().width
-                        }
-                    };
+                    unsafe {
+                        space.set_attribute(
+                            CFRange::init(0, 1),
+                            kCTFontAttributeName,
+                            &font.native_font().clone_with_font_size(font_size.into()),
+                        );
+                    }
+                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                    let interval = 4.0 * space.get_typographic_bounds().width;
                     let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
                     let tab_stops = tab_stops.as_concrete_TypeRef();
                     let settings = [

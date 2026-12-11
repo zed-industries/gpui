@@ -97,7 +97,7 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 /// Headless platforms may shape no text, and the macOS platform can only be created on the main
 /// thread, so tests and benchmarks that exercise text shaping use this instead of
 /// `current_platform(true).text_system()`.
-#[cfg(any(feature = "bench-support", feature = "test-support"))]
+#[cfg(feature = "text-system")]
 pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
     cfg_select! {
         target_os = "linux" => {

@@ -47,6 +47,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_platform: Add the `text-system` feature and `current_text_system`, which builds the current platform's real text system without a `Platform`: CoreText on macOS, DirectWrite on Windows and cosmic-text on Linux. A headless Windows platform shapes no text, and the macOS platform can only be created on the main thread. ([#377](https://github.com/zed-industries/gpui/pull/377))
+- gpui_platform_macos: Re-export `AppleTextSystem` when the `font-kit` feature is on. ([#377](https://github.com/zed-industries/gpui/pull/377))
+- gpui_platform_windows: Add `text_system`, which returns a new DirectWrite text system without a `WindowsPlatform`. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
@@ -54,7 +57,6 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
-- gpui_platform_apple: Tab stops are four times the space advance from the font's own metrics, as on Windows and Linux. They no longer include the size-specific tracking CoreText applies to some fonts, such as the system font, so a tab can be slightly narrower than four laid-out spaces in those fonts. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.
@@ -65,6 +67,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_windows: Kern text. DirectWrite applied only the ligature features gpui listed, so pairs such as "AV" and "To" kept their unkerned spacing; text now matches macOS and Linux. Turn kerning off with the `kern` font feature set to 0. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui_platform_linux: `Window::request_attention` asks the compositor to mark the window as wanting attention on Wayland, where it did nothing. ([#307](https://github.com/zed-industries/gpui/pull/307))
 - gpui_platform_windows: Omit the hidden native `TitleBar` from the Windows UI Automation tree when a window draws its own titlebar (`appears_transparent: true` or `titlebar: None`), so offscreen native Minimize/Maximize/Close buttons no longer duplicate custom caption buttons. ([#322](https://github.com/zed-industries/gpui/pull/322))
 - gpui: `gpui::block_on` no longer deadlocks when called re-entrantly, by updating `pollster` to 1.0. ([#336](https://github.com/zed-industries/gpui/pull/336))

@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
-        let atlas = Arc::new(create_atlas());
+        let atlas = create_shared_atlas();
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
-        let atlas = Arc::new(create_atlas());
+        let atlas = create_shared_atlas();
 
         let small = size(DevicePixels(64), DevicePixels(64));
         let medium = size(DevicePixels(500), DevicePixels(500));
@@ -910,6 +910,15 @@ mod tests {
         let supports_shared_storage =
             cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1);
         MetalAtlas::new(device, supports_shared_storage)
+    }
+
+    /// An atlas behind an `Arc`, as [`MetalAtlas::begin_frame`] requires.
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "MetalAtlas::begin_frame requires Arc, not Send or Sync"
+    )]
+    fn create_shared_atlas() -> Arc<MetalAtlas> {
+        Arc::new(create_atlas())
     }
 
     fn make_image_key(image_id: usize, frame_index: usize) -> AtlasKey {

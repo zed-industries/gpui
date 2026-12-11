@@ -205,7 +205,7 @@ fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
     Ok(())
 }
 
-/// A tab advances to the next multiple of four times the space advance of the line's first font,
+/// A tab advances to the next multiple of four times the width of a space in the line's first font,
 /// and cursor movement and hit testing treat it as one character spanning that distance.
 #[test]
 fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
@@ -220,7 +220,7 @@ fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
                 &*platform_text_system,
                 platform_text_system.font_id(&font)?,
                 font_size,
-            )?;
+            );
             for text in [
                 "\t",
                 "\t\t",
@@ -234,43 +234,50 @@ fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
                 "a \tb  ",
             ] {
                 for split_runs in [false, true] {
-                    let runs = if split_runs {
-                        text.chars()
-                            .map(|character| TextRun {
-                                len: character.len_utf8(),
+                    let runs_for = |text: &str| {
+                        if split_runs {
+                            text.chars()
+                                .map(|character| TextRun {
+                                    len: character.len_utf8(),
+                                    font: font.clone(),
+                                    ..Default::default()
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![TextRun {
+                                len: text.len(),
                                 font: font.clone(),
                                 ..Default::default()
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        vec![TextRun {
-                            len: text.len(),
-                            font: font.clone(),
-                            ..Default::default()
-                        }]
+                            }]
+                        }
                     };
-                    let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
+                    let shaped =
+                        text_system.shape_line(text.into(), font_size, &runs_for(text), None);
                     let mut cursor = shaped.cursor();
                     let mut expected_x = px(0.);
+                    // The text between two tabs, shaped on its own so kerning within it counts:
+                    // its start index, where it starts in the line, and its layout.
+                    let mut segment = None;
                     for (index, character) in text.char_indices() {
                         let end = index + character.len_utf8();
                         let expected_end = if character == '\t' {
+                            segment = None;
                             tab_interval * ((expected_x / tab_interval).floor() + 1.)
                         } else {
-                            let character_run = TextRun {
-                                len: character.len_utf8(),
-                                font: font.clone(),
-                                ..Default::default()
-                            };
-                            expected_x
-                                + text_system
-                                    .shape_line(
-                                        character.to_string().into(),
-                                        font_size,
-                                        &[character_run],
-                                        None,
-                                    )
-                                    .width
+                            let (start, start_x, layout) = segment.get_or_insert_with(|| {
+                                let segment_end = text[index..]
+                                    .find('\t')
+                                    .map_or(text.len(), |offset| index + offset);
+                                let segment_text = &text[index..segment_end];
+                                let layout = text_system.shape_line(
+                                    segment_text.to_string().into(),
+                                    font_size,
+                                    &runs_for(segment_text),
+                                    None,
+                                );
+                                (index, expected_x, layout)
+                            });
+                            *start_x + layout.x_for_index(end - *start)
                         };
                         assert!(
                             (shaped.x_for_index(index) - expected_x).abs() < px(0.01),
@@ -310,6 +317,10 @@ fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
 
 /// The tab interval comes from the line's first font, even for tabs in runs of another font,
 /// and line and paragraph separators between tabs take no space.
+///
+/// cosmic-text, used on Linux and the web, measures each tab against the space of the tab's own
+/// font instead, so this holds only for CoreText and DirectWrite.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
 fn tab_stops_use_the_initial_font() -> Result<()> {
     let platform_text_system = gpui_platform::current_text_system();
@@ -324,7 +335,7 @@ fn tab_stops_use_the_initial_font() -> Result<()> {
                 &*platform_text_system,
                 platform_text_system.font_id(&initial_font)?,
                 font_size,
-            )?;
+            );
             let letter_width = text_system
                 .shape_line(
                     "b".into(),
@@ -388,18 +399,15 @@ fn tab_stops_use_the_initial_font() -> Result<()> {
     Ok(())
 }
 
-/// Four times the advance of `font_id`'s space at `font_size`, from the font's own metrics.
+/// Four times the width of a laid-out space in `font_id` at `font_size`, so a tab lines up with
+/// four typed spaces even where the platform adjusts spacing, as CoreText does with tracking.
 fn tab_interval(
     text_system: &dyn PlatformTextSystem,
     font_id: FontId,
     font_size: Pixels,
-) -> Result<Pixels> {
-    let space = text_system
-        .glyph_for_char(font_id, ' ')
-        .context("no space glyph")?;
-    let advance = text_system.advance(font_id, space)?.width;
-    let units_per_em = text_system.font_metrics(font_id).units_per_em;
-    Ok(font_size * (4. * advance / units_per_em as f32))
+) -> Pixels {
+    let space = text_system.layout_line(" ", font_size, &[FontRun { font_id, len: 1 }]);
+    space.width * 4.
 }
 
 fn text_system_with_ibm_plex() -> Result<Arc<dyn PlatformTextSystem>> {
