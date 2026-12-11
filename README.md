@@ -49,9 +49,10 @@ khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42
 # (NiiightmareXD/windows-capture#148), but scap still depends on 1.x.
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
 
-# Web with the `multithreaded` feature: silences wasm-bindgen's "using deprecated
-# parameters for the initialization function" warning that each worker thread
-# logs at startup. Threads work the same without it. Not upstream.
+# Web with the `multithreaded` feature, GPUI 0.3.0 and earlier only: silences
+# wasm-bindgen's "using deprecated parameters for the initialization function"
+# warning that each worker thread logs at startup. Threads work the same without
+# it. Later GPUI versions depend on the fork directly.
 wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937" }
 ```
 
