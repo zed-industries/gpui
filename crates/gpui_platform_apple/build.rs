@@ -115,40 +115,64 @@ mod apple_build {
         output_path
     }
 
-    /// Locate the gpui crate directory relative to this crate. Resolved at
-    /// build-script runtime against this crate's manifest dir, so no checkout
-    /// path is baked into a compiled artifact (which corgi rejects).
+    /// Locate the gpui crate directory without a nested Cargo command.
+    ///
+    /// A build script must not call `cargo metadata`. The parent Cargo process
+    /// holds the package-cache lock, and the nested command waits for the same
+    /// lock (issue #1968).
+    ///
+    /// Cargo unpacks a registry package into
+    /// `<cargo-home>/registry/src/<registry>/<name>-<version>`. This crate and
+    /// `gpui` stay on the same version line, so the directory name is known.
+    ///
+    /// This function checks these locations in order:
+    /// 1. `../gpui`: a source checkout, for example the zed repository.
+    /// 2. `../gpui-<version>`: the registry source of this crate.
+    /// 3. `<cargo-home>/registry/src/*/gpui-<version>`: a vendored patch crate.
     fn find_gpui_crate_dir() -> PathBuf {
-        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let sibling = manifest_dir.join("../gpui");
-        if sibling.join("src/gpui.rs").is_file() {
-            return sibling;
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let version = env::var("CARGO_PKG_VERSION").unwrap();
+
+        let checkout_sibling = manifest_dir.join("../gpui");
+        if checkout_sibling.join("src/gpui.rs").is_file() {
+            return checkout_sibling;
         }
 
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = std::process::Command::new(cargo)
-            .args(["metadata", "--format-version", "1"])
-            .current_dir(&manifest_dir)
-            .output()
-            .expect("failed to run cargo metadata to locate gpui");
-        assert!(
-            output.status.success(),
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("failed to parse cargo metadata");
-        let manifest_path = metadata["packages"]
-            .as_array()
-            .expect("missing packages in cargo metadata")
-            .iter()
-            .find(|package| package["name"].as_str() == Some("gpui"))
-            .and_then(|package| package["manifest_path"].as_str())
-            .expect("failed to find gpui package in cargo metadata");
-        Path::new(manifest_path)
+        let registry_sibling = manifest_dir
             .parent()
-            .expect("gpui manifest_path has no parent directory")
-            .to_path_buf()
+            .expect("CARGO_MANIFEST_DIR has no parent")
+            .join(format!("gpui-{version}"));
+        if registry_sibling.join("src/gpui.rs").is_file() {
+            return registry_sibling;
+        }
+
+        let mut registry_roots = Vec::new();
+        if let Some(home) = env::var_os("CARGO_HOME") {
+            registry_roots.push(PathBuf::from(home).join("registry/src"));
+        }
+        if let Some(home) = env::var_os("HOME") {
+            let root = PathBuf::from(home).join(".cargo/registry/src");
+            if !registry_roots.contains(&root) {
+                registry_roots.push(root);
+            }
+        }
+
+        for root in &registry_roots {
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let candidate = entry.path().join(format!("gpui-{version}"));
+                if candidate.join("src/gpui.rs").is_file() {
+                    return candidate;
+                }
+            }
+        }
+
+        panic!(
+            "cannot find the gpui {version} source. Looked next to {registry_sibling:?} and in the registry source roots {registry_roots:?}. A build script cannot run `cargo metadata` (issue #1968)."
+        );
     }
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
