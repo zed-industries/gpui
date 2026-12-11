@@ -93,6 +93,8 @@ pub struct WindowsWindowState {
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
+    /// Whether the window is active, as `WM_ACTIVATE` last reported it.
+    pub(crate) a11y_window_focused: Cell<bool>,
     pub mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
@@ -205,6 +207,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
+            a11y_window_focused: Cell::new(false),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
         })

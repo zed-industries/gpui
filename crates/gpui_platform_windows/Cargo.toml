@@ -73,6 +73,10 @@ windows-registry.workspace = true
 workspace = true
 optional = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# For a UI Automation client in tests, which sees what a screen reader sees.
+windows = { workspace = true, features = ["Win32_UI_Accessibility"] }
+
 [package.metadata.cargo-shear]
 ignored = ["scap"]
 

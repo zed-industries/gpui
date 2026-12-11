@@ -822,17 +822,40 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Tells the accessibility adapter whether the window is active, as `WM_ACTIVATE` last
+    /// reported it. Returns `false`, telling it nothing, while the adapter is in use.
+    fn update_a11y_window_focus(&self) -> bool {
+        let Ok(mut a11y) = self.state.a11y.try_borrow_mut() else {
+            return false;
+        };
+        let focused = self.state.a11y_window_focused.get();
+        let events = a11y
+            .as_mut()
+            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+        // Raising events can re-enter `handle_wm_getobject`, which borrows `a11y` too.
+        drop(a11y);
+        if let Some(events) = events {
+            events.raise();
+        }
+        true
+    }
+
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
+        self.state.a11y_window_focused.set(activated);
+        if !self.update_a11y_window_focus() {
+            // The adapter is in use: a screen reader asking for the tree as the window comes up
+            // can have this message delivered in the middle of that. Tell the adapter once it's
+            // free, or it keeps believing the window has no focus and reports no focused element.
+            let this = self.clone();
+            self.executor
+                .spawn(async move {
+                    if !this.update_a11y_window_focus() {
+                        log::debug!("accessibility adapter still in use; window focus not told");
+                    }
+                })
+                .detach();
         }
 
         let this = self.clone();
