@@ -2202,6 +2202,7 @@ dependencies = [
  "criterion",
  "libc",
  "perf-event2",
+ "windows 0.62.2",
 ]
 
 [[package]]
