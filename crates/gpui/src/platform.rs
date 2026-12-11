@@ -1359,7 +1359,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// # Safety
     ///
     /// `view` must point to a live view of the kind this platform embeds,
-    /// which is not in another view hierarchy.
+    /// which is not in another view hierarchy: an `NSView` on macOS, and the
+    /// `HWND` of a window on the calling thread on Windows.
     unsafe fn attach_native_view(
         &self,
         _id: crate::NativeViewId,

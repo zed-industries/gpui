@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -106,6 +107,9 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Whether the window's content is composed above its child windows,
+    /// which it is once the window shows native views.
+    above_child_windows: bool,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
@@ -155,6 +159,16 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    native_views: PipelineState<NativeViewBounds>,
+}
+
+/// Where a native view shows through the window's content. Matches
+/// `NativeViewBounds` in `shaders.hlsl`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct NativeViewBounds {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: ContentMask<ScaledPixels>,
 }
 
 struct DirectXGlobalElements {
@@ -268,7 +282,7 @@ impl D3D11Renderer {
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let direct_composition = create_direct_composition(&devices, &resources, target, false)?;
 
         Ok(Self {
             target,
@@ -278,6 +292,7 @@ impl D3D11Renderer {
             globals,
             pipelines,
             direct_composition,
+            above_child_windows: false,
             font_rendering_params,
             invalidate_devices,
             width: 1,
@@ -442,7 +457,8 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
 
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let direct_composition =
+            create_direct_composition(&devices, &resources, target, self.above_child_windows)?;
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
@@ -460,6 +476,41 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
+    }
+
+    /// Composes the window's content above its child windows from now on, so
+    /// that native views, which are child windows, show through it.
+    ///
+    /// Fails if the window isn't presented through DirectComposition, which is
+    /// what orders its content and its child windows.
+    pub fn compose_above_child_windows(&mut self) -> Result<()> {
+        if self.above_child_windows {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.target.uses_direct_composition(),
+            "native views need DirectComposition"
+        );
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        // A visual is the root of one target at a time, so the target beneath
+        // the child windows goes before the one above them is made.
+        self.direct_composition.take();
+        match create_direct_composition(devices, resources, self.target, true) {
+            Ok(direct_composition) => {
+                self.direct_composition = direct_composition;
+                self.above_child_windows = true;
+                Ok(())
+            }
+            Err(error) => {
+                self.direct_composition =
+                    create_direct_composition(devices, resources, self.target, false)
+                        .context("restoring the window's composition target")
+                        .log_err()
+                        .flatten();
+                Err(error)
+            }
+        }
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.
@@ -544,8 +595,9 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::NativeViews(range) => {
+                    self.draw_native_views(range.start, range.len())
+                }
             }
             .with_context(|| {
                 format!(
@@ -786,6 +838,22 @@ impl D3D11Renderer {
             }
         }
 
+        if !scene.native_views.is_empty() {
+            let native_views = scene
+                .native_views
+                .iter()
+                .map(|native_view| NativeViewBounds {
+                    bounds: native_view.bounds,
+                    content_mask: native_view.content_mask,
+                })
+                .collect::<Vec<_>>();
+            self.pipelines.native_views.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &native_views,
+            )?;
+        }
+
         if !scene.underlines.is_empty() {
             self.pipelines.underline_pipeline.update_buffer(
                 &devices.device,
@@ -875,6 +943,26 @@ impl D3D11Renderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.underline_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            start as u32,
+            len as u32,
+        )
+    }
+
+    /// Makes the window's content transparent where native views show.
+    ///
+    /// Like every batch but quads, this draws at the depth of the quads
+    /// painted before it, so an opaque quad painted after a view still covers it.
+    fn draw_native_views(&mut self, start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.native_views.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1138,6 +1226,13 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let native_views = PipelineState::new(
+            device,
+            "native_views_pipeline",
+            ShaderModule::NativeView,
+            4,
+            create_opaque_blend_state(device)?,
+        )?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1150,14 +1245,16 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            native_views,
         })
     }
 }
 
 impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    /// A window has one target above its child windows and one beneath them.
+    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND, above_child_windows: bool) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, above_child_windows) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1462,6 +1559,7 @@ fn create_direct_composition(
     devices: &DirectXRendererDevices,
     resources: &DirectXResources,
     target: RenderTargetKind,
+    above_child_windows: bool,
 ) -> Result<Option<DirectComposition>> {
     let RenderTargetKind::Window {
         hwnd,
@@ -1478,8 +1576,8 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    let composition = DirectComposition::new(dxgi_device, hwnd, above_child_windows)
+        .context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
@@ -1916,6 +2014,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        NativeView,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1960,6 +2059,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::NativeView, ShaderStage::Vertex) => compiled_shader!("native_view_vs"),
+            (ShaderModule::NativeView, ShaderStage::Fragment) => compiled_shader!("native_view_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

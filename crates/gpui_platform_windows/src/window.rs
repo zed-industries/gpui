@@ -29,6 +29,8 @@ use windows::{
     core::*,
 };
 
+mod native_views;
+
 use crate::direct_manipulation::DirectManipulationHandler;
 use crate::graphics::{GraphicsRenderer, GraphicsSession};
 use crate::*;
@@ -59,6 +61,7 @@ pub struct WindowsWindowState {
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
     pub callbacks: Callbacks,
+    pub(crate) native_views: native_views::NativeViews,
     pub frame_signal: Arc<PlatformFrameSignal>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
@@ -183,6 +186,7 @@ impl WindowsWindowState {
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
             callbacks,
+            native_views: native_views::NativeViews::default(),
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
@@ -1117,6 +1121,41 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        self.state.native_views.layout(scene);
+    }
+
+    unsafe fn attach_native_view(
+        &self,
+        id: NativeViewId,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: The caller passes the handle of a live window.
+        unsafe { native_views::attach(&self.inner, id, HWND(view.as_ptr())) }
+    }
+
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.state.native_views.set_focused(self.inner.hwnd, id);
+    }
+
+    fn on_hit_test_native_view(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.state
+            .native_views
+            .hit_test_callback
+            .set(Some(callback));
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.state.native_views.focused_callback.set(Some(callback));
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.state
+            .native_views
+            .key_down_before_callback
+            .set(Some(callback));
     }
 
     #[cfg(feature = "test-support")]

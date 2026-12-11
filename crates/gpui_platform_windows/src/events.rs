@@ -30,6 +30,9 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+/// Sent by a native view to ask whether a mouse event at the screen position
+/// in `lparam` is its own. `wparam` is the view's window handle.
+pub(crate) const WM_GPUI_HIT_TEST_NATIVE_VIEW: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -160,6 +163,11 @@ impl WindowsWindowInner {
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
+            WM_SETFOCUS => self.handle_set_focus_msg(handle),
+            WM_PARENTNOTIFY => self.handle_parent_notify_msg(wparam, lparam),
+            WM_GPUI_HIT_TEST_NATIVE_VIEW => {
+                self.handle_hit_test_native_view_msg(handle, wparam, lparam)
+            }
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
@@ -470,6 +478,88 @@ impl WindowsWindowInner {
         self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// Offers GPUI a key press that is headed for a native view, and returns
+    /// whether GPUI used it, in which case the view doesn't receive it.
+    pub(crate) fn handle_keydown_before_native_view(&self, msg: &MSG) -> bool {
+        if !self.state.native_views.contains(msg.hwnd) {
+            return false;
+        }
+        let input = handle_key_event(
+            msg.wParam,
+            msg.lParam,
+            &self.state,
+            |keystroke, prefer_character_input| {
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held: msg.lParam.0 & (0x1 << 30) > 0,
+                    prefer_character_input,
+                })
+            },
+        );
+        match input {
+            Some(PlatformInput::KeyDown(event)) => {
+                self.state.native_views.key_down_before_view(event)
+            }
+            // The view gets the key, and GPUI still tracks the modifiers.
+            Some(input) => {
+                if let Some(mut func) = self.state.callbacks.input.take() {
+                    func(input);
+                    self.state.callbacks.input.set(Some(func));
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Returns keyboard input to the native view GPUI has focused when the
+    /// window gets it back, as it does when the window is activated.
+    fn handle_set_focus_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.native_views.sync_keyboard_input(handle);
+        None
+    }
+
+    /// Focuses the native view that a mouse press was delivered to.
+    fn handle_parent_notify_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if !matches!(
+            wparam.loword() as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            return None;
+        }
+        let position = POINT {
+            x: lparam.signed_loword() as i32,
+            y: lparam.signed_hiword() as i32,
+        };
+        let id = self.state.native_views.shown_at(position)?;
+        let this = self.clone();
+        self.executor
+            .spawn(async move { this.state.native_views.notify_focused(id) })
+            .detach();
+        None
+    }
+
+    fn handle_hit_test_native_view_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        let mut position = POINT {
+            x: lparam.signed_loword() as i32,
+            y: lparam.signed_hiword() as i32,
+        };
+        // SAFETY: `handle` is this window, and `position` is a local.
+        unsafe { ScreenToClient(handle, &mut position).ok().log_err()? };
+        let position = logical_point(
+            position.x as f32,
+            position.y as f32,
+            self.state.scale_factor.get(),
+        );
+        let view = HWND(wparam.0 as _);
+        Some(self.state.native_views.hit_test(view, position) as isize)
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

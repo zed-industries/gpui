@@ -29,8 +29,9 @@ impl NativeViewId {
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
-/// Only macOS shows native views so far, where the view is an `NSView`.
-/// [`NativeView::new`] fails on every other platform.
+/// macOS and Windows show native views. The view is an `NSView` on macOS and
+/// a window, given by its `HWND`, on Windows. [`NativeView::new`] fails on
+/// every other platform.
 ///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
@@ -73,6 +74,26 @@ impl NativeViewId {
 /// than once in a frame, it shows only where it was painted first. It shows
 /// nothing as an element of any other window, so showing the same platform
 /// view in another window takes dropping this handle and creating one there.
+///
+/// # Windows
+///
+/// The window must be presented through DirectComposition, which GPUI uses
+/// unless `GPUI_DISABLE_DIRECT_COMPOSITION` is set. Once a window has a native
+/// view, all of its GPUI content is composed above its child windows, so a
+/// child window that isn't a native view no longer shows.
+///
+/// What is said above about input holds with these differences:
+///
+/// - An element over the view takes the mouse from the view's own window, but
+///   not from a window inside it that belongs to another thread or process,
+///   as the browser of a WebView2 does.
+/// - A key the view doesn't use isn't dispatched to GPUI afterwards. Key
+///   bindings apply while the view has keyboard input only if they are pending
+///   or for a reserved action.
+/// - A mouse press on the view focuses its handle, and the window's own
+///   content isn't told of the press.
+/// - [`set_background`](Self::set_background) has no effect: the window shows
+///   what is behind it where the view has not caught up with its element.
 #[derive(Clone)]
 pub struct NativeView(Rc<NativeViewState>);
 
@@ -94,19 +115,24 @@ impl NativeView {
     /// # Errors
     ///
     /// Fails on platforms that cannot composite native views, which is every
-    /// platform but macOS for now.
+    /// platform but macOS and Windows for now, and on Windows for a window that
+    /// isn't presented through DirectComposition.
     ///
     /// # Safety
     ///
     /// `view` must point to a live view of the kind the window's platform
-    /// embeds, which is an `NSView` on macOS, and that view must not be in
-    /// another view hierarchy.
+    /// embeds, and that view must not be in another view hierarchy. On macOS
+    /// it is an `NSView`. On Windows it is the `HWND` of a window created on
+    /// the thread that runs the app.
     ///
-    /// GPUI retains the view and puts it inside a view of its own, until the
-    /// last clone of the returned handle is dropped. Until then GPUI decides the
-    /// view's frame, whether it is hidden, and its order among the window's other
-    /// views, so the caller must leave those alone and must not move the view to
-    /// another superview.
+    /// GPUI puts the view inside the window until the last clone of the
+    /// returned handle is dropped: inside a view of its own on macOS, where it
+    /// also retains the view, and as a child window on Windows. Until then GPUI
+    /// decides the view's frame, whether it is hidden, and its order among the
+    /// window's other views, so the caller must leave those alone and must not
+    /// move the view to another parent. On Windows the caller must also keep
+    /// the view's window from being destroyed, except by the GPUI window
+    /// closing, which destroys its child windows.
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
         let id = NativeViewId(window.next_native_view_id);
         // SAFETY: The caller upholds the platform's requirements for `view`.
