@@ -6,8 +6,9 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Font, FontId, FontRun, FontWeight, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
+    Font, FontFeatures, FontId, FontRun, FontWeight, GlyphId, LineLayout, Pixels,
+    PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem,
+    font, px,
 };
 use std::{borrow::Cow, sync::Arc};
 
@@ -15,6 +16,41 @@ const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVaria
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
+
+/// Whether a text system applies an OpenType feature when the font doesn't mention it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeatureDefault {
+    On,
+    Off,
+}
+
+/// The features `GpuiTestFeatures` implements, each changing only the letter next to it. See
+/// `crates/gpui/test_fonts/make_test_features_font.py`.
+const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
+    ("ccmp", 'a', FeatureDefault::On),
+    ("locl", 'b', FeatureDefault::On),
+    ("rlig", 'c', FeatureDefault::On),
+    ("rvrn", 'd', FeatureDefault::On),
+    ("calt", 'e', FeatureDefault::On),
+    ("clig", 'f', FeatureDefault::On),
+    ("liga", 'g', FeatureDefault::On),
+    ("rclt", 'h', FeatureDefault::On),
+    ("dlig", 'i', FeatureDefault::Off),
+    ("smcp", 'j', FeatureDefault::Off),
+    ("ss01", 'k', FeatureDefault::Off),
+    ("salt", 'l', FeatureDefault::Off),
+    ("swsh", 'm', FeatureDefault::Off),
+    ("onum", 'n', FeatureDefault::Off),
+    ("zero", 'o', FeatureDefault::Off),
+    ("kern", 'p', FeatureDefault::On),
+    ("mark", 'q', FeatureDefault::On),
+    ("mkmk", 'r', FeatureDefault::On),
+    ("curs", 's', FeatureDefault::On),
+    ("dist", 't', FeatureDefault::On),
+    ("abvm", 'u', FeatureDefault::On),
+    ("blwm", 'v', FeatureDefault::On),
+];
 
 /// Every character with Bidi_Class=B, which starts a new bidirectional paragraph.
 const PARAGRAPH_SEPARATORS: &[char] = &[
@@ -397,6 +433,113 @@ fn tab_stops_use_the_initial_font() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Features that apply by default apply unless turned off, and the others apply only when turned
+/// on. Reports every feature that disagrees, so one run shows a backend's whole feature set.
+#[test]
+fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(FEATURES_FONT)])?;
+    let family = "GpuiTestFeatures";
+    let plain_font_id = text_system.font_id(&font(family))?;
+    let font_size = px(16.);
+
+    let mut mismatches = Vec::new();
+    for &(tag, letter, default) in OPENTYPE_FEATURES {
+        let text = letter.to_string();
+        let unchanged = unchanged_letter(&*text_system, plain_font_id, letter, font_size)?;
+        let applies = |value: Option<u32>| -> Result<bool> {
+            let font_id = match value {
+                Some(value) => text_system.font_id(&Font {
+                    features: FontFeatures(Arc::new(vec![(tag.to_string(), value)])),
+                    ..font(family)
+                })?,
+                None => plain_font_id,
+            };
+            let shaped = shaped_letter(&*text_system, font_id, &text, font_size)?;
+            Ok(shaped.differs_from(&unchanged))
+        };
+        let expected_by_default = match default {
+            FeatureDefault::On => true,
+            FeatureDefault::Off => false,
+        };
+        for (setting, value, expected) in [
+            ("by default", None, expected_by_default),
+            ("set to 0", Some(0), false),
+            ("set to 1", Some(1), true),
+        ] {
+            let applied = applies(value)?;
+            if applied != expected {
+                let outcome = if applied { "applied" } else { "not applied" };
+                mismatches.push(format!("{tag} {setting}: {outcome}"));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "features that disagree with HarfBuzz's defaults:\n{}",
+        mismatches.join("\n")
+    );
+    Ok(())
+}
+
+/// A shaped letter's glyph and advance, to tell whether a feature changed it.
+#[derive(Debug)]
+struct ShapedLetter {
+    glyph_id: GlyphId,
+    width: Pixels,
+}
+
+impl ShapedLetter {
+    fn differs_from(&self, other: &ShapedLetter) -> bool {
+        let ShapedLetter { glyph_id, width } = self;
+        *glyph_id != other.glyph_id || (*width - other.width).abs() > px(0.01)
+    }
+}
+
+fn shaped_letter(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    text: &str,
+    font_size: Pixels,
+) -> Result<ShapedLetter> {
+    let layout = text_system.layout_line(
+        text,
+        font_size,
+        &[FontRun {
+            font_id,
+            len: text.len(),
+        }],
+    );
+    let glyph = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .next()
+        .context("no glyph")?;
+    Ok(ShapedLetter {
+        glyph_id: glyph.id,
+        width: layout.width,
+    })
+}
+
+/// The letter's own glyph at its own advance, as no feature changes it.
+fn unchanged_letter(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    letter: char,
+    font_size: Pixels,
+) -> Result<ShapedLetter> {
+    let glyph_id = text_system
+        .glyph_for_char(font_id, letter)
+        .with_context(|| format!("no glyph for {letter:?}"))?;
+    let advance = text_system.advance(font_id, glyph_id)?.width;
+    let units_per_em = text_system.font_metrics(font_id).units_per_em;
+    Ok(ShapedLetter {
+        glyph_id,
+        width: font_size * (advance / units_per_em as f32),
+    })
 }
 
 /// Four times the width of a laid-out space in `font_id` at `font_size`, so a tab lines up with
