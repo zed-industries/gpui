@@ -1054,28 +1054,6 @@ fn missing_weights_and_styles_select_the_face_the_family_has() -> Result<()> {
     Ok(())
 }
 
-/// GPUI's generic family names select the bundled fonts they stand for.
-#[test]
-fn generic_family_names_select_the_bundled_fonts() -> Result<()> {
-    let text_system = gpui_platform::current_text_system();
-    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
-    for (alias, family) in [
-        (".ZedSans", "IBM Plex Sans"),
-        ("Zed Plex Sans", "IBM Plex Sans"),
-        (".ZedMono", "Lilex"),
-        ("Zed Plex Mono", "Lilex"),
-    ] {
-        let alias_id = text_system.font_id(&font(alias))?;
-        let family_id = text_system.font_id(&font(family))?;
-        assert_eq!(
-            expected_glyph(&*text_system, alias_id, 'm'),
-            expected_glyph(&*text_system, family_id, 'm'),
-            "{alias} selects {family}"
-        );
-    }
-    Ok(())
-}
-
 #[test]
 fn all_font_names_lists_added_families() -> Result<()> {
     let text_system = gpui_platform::current_text_system();

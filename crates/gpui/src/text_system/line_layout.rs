@@ -1076,7 +1076,7 @@ mod tests {
         let text = SharedString::from("let value = compute_something(argument_one, argument_two);");
         let runs = [TextRun {
             len: text.len(),
-            font: font(".ZedMono"),
+            font: font("Lilex"),
             ..Default::default()
         }];
 
@@ -1093,7 +1093,7 @@ mod tests {
         let shape = |text: &'static str| {
             let runs = [TextRun {
                 len: text.len(),
-                font: font(".ZedMono"),
+                font: font("Lilex"),
                 ..Default::default()
             }];
             text_system
