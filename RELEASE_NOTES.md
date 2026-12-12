@@ -54,11 +54,14 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
+- gpui_platform_linux: Reading the clipboard on X11 and Wayland returns files copied in a file manager (`text/uri-list`) as `ClipboardEntry::ExternalPaths`, followed by any text the clipboard also offers. ([#362](https://github.com/zed-industries/gpui/pull/362))
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
 
 ### Changed
 
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
+- gpui: `ClipboardItem::text` joins file paths with newlines when it falls back to an item's paths. Before, the paths were joined with no separator. ([#362](https://github.com/zed-industries/gpui/pull/362))
+- gpui_platform_linux: File drag and drop on X11 and Wayland parses the URI list the same way as the clipboard: it skips comment lines, accepts CRLF line endings, and skips lines that aren't valid local file URIs. On X11, a dropped list that isn't valid UTF-8 now still sends `FileDropEvent::Entered`, with the paths that could be read. Before, it sent no event. ([#362](https://github.com/zed-industries/gpui/pull/362))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.
 - gpui_platform_linux: No longer depends on `smol`, and `gpui`'s `hot-reload` feature uses `async-io` directly instead of `smol`. The Linux sleep and wake listener now runs on GPUI's background executor instead of smol's global executor. ([#297](https://github.com/zed-industries/gpui/pull/297))
