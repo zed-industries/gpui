@@ -666,16 +666,16 @@ impl ListState {
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
 
+        let item_count = state.items.summary().count;
+        let ix = ix.min(item_count);
         let mut scroll_top = state.logical_scroll_top();
-        let height = state
-            .last_layout_bounds
-            .map_or(px(0.), |bounds| bounds.size.height);
         let padding = state.last_padding.unwrap_or_default();
 
         if ix <= scroll_top.item_ix {
             scroll_top.item_ix = ix;
             scroll_top.offset_in_item = px(0.);
-        } else {
+        } else if let Some(bounds) = state.last_layout_bounds {
+            let height = bounds.size.height;
             let mut cursor = state.items.cursor::<ListItemSummary>(());
             cursor.seek(&Count(ix + 1), Bias::Right);
             let bottom = cursor.start().height + padding.top;
@@ -685,10 +685,25 @@ impl ListState {
             let start_ix = cursor.start().count;
             let start_item_top = cursor.start().height;
 
-            if start_ix >= scroll_top.item_ix {
+            // Check only the span needed to decide or render this reveal, so
+            // unmeasured items above a previous far jump do not disable minimal
+            // scrolling.
+            let check_start = start_ix.clamp(scroll_top.item_ix, ix);
+            cursor.seek(&Count(check_start), Bias::Right);
+            let span_summary =
+                cursor.summary::<Count, ListItemSummary>(&Count(ix + 1), Bias::Right);
+
+            let goal_offset = goal_top - start_item_top;
+            if span_summary.has_unknown_height {
+                scroll_top.item_ix = ix;
+                scroll_top.offset_in_item = px(0.);
+            } else if (start_ix, goal_offset) > (scroll_top.item_ix, scroll_top.offset_in_item) {
                 scroll_top.item_ix = start_ix;
-                scroll_top.offset_in_item = goal_top - start_item_top;
+                scroll_top.offset_in_item = goal_offset;
             }
+        } else {
+            scroll_top.item_ix = ix;
+            scroll_top.offset_in_item = px(0.);
         }
 
         state.set_scroll_anchor(Some(scroll_top));
@@ -3765,6 +3780,154 @@ mod test {
         let reported_bounds = state.bounds_for_item(0).expect("item 0 should be measured");
         assert_eq!(reported_bounds.origin.x, px(10.));
         assert_eq!(reported_bounds.size.width, px(60.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_unmeasured_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let item_height = |index: usize| 20. + (index % 5) as f32 * 10.;
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                100.,
+                move |index| painted_item(index, item_height(index), &painted),
+                cx,
+            );
+        };
+
+        // Lay out only the first screen so later items remain unmeasured.
+        draw(cx);
+        assert!(state.bounds_for_item(60).is_none());
+
+        // Reveal a far unmeasured item.
+        state.scroll_to_reveal_item(60);
+        draw(cx);
+        let revealed = painted
+            .borrow()
+            .iter()
+            .find(|(index, _, _)| *index == 60)
+            .copied();
+        let Some((_, top, bottom)) = revealed else {
+            panic!("expected item 60 to be painted after scroll_to_reveal_item(60)");
+        };
+        assert!(
+            top >= px(0.) && bottom <= px(100.),
+            "expected item 60 within viewport [0, 100], got [{top:?}, {bottom:?}]",
+        );
+
+        // Reveal the unmeasured last item and confirm it sits inside the viewport.
+        state.scroll_to_reveal_item(99);
+        draw(cx);
+        let last = painted
+            .borrow()
+            .iter()
+            .find(|(index, _, _)| *index == 99)
+            .copied();
+        let Some((_, top, bottom)) = last else {
+            panic!("expected item 99 to be painted after scroll_to_reveal_item(99)");
+        };
+        assert!(
+            top >= px(0.) && bottom <= px(100.),
+            "expected item 99 within viewport [0, 100], got [{top:?}, {bottom:?}]",
+        );
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_item_after_far_jump_keeps_minimal_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // Use overdraw so items immediately below the viewport are measured,
+        // while items above a far jump stay unmeasured.
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let item_height = |index: usize| 20. + (index % 5) as f32 * 10.;
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                100.,
+                move |index| painted_item(index, item_height(index), &painted),
+                cx,
+            );
+        };
+
+        draw(cx);
+        state.scroll_to_reveal_item(60);
+        draw(cx);
+
+        // The draw measures item 64 in overdraw while leaving an earlier
+        // item with no known height.
+        assert!(
+            state
+                .0
+                .borrow()
+                .items
+                .iter()
+                .nth(30)
+                .unwrap()
+                .size_hint()
+                .is_none()
+        );
+        assert!(state.bounds_for_item(64).is_some());
+
+        // Revealing the next item completely below the viewport should scroll
+        // minimally to place its bottom at the viewport bottom, not snap it to
+        // the top.
+        state.scroll_to_reveal_item(64);
+        draw(cx);
+        assert_eq!(
+            painted
+                .borrow()
+                .iter()
+                .find(|(index, _, _)| *index == 64)
+                .copied(),
+            Some((64, px(40.), px(100.))),
+        );
+
+        assert!(state.bounds_for_item(65).is_some());
+        state.scroll_to_reveal_item(65);
+        draw(cx);
+        assert_eq!(
+            painted
+                .borrow()
+                .iter()
+                .find(|(index, _, _)| *index == 65)
+                .copied(),
+            Some((65, px(80.), px(100.))),
+        );
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_already_visible_item_keeps_scroll_offset(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 55., |_| div().h(px(20.)).w_full().into_any(), cx);
+        };
+
+        draw(cx);
+        state.scroll_to(list_offset(0, 10.));
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 10.));
+
+        // Row 2 occupies [40, 60) inside the [10, 65) viewport, so revealing it
+        // must not scroll up to goal_top = 5.
+        state.scroll_to_reveal_item(2);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 10.));
+
+        // Row 3 occupies [60, 80) and extends past the viewport bottom, so
+        // revealing it scrolls down minimally to 25px (row 1 + 5px).
+        state.scroll_to_reveal_item(3);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 5.));
     }
 
     fn draw_list(
