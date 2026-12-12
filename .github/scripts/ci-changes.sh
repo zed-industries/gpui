@@ -71,11 +71,28 @@ classify() {
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
         crates/gpui_platform_web/*) natives; web=true ;;
 
+        # Examples, integration tests and benches only build on the native
+        # hosts, apart from the smoke example and the Metal smoke's benchmark.
+        crates/gpui_platform/examples/*) natives; linux=true windows=true ;;
+        crates/gpui_platform/benches/* | crates/bench_metrics/*) natives; metal=true ;;
+        crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
+
         # Every other crate is shared by all platforms.
         crates/*) natives; platforms ;;
 
         # Agent instructions and skills are not built or tested.
-        .agents/*) ;;
+        .agents/* | .claude/*) ;;
+
+        # Only `style` reads these, and it always runs.
+        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
+        clippy.toml) natives ;;
+
+        # Scripts that CI runs request the jobs that run them. Any other
+        # script only needs the script linters, requested above.
+        script/setup-sccache | script/setup-sccache.ps1) all ;;
+        script/sync-lockfile | .github/scripts/web-browser-smoke.sh) web=true ;;
+        .github/scripts/linux-window-smoke.sh) linux=true ;;
+        .github/actionlint.yaml | script/*) ;;
 
         # Markdown outside the crates is prose. Markdown inside a crate can be
         # included in rustdoc, so it is matched as crate source above.
