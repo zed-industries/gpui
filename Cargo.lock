@@ -2272,7 +2272,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
- "ttf-parser",
  "zed-font-kit",
 ]
 
@@ -2478,7 +2477,6 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
- "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
