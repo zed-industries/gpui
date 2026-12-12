@@ -149,6 +149,10 @@ pub(crate) struct A11y {
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+    transaction_depth: usize,
+    // An element with an id but no role can register focus without pushing a
+    // node. Track these writes independently, including overwritten values.
+    focus_ids_undo: Vec<(NodeId, Option<FocusId>)>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
@@ -165,6 +169,16 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+/// State that a failed prepaint pass must restore before retrying.
+pub(super) struct A11yCheckpoint {
+    node_count: usize,
+    parent_child_count: usize,
+    stack_depth: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+    focus_ids_undo_len: usize,
+}
+
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
@@ -177,6 +191,8 @@ impl A11y {
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
+            transaction_depth: 0,
+            focus_ids_undo: Vec::new(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
@@ -223,8 +239,84 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(crate) fn push_node(
+        &mut self,
+        id: NodeId,
+        node: accesskit::Node,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        if !self.nodes.push(id, node) {
+            return false;
+        }
+        // Only a new node can add bounds. A rejected duplicate must never
+        // overwrite the bounds of a node from before the transaction.
+        self.node_bounds.insert(id, bounds);
+        true
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
-        self.focus_ids.insert(node_id, focus_id);
+        let previous = self.focus_ids.insert(node_id, focus_id);
+        if self.transaction_depth > 0 {
+            self.focus_ids_undo.push((node_id, previous));
+        }
+    }
+
+    pub(super) fn begin_transaction(&mut self) -> A11yCheckpoint {
+        self.transaction_depth += 1;
+        A11yCheckpoint {
+            node_count: self.nodes.all_nodes.len(),
+            parent_child_count: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |node| node.children().len()),
+            stack_depth: self.nodes.ids_stack.len(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+            focus_ids_undo_len: self.focus_ids_undo.len(),
+        }
+    }
+
+    pub(super) fn rollback(&mut self, checkpoint: A11yCheckpoint) {
+        // Drawable pushes and pops in pairs. All new nodes, including
+        // synthetic children, have been completed by the time prepaint returns.
+        let nodes = &mut self.nodes;
+        debug_assert_eq!(nodes.ids_stack.len(), checkpoint.stack_depth);
+        for (id, _) in nodes.all_nodes.drain(checkpoint.node_count..) {
+            nodes.seen_ids.remove(&id);
+            self.node_bounds.remove(&id);
+            #[cfg(debug_assertions)]
+            nodes.node_info.remove(&id);
+        }
+
+        // The nearest ancestor with a role (or the window root) is still
+        // open. Keep the children it already had when the transaction began.
+        if let Some(parent) = nodes.nodes_stack.last_mut()
+            && parent.children().len() > checkpoint.parent_child_count
+        {
+            parent.set_children(parent.children()[..checkpoint.parent_child_count].to_vec());
+        }
+
+        nodes.focus = checkpoint.focus;
+        nodes.active_descendant = checkpoint.active_descendant;
+        for (id, previous) in self
+            .focus_ids_undo
+            .drain(checkpoint.focus_ids_undo_len..)
+            .rev()
+        {
+            match previous {
+                Some(focus_id) => self.focus_ids.insert(id, focus_id),
+                None => self.focus_ids.remove(&id),
+            };
+        }
+    }
+
+    pub(super) fn end_transaction(&mut self) {
+        // A committed inner transaction can still be rolled back by its parent.
+        self.transaction_depth -= 1;
+        if self.transaction_depth == 0 {
+            self.focus_ids_undo.clear();
+        }
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -294,6 +386,11 @@ impl A11y {
         #[cfg(debug_assertions)]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update.as_ref()
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -640,7 +737,7 @@ mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
-    use crate::FocusId;
+    use crate::{Bounds, FocusId};
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -903,5 +1000,133 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn inner_rollback_preserves_the_open_parent_and_earlier_children() {
+        let mut a11y = new_a11y();
+        let parent = NodeId(1);
+        let first = NodeId(2);
+        let retried = NodeId(3);
+        let leaf = NodeId(4);
+
+        assert!(a11y.nodes.push(parent, test_node()));
+        a11y.set_focusable(parent, FocusId::default());
+        a11y.set_focus(parent);
+        let _outer = a11y.begin_transaction();
+        assert!(a11y.nodes.push_leaf(first, test_node()));
+
+        let inner = a11y.begin_transaction();
+        assert!(a11y.nodes.push(retried, test_node()));
+        a11y.set_active_descendant(retried);
+        assert!(a11y.nodes.push_leaf(leaf, test_node()));
+        a11y.nodes.pop();
+        a11y.rollback(inner);
+        a11y.end_transaction();
+
+        assert!(!a11y.nodes.has_node(leaf));
+        assert!(a11y.nodes.push(retried, test_node()));
+        a11y.nodes.pop();
+        a11y.end_transaction();
+        a11y.nodes.pop(); // parent
+
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.focus, parent);
+        let (_, node) = update.nodes.iter().find(|(id, _)| *id == parent).unwrap();
+        assert_eq!(node.children(), &[first, retried]);
+    }
+
+    #[test]
+    fn rollback_keeps_an_earlier_active_descendant() {
+        let mut a11y = new_a11y();
+        let parent = NodeId(1);
+        let selected = NodeId(2);
+        assert!(a11y.nodes.push(parent, test_node()));
+        a11y.set_focusable(parent, FocusId::default());
+        a11y.set_focus(parent);
+        assert!(a11y.nodes.push(selected, test_node()));
+        a11y.set_active_descendant(selected);
+        a11y.nodes.pop();
+
+        let checkpoint = a11y.begin_transaction();
+        assert!(a11y.nodes.push_leaf(NodeId(3), test_node()));
+        a11y.rollback(checkpoint);
+        a11y.end_transaction();
+        a11y.nodes.pop();
+        assert_eq!(a11y.end_frame(Default::default()).focus, selected);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Duplicate a11y node id"))]
+    fn rejected_duplicate_preserves_existing_bounds() {
+        let mut a11y = new_a11y();
+        let id = NodeId(1);
+        let original = Bounds::default();
+        assert!(a11y.push_node(id, test_node(), original));
+        a11y.nodes.pop();
+
+        let checkpoint = a11y.begin_transaction();
+        let mut moved = original;
+        moved.origin.y = crate::px(30.);
+        assert!(!a11y.push_node(id, test_node(), moved));
+        a11y.rollback(checkpoint);
+        a11y.end_transaction();
+        assert_eq!(a11y.node_bounds[&id], original);
+    }
+
+    #[test]
+    fn outer_rollback_discards_committed_inner_nodes_and_focus_registrations() {
+        let mut a11y = new_a11y();
+        let without_role = NodeId(1);
+        let item = NodeId(2);
+        let mut handles = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let original = handles.insert(());
+        let replacement = handles.insert(());
+        a11y.set_focusable(without_role, original);
+
+        let outer = a11y.begin_transaction();
+        let _inner = a11y.begin_transaction();
+        assert!(a11y.push_node(item, test_node(), Bounds::default()));
+        a11y.set_focusable(item, replacement);
+        a11y.set_focus(item);
+        a11y.nodes.pop();
+        a11y.set_focusable(without_role, replacement);
+        a11y.end_transaction();
+
+        assert_eq!(a11y.focus_ids[&without_role], replacement);
+        a11y.rollback(outer);
+        a11y.end_transaction();
+
+        assert_eq!(a11y.focus_ids[&without_role], original);
+        assert!(!a11y.focus_ids.contains_key(&item));
+        assert!(!a11y.node_bounds.contains_key(&item));
+        assert!(!a11y.nodes.has_node(item));
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.focus, ROOT_NODE_ID);
+        assert_eq!(update.nodes.len(), 1);
+        assert!(update.nodes[0].1.children().is_empty());
+    }
+
+    #[test]
+    fn nested_rollbacks_restore_each_focus_mapping_in_reverse_order() {
+        let mut a11y = new_a11y();
+        let id = NodeId(1);
+        let mut handles = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let original = handles.insert(());
+        let replacement = handles.insert(());
+        a11y.set_focusable(id, original);
+
+        let outer = a11y.begin_transaction();
+        a11y.set_focusable(id, replacement);
+        let inner = a11y.begin_transaction();
+        a11y.set_focusable(id, handles.insert(()));
+        a11y.set_focusable(id, handles.insert(()));
+        a11y.rollback(inner);
+        a11y.end_transaction();
+        assert_eq!(a11y.focus_ids[&id], replacement);
+
+        a11y.rollback(outer);
+        a11y.end_transaction();
+        assert_eq!(a11y.focus_ids[&id], original);
     }
 }

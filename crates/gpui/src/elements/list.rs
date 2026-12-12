@@ -1712,7 +1712,8 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
 #[cfg(test)]
 mod test {
 
-    use gpui::{ScrollDelta, ScrollEvent};
+    use accesskit::Role;
+    use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -1774,6 +1775,96 @@ mod test {
         );
         assert_eq!(scroll_top.item_ix, 0);
         assert_eq!(scroll_top.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn test_autoscroll_retry_rebuilds_a11y_nodes(cx: &mut TestAppContext) {
+        struct TestView {
+            state: ListState,
+            focus_handle: FocusHandle,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus_handle = self.focus_handle.clone();
+                div()
+                    .id("container")
+                    .role(Role::List)
+                    .w(px(100.))
+                    .h(px(60.))
+                    .child(
+                        list(self.state.clone(), move |ix, _, _| {
+                            let item = div()
+                                .id(("item", ix))
+                                .role(Role::ListItem)
+                                .h(px(20.))
+                                .w_full();
+                            if ix != 2 {
+                                return item.into_any();
+                            }
+                            item.track_focus(&focus_handle)
+                                .child(
+                                    canvas(
+                                        |bounds, window, _| {
+                                            window.request_autoscroll(Bounds::from_corners(
+                                                point(bounds.left(), bounds.top() - px(30.)),
+                                                point(bounds.right(), bounds.top() + px(5.)),
+                                            ));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .size_full(),
+                                )
+                                .into_any()
+                        })
+                        .size_full(),
+                    )
+            }
+        }
+
+        let state = ListState::new(5, crate::ListAlignment::Top, px(20.));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            TestView {
+                state: state.clone(),
+                focus_handle,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            // Starting at item 2 puts its autoscroll request above the viewport.
+            // Inspect the retry in this frame, before a later draw can mask stale nodes.
+            state.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.),
+            });
+            window.draw(cx).clear(cx);
+
+            let update = window.a11y.last_tree_update().unwrap();
+            let nodes: gpui_util::collections::FxHashMap<_, _> =
+                update.nodes.iter().map(|(id, node)| (*id, node)).collect();
+            assert_eq!(nodes.len(), update.nodes.len());
+            let list = nodes
+                .values()
+                .find(|node| node.role() == Role::List)
+                .unwrap();
+            let children = list.children();
+            assert_eq!(children.len(), 4);
+            assert_eq!(update.focus, children[2]);
+
+            // The new viewport starts 10 px into item 0. Both AccessKit and
+            // GPUI's action dispatch must use the post-scroll positions.
+            for (id, top) in children.iter().zip([-10., 10., 30., 50.]) {
+                let item = nodes[id];
+                assert_eq!(item.role(), Role::ListItem);
+                assert_eq!(window.a11y.node_bounds[id].top(), px(top));
+                assert_eq!(
+                    item.bounds().unwrap().y0,
+                    (top * window.scale_factor()) as f64
+                );
+            }
+        });
     }
 
     #[gpui::test]
