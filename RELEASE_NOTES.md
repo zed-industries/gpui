@@ -69,7 +69,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui: Place the caret at the nearest boundary when clicking inside the final glyph of a line, including multibyte characters.
+- gpui: Place the caret at the nearest boundary when clicking inside the final glyph of a line, including multibyte characters. ([#415](https://github.com/zed-industries/gpui/pull/415))
 
 - gpui_platform_windows: `Window::activate_window` no longer simulates an Alt key press that can trigger shortcuts in other applications. Launchers forwarding requests to a running instance can use `AllowSetForegroundWindow` to let it come to the foreground. ([#394](https://github.com/zed-industries/gpui/pull/394))
 - gpui: Fix the FreeBSD dispatcher build.
