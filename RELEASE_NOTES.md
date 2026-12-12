@@ -74,6 +74,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Corner radii that fit a quad or image, such as those from `rounded_full()`, now also fit it after its edges are rounded to device pixels. An image fitted into its element with `ObjectFit::Contain`, or a quad painted at fractional bounds with radii from `Corners::clamp_radii_for_quad_size`, could get a radius up to half a device pixel larger than half its painted side, pinching circles and pills. ([#436](https://github.com/zed-industries/gpui/pull/436))
 - gpui_platform_windows: Lay out a line whose first strong character is right-to-left, such as Arabic or Hebrew, as a right-to-left paragraph, as on macOS and Linux. Left-to-right words in such a line were drawn on the wrong side of it. ([#429](https://github.com/zed-industries/gpui/pull/429))
 - gpui_platform_apple: Building for macOS or iOS no longer hangs waiting for Cargo's package cache lock when `gpui` is not in a `../gpui` checkout. The build script ran `cargo metadata` to find `gpui`'s sources; Cargo now passes their location, including a `gpui` replaced with `[patch]`. `gpui` declares `links = "gpui"` for this, so a dependency graph can no longer contain two versions of `gpui`. ([#431](https://github.com/zed-industries/gpui/pull/431))
 - gpui_platform_apple: The macOS headless renderer returns an error for images wider or taller than 16384 pixels instead of aborting the process, as on Windows and Linux. ([#414](https://github.com/zed-industries/gpui/pull/414))
