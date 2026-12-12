@@ -589,10 +589,6 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
-        }
-
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size))
@@ -602,9 +598,7 @@ impl MetalRenderer {
     /// back, without presenting anything.
     #[cfg(any(test, feature = "headless-renderer"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         let texture_descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
@@ -659,9 +653,7 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
             let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
@@ -1680,6 +1672,22 @@ impl MetalHeadlessRenderer {
         }
         Ok(())
     }
+}
+
+/// Fails unless Metal can create a render target of `size`.
+#[cfg(any(test, feature = "headless-renderer"))]
+fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
+    use crate::metal_atlas::MAX_TEXTURE_SIZE;
+
+    let Size { width, height } = size;
+    anyhow::ensure!(
+        width.0 > 0
+            && height.0 > 0
+            && width <= MAX_TEXTURE_SIZE.width
+            && height <= MAX_TEXTURE_SIZE.height,
+        "can't render into a {width:?} by {height:?} target, the most is {MAX_TEXTURE_SIZE:?}"
+    );
+    Ok(())
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]

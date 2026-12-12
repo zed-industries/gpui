@@ -17,7 +17,9 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(1024),
 };
 
-const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
+/// The largest 2D texture Metal supports on Macs and on Apple3 and later GPUs. Metal aborts
+/// the process on a larger texture descriptor instead of failing.
+pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(16384),
     height: DevicePixels(16384),
 };
@@ -263,9 +265,9 @@ impl MetalAtlasTextures {
         ensure!(
             size.width.0 > 0
                 && size.height.0 > 0
-                && size.width <= MAX_ATLAS_SIZE.width
-                && size.height <= MAX_ATLAS_SIZE.height,
-            "atlas tile dimensions {size:?} exceed maximum texture size {MAX_ATLAS_SIZE:?}"
+                && size.width <= MAX_TEXTURE_SIZE.width
+                && size.height <= MAX_TEXTURE_SIZE.height,
+            "atlas tile dimensions {size:?} exceed maximum texture size {MAX_TEXTURE_SIZE:?}"
         );
         let dedicated = is_dedicated_size(size);
         if !dedicated {
@@ -297,7 +299,7 @@ impl MetalAtlasTextures {
         is_image: bool,
     ) -> Result<&mut MetalAtlasTexture> {
         let size = if dedicated {
-            min_size.min(&MAX_ATLAS_SIZE)
+            min_size.min(&MAX_TEXTURE_SIZE)
         } else {
             DEFAULT_ATLAS_SIZE
         };
