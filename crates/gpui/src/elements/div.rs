@@ -2973,29 +2973,40 @@ impl Interactivity {
             })
         }
 
-        if self.hover_style.is_some()
-            || self.base_style.mouse_cursor.is_some()
-            || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
-        {
-            let hitbox = hitbox.clone();
-            let hover_state = self.hover_style.as_ref().and_then(|_| {
-                element_state
-                    .as_ref()
-                    .and_then(|state| state.hover_state.as_ref())
-                    .cloned()
+        let hover_state = element_state
+            .as_ref()
+            .and_then(|state| state.hover_state.as_ref());
+        if let Some(state) = hover_state {
+            // Layout reads the saved hover state before the new frame has hitboxes.
+            let state = state.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                if phase.capture() {
+                    *state.borrow_mut() = ElementHoverState::default();
+                }
             });
+        }
+
+        if self.hover_style.is_some() {
+            let hitbox = hitbox.id;
+            let hover_state = hover_state.cloned();
+            // Anonymous elements have no stored layout state. Compare with the
+            // last paint so both entering and leaving can invalidate the view.
+            let painted_hover = hitbox.is_hovered(window);
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if !phase.capture() {
+                    return;
+                }
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
                     .as_ref()
-                    .is_some_and(|state| state.borrow().element);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
+                    .map_or(painted_hover, |state| state.borrow().element);
+                if hovered != was_hovered || hovered != painted_hover {
                     if let Some(hover_state) = &hover_state {
                         hover_state.borrow_mut().element = hovered;
-                        cx.notify(current_view);
                     }
+                    cx.notify(current_view);
                 }
             });
         }
@@ -3872,6 +3883,16 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
+        let long_press_tooltip_active = long_press_tooltip_active.clone();
+        move |_: &MouseExitEvent, phase, window, _| {
+            if phase.capture() && !long_press_tooltip_active.get() {
+                clear_active_tooltip(&active_tooltip, window);
+            }
+        }
+    });
+
+    window.on_mouse_event({
+        let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
         let check_is_hovered = check_is_hovered.clone();
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
@@ -4696,6 +4717,146 @@ mod tests {
         assert_eq!(stateful_width.get(), px(10.));
     }
 
+    #[gpui::test]
+    fn window_exit_resets_group_hover(cx: &mut TestAppContext) {
+        let width = Rc::new(Cell::new(px(0.)));
+        let (_, window) = cx.add_window_view(|_, _| GroupHoverTestView {
+            render_count: Rc::default(),
+            anonymous_paint_count: Rc::default(),
+            stateful_width: width.clone(),
+        });
+        let position = point(px(25.), px(25.));
+        window.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(width.get(), px(20.));
+        window.simulate_event(MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        assert_eq!(width.get(), px(10.));
+        window.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(width.get(), px(20.));
+    }
+
+    #[gpui::test]
+    fn window_exit_preserves_pointer_capture_until_mouse_up(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let id = crate::HitboxId::placeholder();
+        window.update(|w, _| w.capture_pointer(id));
+        window.simulate_event(MouseExitEvent::default());
+        window.update(|w, _| {
+            assert_eq!(w.captured_hitbox(), Some(id));
+            assert!(id.is_hovered(w));
+        });
+        window.simulate_mouse_up(
+            point(px(-1.), px(-1.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        window.update(|w, _| assert_eq!(w.captured_hitbox(), None));
+    }
+
+    #[derive(Default)]
+    struct HoverExitView {
+        renders: Rc<Cell<usize>>,
+        exits: Rc<Cell<usize>>,
+        transitions: Rc<RefCell<Vec<bool>>>,
+        scrolls: Rc<Cell<usize>>,
+    }
+
+    impl Render for HoverExitView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let exits = self.exits.clone();
+            let transitions = self.transitions.clone();
+            let scrolls = self.scrolls.clone();
+            div()
+                .size_full()
+                .child(div().size(px(40.)).hover(|s| s.bg(crate::red())))
+                .child(
+                    div()
+                        .id("stateful")
+                        .size(px(40.))
+                        .hover(|s| s.w(px(60.)))
+                        .debug_selector(|| "stateful".into())
+                        .on_scroll(move |_, _, _| scrolls.set(scrolls.get() + 1))
+                        .on_mouse_exit(move |_, _, _| exits.set(exits.get() + 1))
+                        .on_hover(move |hovered, _, _| transitions.borrow_mut().push(*hovered)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn anonymous_hover_repaints_only_on_transitions(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| HoverExitView {
+            renders: renders.clone(),
+            ..Default::default()
+        });
+        let move_to = |window: &mut crate::VisualTestContext, x| {
+            window.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::none());
+        };
+        move_to(window, 100.);
+        let baseline = renders.get();
+        move_to(window, 10.);
+        assert_eq!(renders.get(), baseline + 1);
+        move_to(window, 20.);
+        assert_eq!(renders.get(), baseline + 1);
+        move_to(window, 100.);
+        assert_eq!(renders.get(), baseline + 2);
+    }
+
+    #[gpui::test]
+    fn window_exit_clears_hover_until_reentry(cx: &mut TestAppContext) {
+        let exits = Rc::new(Cell::new(0));
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, window) = cx.add_window_view(|_, _| HoverExitView {
+            exits: exits.clone(),
+            transitions: transitions.clone(),
+            ..Default::default()
+        });
+        let position = point(px(10.), px(50.));
+        let width = |window: &mut crate::VisualTestContext| {
+            window.debug_bounds("stateful").unwrap().size.width
+        };
+        for exit_position in [point(px(10.), px(-1.)), position] {
+            window.simulate_mouse_move(position, None, Modifiers::none());
+            assert_eq!(width(window), px(60.));
+            window.simulate_event(MouseExitEvent {
+                position: exit_position,
+                ..Default::default()
+            });
+            assert_eq!(width(window), px(40.));
+            // A later redraw must not restore hover at the last in-window point.
+            window.update(|w, _| w.refresh());
+            window.run_until_parked();
+            assert_eq!(width(window), px(40.));
+        }
+        assert_eq!(exits.get(), 2);
+        assert_eq!(*transitions.borrow(), [true, false, true, false]);
+    }
+
+    #[gpui::test]
+    fn window_exit_allows_momentum_scroll_without_reviving_hover(cx: &mut TestAppContext) {
+        let scrolls = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| HoverExitView {
+            scrolls: scrolls.clone(),
+            ..Default::default()
+        });
+        let position = point(px(10.), px(50.));
+        window.simulate_mouse_move(position, None, Modifiers::none());
+        window.simulate_event(MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        window.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+        assert_eq!(scrolls.get(), 1);
+        assert_eq!(window.debug_bounds("stateful").unwrap().size.width, px(40.));
+    }
+
     struct HoverListenerLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,
@@ -5294,6 +5455,31 @@ mod tests {
         drop(active_tooltip);
 
         assert!(weak_active_tooltip.upgrade().is_none());
+    }
+
+    #[test]
+    fn window_exit_cancels_pending_and_visible_tooltips() {
+        for visible in [false, true] {
+            let (mut app, window, captured) = setup_tooltip_owner_test(None);
+            let tooltip = captured.borrow().as_ref().unwrap().upgrade().unwrap();
+            if visible {
+                app.dispatcher.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+                app.run_until_parked();
+            }
+            assert!(tooltip.borrow().is_some());
+            app.update_window(window, |_, w, cx| {
+                w.dispatch_event(
+                    MouseExitEvent {
+                        position: w.mouse_position(),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+            assert!(tooltip.borrow().is_none());
+        }
     }
 
     #[test]
