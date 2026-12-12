@@ -246,6 +246,13 @@ pub struct ShapedGlyph {
 }
 
 impl LineLayout {
+    /// The distance from the top of a line of the given height to the baseline its glyphs
+    /// are painted on.
+    pub(crate) fn baseline_offset(&self, line_height: Pixels) -> Pixels {
+        let padding_top = (line_height - self.ascent - self.descent) / 2.;
+        padding_top + self.ascent
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
