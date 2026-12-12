@@ -19,8 +19,14 @@ windows=false
 metal=false
 web=false
 
+# The crates whose tests the native jobs run, as their directories under
+# `crates/`, along with the crates that depend on them. A change outside crate
+# sources tests the whole workspace.
+test_crates=()
+test_workspace=false
+
 all() {
-    miri=true deps=true scripts=true
+    miri=true deps=true scripts=true test_workspace=true
     natives
     platforms
 }
@@ -55,7 +61,7 @@ classify() {
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
-        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms ;;
+        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms; test_workspace=true ;;
 
         # These backends are gated at the crate root, so their source only
         # reaches the hosts and smokes that compile it.
@@ -85,7 +91,7 @@ classify() {
 
         # Only `style` reads these, and it always runs.
         rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
-        clippy.toml) natives ;;
+        clippy.toml) natives; test_workspace=true ;;
 
         # Scripts that CI runs request the jobs that run them. Any other
         # script only needs the script linters, requested above.
@@ -99,6 +105,14 @@ classify() {
         *.md) ;;
 
         *) all ;;
+    esac
+
+    case "$path" in
+        crates/*/Cargo.toml | crates/*/build.rs) ;;
+        crates/*/*)
+            path="${path#crates/}"
+            test_crates+=("${path%%/*}")
+            ;;
     esac
 }
 
@@ -120,6 +134,12 @@ if [[ "$linux$windows$metal$web" == *true* ]]; then
     platform=true
 fi
 
+test_scope=
+if [[ "$test_workspace" == false ]]; then
+    test_scope=$(printf '%s\n' "${test_crates[@]}" | sort -u | paste -sd ' ' -)
+fi
+
 for job in native native_linux native_macos native_windows miri deps scripts platform linux windows metal web; do
     echo "$job=${!job}"
 done
+echo "test_crates=$test_scope"
