@@ -53,7 +53,13 @@ pub struct RenderImage {
 
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        let Self {
+            id,
+            scale_factor: _,
+            svg_rasters: _,
+            data: _,
+        } = self;
+        *id == other.id
     }
 }
 

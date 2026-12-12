@@ -257,7 +257,7 @@ impl WindowsPlatform {
             .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher);
         let foreground_executor = inner.foreground_executor.clone();
-        let system_notifications = SystemNotificationState::new(&foreground_executor);
+        let system_notifications = SystemNotificationState::new(background_executor.clone());
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
@@ -470,9 +470,11 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
 
-        std::thread::Builder::new()
-            .name("VSyncProvider".to_owned())
-            .spawn(move || {
+        self.background_executor
+            .scheduler_executor()
+            .dedicated()
+            .name("VSyncProvider")
+            .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
@@ -516,7 +518,7 @@ impl WindowsPlatform {
                     }
                 }
             })
-            .unwrap();
+            .detach();
     }
 }
 
@@ -755,18 +757,6 @@ impl Platform for WindowsPlatform {
             .set(Some(callback));
     }
 
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        true
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> futures::channel::oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        gpui::scap_screen_capture::scap_screen_sources(&self.foreground_executor)
-    }
-
     fn active_window(&self) -> Option<AnyWindowHandle> {
         let active_window_hwnd = unsafe { GetActiveWindow() };
         self.window_from_hwnd(active_window_hwnd)
@@ -947,7 +937,7 @@ impl Platform for WindowsPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let app_identity = self.app_identity.borrow().clone();
-        self.system_notifications.borrow().show(
+        self.system_notifications.borrow_mut().show(
             self.has_package_identity,
             app_identity,
             notification,
@@ -956,7 +946,7 @@ impl Platform for WindowsPlatform {
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         self.system_notifications
-            .borrow()
+            .borrow_mut()
             .dismiss(&self.foreground_executor, tag)
     }
 
@@ -1845,7 +1835,7 @@ unsafe extern "system" fn window_procedure(
         };
     }
 
-    let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsPlatformInner>;
+    let ptr = get_window_long(hwnd, GWLP_USERDATA) as *mut Weak<WindowsPlatformInner>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }

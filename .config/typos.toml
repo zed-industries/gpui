@@ -7,6 +7,5 @@ extend-ignore-re = ["PNG", "cl\\[ist]", "\"ba\"", "doas", "protols", "requestor"
 
 [default.extend-words]
 "flate" = "flate"
-"scap" = "scap"
 "OIF" = "OIF"
 "writeable" = "writeable"

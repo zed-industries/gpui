@@ -8,7 +8,8 @@ on:
       windows: { type: boolean, required: true }
       metal: { type: boolean, required: true }
       web: { type: boolean, required: true }
-      ios: { type: boolean, required: true }
+      ios: { type: boolean, default: false }
+      freebsd: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -28,9 +29,7 @@ jobs:
   linux:
     if: inputs.linux
     name: Linux ${{ matrix.backend }} window
-    # Jobs on one runner profile share a cache volume, and the job that
-    # finishes last replaces it. A cache tag gives this build its own volume.
-    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=gpui-smoke-${{ matrix.backend }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -59,15 +58,60 @@ jobs:
         run: |
           read -r -a packages <<< "$PACKAGES"
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
+      # Checking the whole workspace would unify the two backends via defaults,
+      # and the smoke's example build adds the dev-dependencies' features.
+      - name: Check the backend in isolation
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}
         run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
 
+  freebsd:
+    if: inputs.freebsd
+    name: FreeBSD build and windows
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      # GitHub has no FreeBSD runners, so the build runs in a VM on the Linux
+      # runner. ci-setup configures the host, so the guest applies the CI Cargo
+      # settings itself. Without sccache the job takes about 13 minutes, so
+      # only daily.yml runs it.
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '15.1'
+          cpu: 4
+          mem: 12288
+          copyback: false
+          # The snapshot holds the packages and rustup installed by `prepare`.
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: ${{ hashFiles('rust-toolchain.toml', '.github/workflows/platform.yml') }}
+          prepare: |
+            set -eu
+            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri pkgconf rustup-init sway vulkan-loader wayland xorg-vfbserver
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            "$HOME/.cargo/bin/cargo" --version
+          run: |
+            set -eu
+            export PATH="$HOME/.cargo/bin:$PATH"
+            export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
+            cat .cargo/ci-config.toml >> .cargo/config.toml
+            freebsd-version -ku
+            cargo build --locked -p gpui_platform --no-default-features
+            cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
+            bash .github/scripts/linux-window-smoke.sh x11
+            cargo test --locked -p gpui_platform_linux --no-default-features --features wayland --lib
+            bash .github/scripts/linux-window-smoke.sh wayland
+
   windows:
     if: inputs.windows
     name: Windows window
-    runs-on: namespace-profile-16x32-windows-2022-gpui
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -91,11 +135,6 @@ jobs:
             }
             $diagnostic = Get-Content -Raw $stderr
             if ($diagnostic) { Write-Host $diagnostic }
-            if ($smoke.ExitCode -ne 0 -and $diagnostic -match 'cannot open windows while headless') {
-              Write-Warning 'Windows GUI not qualified: this runner has no visible window station. Move this smoke to a desktop-capable runner.'
-              'Windows window presentation was not tested: runner started headless.' >> $env:GITHUB_STEP_SUMMARY
-              exit 0
-            }
             exit $smoke.ExitCode
           } finally {
             if (-not $smoke.HasExited) { $smoke.Kill($true) }
@@ -105,7 +144,7 @@ jobs:
   metal:
     if: inputs.metal
     name: Headless Metal atlas uploads
-    runs-on: namespace-profile-mac-large;overrides.cache-tag=gpui-metal
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       BENCH_MEASUREMENT: wall-time
@@ -135,9 +174,7 @@ jobs:
   wasm:
     if: inputs.web
     name: Stable Wasm and threaded Chromium
-    # Jobs on one runner profile share a cache volume, and the job that
-    # finishes last replaces it. A cache tag gives this build its own volume.
-    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-wasm
+    runs-on: ubuntu-22.04
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -146,12 +183,25 @@ jobs:
       - uses: ./.github/actions/ci-setup
         with: *cache
       # The gallery is its own workspace, so its build is outside ./target.
+      # Like ci-setup, only the daily workflow on main saves this cache.
       - name: Cache the gallery build and Trunk's tools
-        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/gpui_platform_web/examples/hello_web/target
             ~/.cache/trunk
+          key: wasm-gallery-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: wasm-gallery-
+      - name: Restore the gallery build and Trunk's tools
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            crates/gpui_platform_web/examples/hello_web/target
+            ~/.cache/trunk
+          key: wasm-gallery-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: wasm-gallery-
       - name: Check single-threaded Wasm on the workspace toolchain
         run: |
           rustup target add wasm32-unknown-unknown
@@ -202,7 +252,7 @@ jobs:
   ios-simulator:
     if: inputs.ios
     name: iOS simulator app and native text input
-    runs-on: namespace-profile-mac-large-xcode26
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1

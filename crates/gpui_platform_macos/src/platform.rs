@@ -1,6 +1,6 @@
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacKeyboardMapper,
-    MacWindow, events::key_to_menu_equivalent, main_thread_marker, ns_string,
+    MacWindow, NSStringExt, events::key_to_menu_equivalent, main_thread_marker, ns_string,
     pasteboard::Pasteboard, renderer, set_active_window_cursor_style,
     system_notifications::NotificationCommand,
 };
@@ -40,7 +40,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
-    NSUTF8StringEncoding,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -51,7 +50,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     rc::Rc,
-    slice, str,
+    str,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -707,7 +706,7 @@ impl Platform for MacPlatform {
     }
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(Rc::new(MacDisplay::primary()))
+        MacDisplay::primary().map(|display| Rc::new(display) as Rc<_>)
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -718,23 +717,6 @@ impl Platform for MacPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().on_displays_changed = Some(callback);
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn is_screen_capture_supported(&self) -> bool {
-        let min_version = objc2_foundation::NSOperatingSystemVersion {
-            majorVersion: 12,
-            minorVersion: 3,
-            patchVersion: 0,
-        };
-        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(min_version)
-    }
-
-    #[cfg(feature = "screen-capture")]
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>> {
-        crate::screen_capture::get_sources(self.1)
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -768,7 +750,8 @@ impl Platform for MacPlatform {
             )
         };
 
-        Ok(Box::new(MacWindow::open(
+        let is_fullscreen = matches!(options.window_bounds, gpui::WindowBounds::Fullscreen(_));
+        let window = MacWindow::open(
             handle,
             options,
             cursor_visible,
@@ -776,7 +759,11 @@ impl Platform for MacPlatform {
             background_executor,
             renderer_context,
             self.1,
-        )?))
+        )?;
+        if is_fullscreen {
+            window.toggle_fullscreen();
+        }
+        Ok(Box::new(window))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -1173,7 +1160,9 @@ impl Platform for MacPlatform {
         unsafe {
             let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
             anyhow::ensure!(!bundle.is_null(), "app is not running inside a bundle");
-            Ok(path_from_objc(msg_send![bundle, bundlePath]))
+            let path: *mut AnyObject = msg_send![bundle, bundlePath];
+            anyhow::ensure!(!path.is_null(), "app bundle has no path");
+            Ok(PathBuf::from(path.to_str()))
         }
     }
 
@@ -1306,14 +1295,6 @@ impl Platform for MacPlatform {
         self.background_executor()
             .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
     }
-}
-
-unsafe fn path_from_objc(path: *mut AnyObject) -> PathBuf {
-    let path = unsafe { &*path.cast::<NSString>() };
-    let len = path.lengthOfBytesUsingEncoding(NSUTF8StringEncoding);
-    let bytes = path.UTF8String().cast::<u8>();
-    let path = str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).unwrap();
-    PathBuf::from(path)
 }
 
 unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
@@ -1537,16 +1518,7 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
             .as_ref()
             .into_iter()
             .flat_map(|urls| urls.iter())
-            .filter_map(|url| {
-                let string = url.absoluteString()?;
-                match CStr::from_ptr(string.UTF8String()).to_str() {
-                    Ok(string) => Some(string.to_string()),
-                    Err(err) => {
-                        log::error!("error converting path to string: {}", err);
-                        None
-                    }
-                }
-            })
+            .filter_map(|url| Some(url.absoluteString()?.to_string()))
             .collect::<Vec<_>>()
     };
     let platform = unsafe { get_mac_platform(this) };
