@@ -5,7 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
-use crate::taffy::TaffyLayoutEngine;
+use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
@@ -6223,8 +6223,9 @@ impl Window {
             &style,
             (),
             |_, _| false,
-            move |_, known_dimensions, available_space, _, window, cx| {
-                measure(known_dimensions, available_space, window, cx)
+            move |_, known_dimensions, available_space, _, window, cx| LeafMeasurement {
+                size: measure(known_dimensions, available_space, window, cx),
+                first_baseline: None,
             },
         )
     }
@@ -6253,15 +6254,17 @@ impl Window {
             &style,
             key,
             |key, previous| key == previous,
-            move |_, known_dimensions, available_space, _, window, cx| {
-                measure(known_dimensions, available_space, window, cx)
+            move |_, known_dimensions, available_space, _, window, cx| LeafMeasurement {
+                size: measure(known_dimensions, available_space, window, cx),
+                first_baseline: None,
             },
         )
     }
 
     /// Like [`Self::request_keyed_measured_layout`], but `reuse` decides whether a key measures
     /// the same as the previous one, and `measure` is given the key and whether this is
-    /// the node's final measurement rather than a sizing probe.
+    /// the node's final measurement rather than a sizing probe, and can report the first
+    /// baseline of the content along with its size.
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
         style: &Style,
@@ -6278,7 +6281,7 @@ impl Window {
                 bool,
                 &mut Window,
                 &mut App,
-            ) -> Size<Pixels>
+            ) -> LeafMeasurement
             + 'static,
     {
         self.invalidator.debug_assert_prepaint();

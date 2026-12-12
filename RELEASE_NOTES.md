@@ -74,6 +74,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: `items_baseline` and `self_baseline` align flex items on the baseline of their first line of text. Text reported no baseline, so items were aligned on their bottom edges as with `items_end`. ([#434](https://github.com/zed-industries/gpui/pull/434))
 - gpui_platform_windows: Lay out a line whose first strong character is right-to-left, such as Arabic or Hebrew, as a right-to-left paragraph, as on macOS and Linux. Left-to-right words in such a line were drawn on the wrong side of it. ([#429](https://github.com/zed-industries/gpui/pull/429))
 - gpui_platform_apple: Building for macOS or iOS no longer hangs waiting for Cargo's package cache lock when `gpui` is not in a `../gpui` checkout. The build script ran `cargo metadata` to find `gpui`'s sources; Cargo now passes their location, including a `gpui` replaced with `[patch]`. `gpui` declares `links = "gpui"` for this, so a dependency graph can no longer contain two versions of `gpui`. ([#431](https://github.com/zed-industries/gpui/pull/431))
 - gpui_platform_apple: The macOS headless renderer returns an error for images wider or taller than 16384 pixels instead of aborting the process, as on Windows and Linux. ([#414](https://github.com/zed-industries/gpui/pull/414))
