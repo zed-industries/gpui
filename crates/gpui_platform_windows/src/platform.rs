@@ -1206,8 +1206,14 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.window_from_hwnd(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+        if let Some(window) = self.window_from_hwnd(msg.hwnd) {
+            return window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0);
+        }
+        // A key press for a native view is for a child of a GPUI window.
+        // SAFETY: Finding a window's root only reads the handle.
+        let root = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+        self.window_from_hwnd(root)
+            .is_some_and(|window| window.handle_keydown_before_native_view(msg))
     }
 
     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.

@@ -210,6 +210,10 @@ name = "native_view_appkit_field"
 path = "examples/native_view_appkit_field.rs"
 
 [[example]]
+name = "native_view_win32_edit"
+path = "examples/native_view_win32_edit.rs"
+
+[[example]]
 name = "hello_world"
 path = "examples/hello_world.rs"
 

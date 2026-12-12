@@ -53,6 +53,10 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn compose_above_child_windows(&mut self) -> Result<()> {
+            match *self {}
+        }
+
         pub(crate) fn draw(
             &mut self,
             _scene: &Scene,
