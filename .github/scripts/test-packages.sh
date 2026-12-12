@@ -7,10 +7,15 @@
 # dev-depend on them are left out: Clippy still compiles their tests, and the
 # merge queue runs the whole workspace. Without arguments, or when no
 # directory names a workspace crate, selects the whole workspace.
+#
+# `gpui_visual_tests` is never selected: its tests render every scene, which
+# is slow, so only the daily Visual workflow runs them.
 set -euo pipefail
 
+workspace="--workspace --exclude gpui_visual_tests"
+
 if (($# == 0)); then
-    echo --workspace
+    echo "$workspace"
     exit
 fi
 
@@ -25,8 +30,8 @@ packages=$(cargo metadata --locked --no-deps --format-version 1 |
             ($names + [$packages[] | select(any(.deps[]; IN($names[]))) | .name] | unique) as $next
             | if $next == $names then $names else dependents($next) end;
         dependents([$packages[] | select(IN(.dir; $ARGS.positional[])) | .name] | unique)
-        | map("-p \(.)")
+        | map(select(. != "gpui_visual_tests") | "-p \(.)")
         | join(" ")
     ' "$@")
 # Crates that no longer exist, such as a deleted crate, select nothing.
-echo "${packages:---workspace}"
+echo "${packages:-$workspace}"
