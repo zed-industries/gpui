@@ -141,6 +141,12 @@ jobs:
           r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
           r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
+      # The merge queue also checks the workspace without `test-support` here
+      # (see native.yml): `cargo doc` builds the same crates without
+      # dev-dependencies, so the check reuses them.
+      - name: Check the workspace without dev-dependencies
+        if: github.event_name != 'pull_request'
+        run: cargo check --locked --workspace
       - run: cargo doc --locked --workspace --no-deps
       - name: Confirm trusted candidate uses the approved R2 cache
         if: vars.ENABLE_R2_SCCACHE == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/import/gpui'
