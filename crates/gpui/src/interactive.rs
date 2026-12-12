@@ -731,6 +731,27 @@ pub enum ExternalDragPayload {
     DraggedValue,
 }
 
+/// The result of a platform-owned drag session, reported to the window that started it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ExternalDragResult {
+    /// The drag was dropped on a drop target.
+    Dropped,
+    /// The drag ended without a drop.
+    NotDropped {
+        /// The reason, on platforms that report it.
+        reason: Option<NotDroppedReason>,
+    },
+}
+
+/// The reason a platform-owned drag session ended without a drop.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum NotDroppedReason {
+    /// The drag was released over something that doesn't take it.
+    NoTarget,
+    /// The drag was cancelled.
+    Cancelled,
+}
+
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
@@ -798,7 +819,10 @@ pub enum FileDropEvent {
     /// The user has stopped dragging the files over the window.
     Exited,
     /// The platform-owned drag session has ended.
-    Ended,
+    Ended {
+        /// The result of the drag session.
+        result: ExternalDragResult,
+    },
 }
 
 impl Sealed for FileDropEvent {}

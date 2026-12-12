@@ -6707,7 +6707,7 @@ impl Window {
             | PlatformInput::LongPress(_)
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
-            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {
+            | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended { .. }) => {
                 self.last_input_modality
             }
         };
@@ -6808,10 +6808,10 @@ impl Window {
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
                 }
-                FileDropEvent::Ended => {
+                FileDropEvent::Ended { result } => {
                     cx.end_platform_drag(self.handle.window_id());
                     self.refresh();
-                    PlatformInput::FileDrop(FileDropEvent::Ended)
+                    PlatformInput::FileDrop(FileDropEvent::Ended { result })
                 }
             },
             PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
@@ -9022,14 +9022,14 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
-        Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
-        FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        Empty, Entity, ExternalDragPayload, ExternalDragResult, ExternalPaths, FileDragPaths,
+        FileDropEvent, FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _,
+        IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput,
+        Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions,
+        ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled, TestAppContext,
+        ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle,
+        Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
 
@@ -10750,7 +10750,13 @@ mod tests {
 
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(cx.active_drag.is_none());
-            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            window.dispatch_event(
+                FileDropEvent::Ended {
+                    result: ExternalDragResult::Dropped,
+                }
+                .to_platform_input(),
+                cx,
+            );
             assert!(cx.active_drag.is_none());
 
             window.dispatch_event(
@@ -10985,7 +10991,13 @@ mod tests {
         );
 
         let update_result = cx.update_window(source, |_, window, cx| {
-            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            window.dispatch_event(
+                FileDropEvent::Ended {
+                    result: ExternalDragResult::NotDropped { reason: None },
+                }
+                .to_platform_input(),
+                cx,
+            );
             assert!(cx.active_drag.is_none());
         });
         assert!(
@@ -11258,6 +11270,74 @@ mod tests {
         assert!(
             update_result.is_ok(),
             "failed to restore drag in source window: {update_result:?}"
+        );
+    }
+
+    struct ExternalDragResultView {
+        observed_results: Rc<RefCell<Vec<ExternalDragResult>>>,
+    }
+
+    impl Render for ExternalDragResultView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let observed_results = self.observed_results.clone();
+            div()
+                .id("external-drag-result")
+                .size_full()
+                .on_drag(SharedString::from("source"), |_, _, _, cx| {
+                    cx.new(|_| Empty)
+                })
+                .external_drag_payload(|_: &SharedString, _, _| {
+                    Some(ExternalDragPayload::DraggedValue)
+                })
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |event: &FileDropEvent, phase, _, _| {
+                                if phase == DispatchPhase::Bubble
+                                    && let FileDropEvent::Ended { result } = event
+                                {
+                                    observed_results.borrow_mut().push(*result);
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn source_window_observes_how_platform_drag_ended(cx: &mut TestAppContext) {
+        let observed_results = Rc::new(RefCell::new(Vec::new()));
+        let source: AnyWindowHandle = cx
+            .add_window({
+                let observed_results = observed_results.clone();
+                move |_, _| ExternalDragResultView { observed_results }
+            })
+            .into();
+        drag_out_of_window(cx, source);
+
+        let update_result = cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Ended {
+                    result: ExternalDragResult::NotDropped {
+                        reason: Some(crate::NotDroppedReason::NoTarget),
+                    },
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to end drag in source window: {update_result:?}"
+        );
+        assert_eq!(
+            observed_results.borrow().as_slice(),
+            [ExternalDragResult::NotDropped {
+                reason: Some(crate::NotDroppedReason::NoTarget),
+            }]
         );
     }
 
