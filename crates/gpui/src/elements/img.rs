@@ -834,8 +834,8 @@ impl From<image::ImageError> for ImageCacheError {
 mod tests {
     use super::*;
     use crate::{
-        Corners, IntoElement, ParentElement as _, SvgRasters, TestAppContext, canvas, div, point,
-        px, size,
+        Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render, Size,
+        TestAppContext, canvas, div, point, px, size,
     };
     use image::{Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
@@ -885,87 +885,137 @@ mod tests {
             .expect("test SVG should render")
     }
 
-    #[gpui::test]
-    fn svg_image_is_rasterized_at_its_painted_size(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
-        let image = test_svg_image();
+    struct SvgImageView {
+        image: Arc<RenderImage>,
+        sizes: Vec<Size<Pixels>>,
+    }
 
-        // A 24px SVG drawn at 12px and at 40px. A tile the size of the sprite is drawn
-        // texel for texel, so the GPU never filters the SVG's antialiased edges.
-        for painted_size in [px(12.), px(40.)] {
-            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-                img(ImageSource::Render(image.clone()))
-                    .size(painted_size)
-                    .into_any_element()
-            });
-
-            let (sprite_size, tile_size) = window.update(|window, _| {
-                let sprite = window
-                    .rendered_frame
-                    .scene
-                    .polychrome_sprites
-                    .last()
-                    .expect("svg image should paint a sprite");
-                (sprite.bounds.size, sprite.tile.bounds.size)
-            });
-            assert_eq!(
-                (tile_size.width.0, tile_size.height.0),
-                (sprite_size.width.0 as i32, sprite_size.height.0 as i32),
-                "an SVG drawn at {painted_size:?} should be rasterized at its device size",
-            );
+    impl Render for SvgImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().children(self.sizes.iter().map(|&size| {
+                img(ImageSource::Render(self.image.clone()))
+                    .w(size.width)
+                    .h(size.height)
+                    .object_fit(ObjectFit::Fill)
+            }))
         }
     }
 
     #[gpui::test]
-    fn svg_image_repainted_at_the_same_size_reuses_its_raster(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+    fn svg_image_draws_fallback_then_adopts_the_latest_raster(cx: &mut TestAppContext) {
         let image = test_svg_image();
-        let mut tiles = Vec::new();
-        for _ in 0..2 {
-            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-                img(ImageSource::Render(image.clone()))
-                    .size(px(40.))
-                    .into_any_element()
-            });
-            tiles.push(window.update(|window, _| {
-                let tile = window
-                    .rendered_frame
-                    .scene
-                    .polychrome_sprites
-                    .last()
-                    .expect("svg image should paint a sprite")
-                    .tile;
-                (tile.texture_id, tile.bounds)
-            }));
-        }
+        let original_size = image.size(0);
+        let original_bytes = image.as_bytes(0).unwrap().to_vec();
+        let (view, window) = cx.add_window_view(|_, _| SvgImageView {
+            image: image.clone(),
+            sizes: Vec::new(),
+        });
+        window.simulate_scale_factor_change(1.);
+        let mut draw_at = |width| {
+            window.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.sizes = vec![size(px(width), px(width))];
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size
+            })
+        };
 
-        assert_eq!(tiles[0], tiles[1]);
-        let rasters = image.svg_rasters.as_ref().map(SvgRasters::rasters);
-        assert_eq!(rasters.map(|rasters| rasters.len()), Some(1));
+        assert_eq!(draw_at(40.), original_size);
+        assert_eq!(draw_at(60.), original_size);
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(60), DevicePixels(60))
+            );
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                sprite.tile.bounds.size,
+            );
+        });
+        assert_eq!(image.size(0), original_size);
+        assert_eq!(image.as_bytes(0).unwrap(), original_bytes);
+    }
+
+    #[gpui::test]
+    fn thin_svg_image_still_paints_when_capped(cx: &mut TestAppContext) {
+        let image = test_svg_image();
+        let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+            image: image.clone(),
+            sizes: vec![size(px(1.), px(10_000.))],
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
+            assert_eq!(tile.bounds.size, size(DevicePixels(1), DevicePixels(8192)));
+        });
+    }
+
+    #[gpui::test]
+    fn svg_image_reuses_nine_sizes_per_window(cx: &mut TestAppContext) {
+        let image = test_svg_image();
+        let sizes: Vec<_> = (12..21)
+            .map(|width| size(px(width as f32), px(width as f32)))
+            .collect();
+        for scale in [1., 2.] {
+            let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+                image: image.clone(),
+                sizes: sizes.clone(),
+            });
+            window.simulate_scale_factor_change(scale);
+            window.run_until_parked();
+            let mut tiles = || {
+                window.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window
+                        .rendered_frame
+                        .scene
+                        .polychrome_sprites
+                        .iter()
+                        .map(|sprite| {
+                            assert_eq!(
+                                sprite.tile.bounds.size,
+                                sprite.bounds.size.map(DevicePixels::from)
+                            );
+                            (sprite.tile.texture_id, sprite.tile.bounds)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            let first = tiles();
+            assert_eq!(first.len(), sizes.len());
+            assert_eq!(tiles(), first);
+        }
     }
 
     #[gpui::test]
     fn dropping_svg_image_drops_its_painted_rasters(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
         let image = test_svg_image();
-        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-            img(ImageSource::Render(image.clone()))
-                .size(px(40.))
-                .into_any_element()
+        let (view, window) = cx.add_window_view(|_, _| SvgImageView {
+            image: image.clone(),
+            sizes: vec![size(px(40.), px(40.))],
         });
-        let raster = image
-            .svg_rasters
-            .as_ref()
-            .and_then(|svg_rasters| svg_rasters.rasters().first().cloned())
-            .expect("painting should rasterize the SVG at its painted size");
-        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-            div().into_any_element()
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&image));
+            window.drop_image(image.clone()).unwrap();
+            assert!(window.has_image_atlas_entry(&image));
+            view.update(cx, |view, cx| {
+                view.sizes.clear();
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&image));
         });
-        assert!(window.update(|window, _| window.has_image_atlas_entry(&raster)));
-
-        window.update(|window, _| window.drop_image(image.clone()).unwrap());
-
-        assert!(!window.update(|window, _| window.has_image_atlas_entry(&raster)));
     }
 
     #[gpui::test]
@@ -983,28 +1033,33 @@ mod tests {
                 // A square image centered in and clipped by a shorter box, as `ObjectFit::Cover` does.
                 let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(13.)));
                 let image_bounds = ObjectFit::Cover.get_bounds(bounds, image.size(0));
-                window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-                    let image = image.clone();
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, window, _| {
-                            for clip in [image_bounds, bounds] {
-                                window
-                                    .paint_image(
-                                        clip,
-                                        image_bounds,
-                                        Corners::default(),
-                                        image.clone(),
-                                        0,
-                                        false,
-                                    )
-                                    .unwrap();
-                            }
-                        },
-                    )
-                    .size_full()
-                    .into_any_element()
-                });
+                let paint = |window: &mut crate::VisualTestContext| {
+                    window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                        let image = image.clone();
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                for clip in [image_bounds, bounds] {
+                                    window
+                                        .paint_image(
+                                            clip,
+                                            image_bounds,
+                                            Corners::default(),
+                                            image.clone(),
+                                            0,
+                                            false,
+                                        )
+                                        .unwrap();
+                                }
+                            },
+                        )
+                        .size_full()
+                        .into_any_element()
+                    })
+                };
+                paint(window);
+                window.run_until_parked();
+                paint(window);
                 let (full_tile, clipped) = window.update(|window, _| {
                     let sprites = &window.rendered_frame.scene.polychrome_sprites;
                     let [.., full, clipped] = sprites.as_slice() else {

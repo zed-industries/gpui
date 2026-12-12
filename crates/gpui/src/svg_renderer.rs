@@ -1,5 +1,5 @@
 use crate::{
-    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
+    AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size, size,
     swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
@@ -248,8 +248,8 @@ impl SvgRenderer {
 
     /// Renders the given bytes into an image buffer.
     ///
-    /// The image keeps the parsed SVG, so painting it at any size rasterizes it
-    /// again at that size instead of scaling this buffer.
+    /// The original bitmap supplies frame bytes and layout dimensions and can be
+    /// painted while a raster at the painted size is being prepared.
     pub fn render_single_frame(
         &self,
         bytes: &[u8],
@@ -257,10 +257,7 @@ impl SvgRenderer {
     ) -> Result<Arc<RenderImage>, usvg::Error> {
         let svg = self.parse_svg(bytes)?;
         let mut image = rasterize_image(&svg.0, SvgSize::ScaleFactor(scale_factor))?;
-        image.svg_rasters = Some(SvgRasters {
-            tree: svg.0,
-            recent: Mutex::default(),
-        });
+        image.svg = Some(Arc::new(svg));
         Ok(Arc::new(image))
     }
 
@@ -303,68 +300,35 @@ impl SvgRenderer {
     }
 }
 
-/// The most painted sizes an SVG image keeps a raster for: one icon is often
-/// drawn at a few sizes in the same frame, and painting more sizes than this in
-/// one frame rasterizes every one of them on every paint.
-const MAX_SVG_RASTERS: usize = 8;
-
-/// The largest raster side, in device pixels, that [`SvgRasters`] supersamples.
-/// Above it, edge pixels are too small a share of the image for supersampling to
-/// show, and it would cost four times the pixels.
+/// The largest raster side, in device pixels, that painted SVGs supersample.
 const MAX_SUPERSAMPLED_SIZE: i32 = 256;
+const SUPERSAMPLE: i32 = 2;
 
-/// Rasters of an SVG image at the sizes it was painted at, most recent first.
-pub(crate) struct SvgRasters {
-    tree: usvg::Tree,
-    recent: Mutex<SmallVec<[(Size<DevicePixels>, Arc<RenderImage>); MAX_SVG_RASTERS]>>,
-}
-
-impl SvgRasters {
-    /// Returns the SVG rasterized at exactly `size`, rasterizing it on first use.
-    ///
-    /// The raster is drawn texel for texel, so the GPU never filters it: filtering straight
-    /// alpha would average the black of transparent pixels into antialiased edges.
-    pub(crate) fn raster(&self, size: Size<DevicePixels>) -> Result<Arc<RenderImage>, usvg::Error> {
-        let mut recent = self.recent.lock();
-        if let Some(index) = recent
-            .iter()
-            .position(|(raster_size, _)| *raster_size == size)
+impl ParsedSvg {
+    /// Rasterizes in straight BGRA for the image atlas.
+    pub(crate) fn rasterize_for_paint(
+        &self,
+        requested_size: Size<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>), usvg::Error> {
+        let factor = if requested_size.width.0.max(requested_size.height.0) <= MAX_SUPERSAMPLED_SIZE
         {
-            recent[..=index].rotate_right(1);
-            return Ok(recent[0].1.clone());
-        }
-        let factor = if size.width.0.max(size.height.0) <= MAX_SUPERSAMPLED_SIZE {
             SUPERSAMPLE
         } else {
             1
         };
         let pixmap = rasterize_tree(
-            &self.tree,
-            SvgSize::ExactSize(size.map(|length| DevicePixels(length.0 * factor))),
+            &self.0,
+            SvgSize::ExactSize(requested_size.map(|length| DevicePixels(length.0 * factor))),
         )?;
-        let (width, height) = (
-            pixmap.width() / factor as u32,
-            pixmap.height() / factor as u32,
-        );
-        let rgba = if factor == 1 {
+        let width = pixmap.width() / factor as u32;
+        let height = pixmap.height() / factor as u32;
+        let mut bytes = if factor == 1 {
             pixmap.take()
         } else {
             downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
         };
-        let image = Arc::new(image_from_premultiplied(width, height, rgba, 1.0));
-        // Dropping the oldest raster lets the window evict its atlas tile once it is not painted.
-        recent.truncate(MAX_SVG_RASTERS - 1);
-        recent.insert(0, (size, image.clone()));
-        Ok(image)
-    }
-
-    /// The rasters currently kept, so the window can drop them with their image.
-    pub(crate) fn rasters(&self) -> Vec<Arc<RenderImage>> {
-        self.recent
-            .lock()
-            .iter()
-            .map(|(_, image)| image.clone())
-            .collect()
+        convert_to_bgra(&mut bytes);
+        Ok((size(width.into(), height.into()), bytes))
     }
 }
 
@@ -378,17 +342,14 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
         ),
     };
     let pixmap = rasterize_tree(tree, size)?;
-    Ok(image_from_premultiplied(
-        pixmap.width(),
-        pixmap.height(),
-        pixmap.take(),
-        image_scale_factor,
-    ))
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut rgba = pixmap.take();
+    convert_to_bgra(&mut rgba);
+    let buffer = image::ImageBuffer::from_raw(width, height, rgba).unwrap();
+    let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
+    image.scale_factor = image_scale_factor;
+    Ok(image)
 }
-
-/// How many pixels per side [`SvgRasters`] renders for each pixel it keeps;
-/// [`downsample_premultiplied`] averages blocks of this size.
-const SUPERSAMPLE: i32 = 2;
 
 /// Averages each 2x2 block of premultiplied RGBA pixels into one pixel.
 ///
@@ -419,19 +380,10 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
     out
 }
 
-fn image_from_premultiplied(
-    width: u32,
-    height: u32,
-    mut rgba: Vec<u8>,
-    scale_factor: f32,
-) -> RenderImage {
+fn convert_to_bgra(rgba: &mut [u8]) {
     for pixel in rgba.chunks_exact_mut(4) {
         swap_rgba_pa_to_bgra(pixel);
     }
-    let buffer = image::ImageBuffer::from_raw(width, height, rgba).unwrap();
-    let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
-    image.scale_factor = scale_factor;
-    image
 }
 
 fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
@@ -456,8 +408,11 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
     }
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
-    width *= scale;
-    height *= scale;
+    if scale < 1.0 {
+        // Scaling the long side down must not round a thin side to zero pixels.
+        width = (width * scale).max(1.0);
+        height = (height * scale).max(1.0);
+    }
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -683,15 +638,14 @@ mod tests {
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="1" fill="#ff0000"/><rect x="1" width="1" height="1" fill="#0000ff"/></svg>"##,
             1.0,
         )?;
-        let raster = image
-            .svg_rasters
+        let (_, pixel) = image
+            .svg
             .as_ref()
-            .expect("an SVG image keeps its rasters")
-            .raster(Size::new(DevicePixels(1), DevicePixels(1)))?;
+            .unwrap()
+            .rasterize_for_paint(Size::new(DevicePixels(1), DevicePixels(1)))?;
 
         // An even mix of red and blue at half alpha, in BGRA: not darkened by the
         // transparent half.
-        let pixel = raster.as_bytes(0).expect("one frame");
         assert!(
             pixel[0].abs_diff(128) <= 1 && pixel[1] == 0 && pixel[2].abs_diff(128) <= 1,
             "{pixel:?}"
@@ -708,14 +662,9 @@ mod tests {
             1.0,
         )?;
         let size = Size::new(DevicePixels(MAX_SUPERSAMPLED_SIZE + 1), DevicePixels(300));
-        let raster = image
-            .svg_rasters
-            .as_ref()
-            .expect("an SVG image keeps its rasters")
-            .raster(size)?;
+        let (raster_size, bytes) = image.svg.as_ref().unwrap().rasterize_for_paint(size)?;
 
-        assert_eq!(raster.size(0), size);
-        let bytes = raster.as_bytes(0).expect("one frame");
+        assert_eq!(raster_size, size);
         assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
         Ok(())
     }

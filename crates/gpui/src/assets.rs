@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, SvgRasters, size};
+use crate::{DevicePixels, ParsedSvg, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -6,7 +6,10 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -32,6 +35,13 @@ impl AssetSource for () {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ImageId(pub usize);
 
+impl ImageId {
+    pub(crate) fn next() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        Self(NEXT_ID.fetch_add(1, SeqCst))
+    }
+}
+
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 #[expect(missing_docs)]
 pub struct RenderImageParams {
@@ -47,7 +57,7 @@ pub struct RenderImage {
     pub(crate) scale_factor: f32,
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
-    pub(crate) svg_rasters: Option<SvgRasters>,
+    pub(crate) svg: Option<Arc<ParsedSvg>>,
     data: SmallVec<[Frame; 1]>,
 }
 
@@ -56,7 +66,7 @@ impl PartialEq for RenderImage {
         let Self {
             id,
             scale_factor: _,
-            svg_rasters: _,
+            svg: _,
             data: _,
         } = self;
         *id == other.id
@@ -68,12 +78,10 @@ impl Eq for RenderImage {}
 impl RenderImage {
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: ImageId::next(),
             scale_factor: 1.0,
-            svg_rasters: None,
+            svg: None,
             data: data.into(),
         }
     }
