@@ -57,6 +57,12 @@ jobs:
         run: |
           read -r -a packages <<< "$PACKAGES"
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
+      # Checking the whole workspace would unify the two backends via defaults,
+      # and the smoke's example build adds the dev-dependencies' features.
+      - name: Check the backend in isolation
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}

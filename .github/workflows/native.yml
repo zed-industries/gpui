@@ -63,6 +63,10 @@ jobs:
           GPUI_LEAK_DETECTION: '1'
           RUST_LOG: info
         run: cargo nextest run --locked --workspace --no-fail-fast --no-tests=warn
+      # nextest doesn't run doctests. They reuse the libraries it just built.
+      - name: Run workspace doctests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --doc --no-fail-fast
       - &cache_stats
         name: Show sccache statistics
         if: always() && env.RUSTC_WRAPPER != ''
@@ -136,21 +140,8 @@ jobs:
 
   # Every other build here enables `test-support` (through dev-dependencies or
   # `--all-features`), so only this one sees the crates as applications build
-  # them. It skips pull requests to keep them cheap.
-  linux_check:
-    if: inputs.linux && github.event_name != 'pull_request'
-    name: Check without test-support (Linux)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - &workspace_check
-        name: Check the workspace without dev-dependencies
-        run: cargo check --locked --workspace
-      - *cache_stats
-
+  # them. It skips pull requests to keep them cheap. On Linux, `api_docs` in
+  # run_tests.yml runs the same check, since `cargo doc` builds the same crates.
   macos_check:
     if: inputs.macos && github.event_name != 'pull_request'
     name: Check without test-support (macOS)
@@ -159,7 +150,8 @@ jobs:
     steps: &check_steps
       - *checkout
       - *setup
-      - *workspace_check
+      - name: Check the workspace without dev-dependencies
+        run: cargo check --locked --workspace
       - *cache_stats
 
   windows_check:
@@ -168,36 +160,3 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps: *check_steps
-
-  doctests:
-    if: inputs.linux
-    name: Doctests
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - name: Run workspace doctests
-        run: cargo test --locked --workspace --doc --no-fail-fast
-      - *cache_stats
-
-  linux_features:
-    if: inputs.linux
-    name: Linux features (${{ matrix.backend }})
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [x11, wayland]
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      # Checking the whole workspace would unify the two backends via defaults.
-      - name: Check the backend in isolation
-        env:
-          BACKEND: ${{ matrix.backend }}
-        run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
-      - *cache_stats
