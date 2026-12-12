@@ -805,30 +805,30 @@ pub trait InteractiveElement: Sized {
         Stateful { element: self }
     }
 
-    /// Track the focus state of the given focus handle on this element.
-    /// If the focus handle is focused by the application, this element will
-    /// apply its focused styles.
+    /// Track a focus handle so this element can apply its focused styles.
+    ///
+    /// To configure tab navigation, set [`FocusHandle::tab_index`] and
+    /// [`FocusHandle::tab_stop`] on the handle before passing it in.
     fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
         self.interactivity().focusable = true;
         self.interactivity().tracked_focus_handle = Some(focus_handle.clone());
         self
     }
 
-    /// Set whether this element is a tab stop.
+    /// Set whether keyboard tab navigation can reach this stateful, focusable element.
+    /// A skipped element keeps its position for navigation when focused programmatically.
     ///
-    /// When false, the element remains in tab-index order but cannot be reached via keyboard navigation.
-    /// Useful for container elements: focus the container, then call `window.focus_next(cx)` to focus
-    /// the first tab stop inside it while having the container element itself be unreachable via the keyboard.
-    /// Should only be used with `tab_index`.
+    /// For an element using [`Self::track_focus`], use [`FocusHandle::tab_stop`].
     fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.interactivity().tab_stop = tab_stop;
         self
     }
 
-    /// Set index of the tab stop order, and set this node as a tab stop.
-    /// This will default the element to being a tab stop. See [`Self::tab_stop`] for more information.
-    /// This should only be used in conjunction with `tab_group`
-    /// in order to not interfere with the tab index of other elements.
+    /// Set the tab order and enable tab navigation for this stateful element.
+    ///
+    /// For an element using [`Self::track_focus`], set the element's index with
+    /// [`FocusHandle::tab_index`]. This method still sets the group's index when
+    /// paired with [`Self::tab_group`].
     fn tab_index(mut self, index: isize) -> Self {
         self.interactivity().focusable = true;
         self.interactivity().tab_index = Some(index);
@@ -5985,6 +5985,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+
+    #[gpui::test]
+    fn tracked_focus_tab_order_uses_focus_handle_settings(cx: &mut TestAppContext) {
+        struct TrackedTabOrder([FocusHandle; 3]);
+
+        impl Render for TrackedTabOrder {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().children(self.0.iter().map(|handle| div().track_focus(handle)))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            TrackedTabOrder([
+                cx.focus_handle().tab_index(2).tab_stop(true),
+                cx.focus_handle().tab_index(1).tab_stop(false),
+                cx.focus_handle().tab_index(0).tab_stop(true),
+            ])
+        });
+
+        cx.update(|window, cx| {
+            let [second, skipped, first] = view.read(cx).0.clone();
+            window.draw(cx).clear(cx);
+
+            for expected in [&first, &second, &first] {
+                window.focus_next(cx);
+                assert_eq!(window.focused(cx).as_ref(), Some(expected));
+            }
+            window.focus_prev(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(&second));
+
+            window.focus(&skipped, cx);
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(&second));
+        });
     }
 
     #[gpui::test]
