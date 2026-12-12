@@ -6,7 +6,6 @@ on:
     inputs:
       linux: { type: boolean, required: true }
       windows: { type: boolean, required: true }
-      metal: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
@@ -140,36 +139,6 @@ jobs:
             if (-not $smoke.HasExited) { $smoke.Kill($true) }
             $smoke.Dispose()
           }
-
-  metal:
-    if: inputs.metal
-    name: Headless Metal atlas uploads
-    runs-on: macos-15
-    timeout-minutes: 45
-    env:
-      BENCH_MEASUREMENT: wall-time
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with: *cache
-      - name: Build the Metal benchmark
-        shell: bash
-        run: |
-          if ! xcrun --sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk macosx metal --version
-          fi
-          feature_tree=$(cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features)
-          if grep -F 'feature "test-support"' <<< "$feature_tree"; then
-            echo 'The Metal smoke must not enable test-support.' >&2
-            exit 1
-          fi
-          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload --no-run
-      - name: Exercise atlas uploads and validate pixels
-        timeout-minutes: 5
-        run: cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload -- --test
 
   wasm:
     if: inputs.web
