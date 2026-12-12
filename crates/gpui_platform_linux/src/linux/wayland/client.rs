@@ -93,7 +93,9 @@ use crate::linux::{
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{
+            Clipboard, DRAGGED_VALUE_MIME_TYPE, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES,
+        },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -105,10 +107,10 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     ExternalDragResult, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
-    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
-    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    NotDroppedReason, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -490,6 +492,28 @@ where
         ))
     }
 
+    fn handle_dragged_value_enter(
+        &mut self,
+        data_offer: DataOffer,
+        window: Window,
+        position: Point<Pixels>,
+        is_own_drag: bool,
+    ) -> Option<(Window, PlatformInput)> {
+        if !is_own_drag {
+            data_offer.destroy();
+            return None;
+        }
+
+        let generation = self.begin_uri_read();
+        self.complete_uri_read(
+            generation,
+            data_offer,
+            window,
+            position,
+            gpui::ExternalPaths::default(),
+        )
+    }
+
     fn complete_uri_read(
         &mut self,
         generation: u64,
@@ -522,7 +546,26 @@ pub(crate) enum DataSourceKind {
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
+    dragged_value_payload: bool,
     window: WaylandWindowStatePtr,
+    target_accepted: bool,
+    action_selected: bool,
+    released_without_target: bool,
+}
+
+fn external_drag_result(
+    event: &wl_data_source::Event,
+    released_without_target: bool,
+) -> ExternalDragResult {
+    if matches!(event, wl_data_source::Event::DndFinished) {
+        ExternalDragResult::Dropped
+    } else if released_without_target {
+        ExternalDragResult::NotDropped {
+            reason: Some(NotDroppedReason::NoTarget),
+        }
+    } else {
+        ExternalDragResult::NotDropped { reason: None }
+    }
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -690,26 +733,39 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let paths = match payload {
-            ExternalDragPayload::Files(paths) => paths,
-            ExternalDragPayload::DraggedValue => return false,
+        let (mime_type, actions, bytes, dragged_value_payload) = match payload {
+            ExternalDragPayload::Files(paths) => {
+                let uri_list = file_uri_list(paths);
+                if uri_list.is_empty() {
+                    return false;
+                }
+                (
+                    FILE_LIST_MIME_TYPE,
+                    DndAction::Copy | DndAction::Move,
+                    uri_list.into_bytes(),
+                    false,
+                )
+            }
+            ExternalDragPayload::DraggedValue => {
+                (DRAGGED_VALUE_MIME_TYPE, DndAction::Move, Vec::new(), true)
+            }
         };
-        let uri_list = file_uri_list(paths);
-        if uri_list.is_empty() {
-            return false;
-        }
 
         let serial = state.serial_tracker.get(SerialKind::MousePress);
         let source =
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
-        source.offer(FILE_LIST_MIME_TYPE.to_string());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        source.offer(mime_type.to_string());
+        source.set_actions(actions);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
             source,
-            bytes: uri_list.into_bytes(),
+            bytes,
+            dragged_value_payload,
             window,
+            target_accepted: false,
+            action_selected: false,
+            released_without_target: false,
         });
         true
     }
@@ -2912,6 +2968,35 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
+
+                    let is_dragged_value_offer = state.data_offers.iter().any(|offer| {
+                        offer.inner.id() == data_offer.id()
+                            && offer.has_mime_type(DRAGGED_VALUE_MIME_TYPE)
+                    });
+                    if is_dragged_value_offer {
+                        let is_own_drag = state
+                            .external_drag
+                            .as_ref()
+                            .is_some_and(|external_drag| external_drag.dragged_value_payload);
+                        if is_own_drag {
+                            data_offer.set_actions(DndAction::Move, DndAction::Move);
+                            data_offer.accept(serial, Some(DRAGGED_VALUE_MIME_TYPE.to_string()));
+                        }
+
+                        let position = Point::new(x.into(), y.into());
+                        let input = state.drag.handle_dragged_value_enter(
+                            data_offer,
+                            drag_window,
+                            position,
+                            is_own_drag,
+                        );
+                        drop(state);
+                        if let Some((drag_window, input)) = input {
+                            drag_window.handle_input(input);
+                        }
+                        return;
+                    }
+
                     let uri_read_generation = state.drag.begin_uri_read();
 
                     const ACTIONS: DndAction = DndAction::Copy;
@@ -3076,6 +3161,26 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 let bytes = external_drag.bytes.clone();
                 state.clipboard.send_bytes(fd, bytes);
             }
+            (DataSourceKind::Drag, wl_data_source::Event::Target { mime_type }) => {
+                let Some(external_drag) = state.external_drag.as_mut() else {
+                    return;
+                };
+                external_drag.target_accepted = mime_type.is_some();
+            }
+            (DataSourceKind::Drag, wl_data_source::Event::Action { dnd_action }) => {
+                let Some(external_drag) = state.external_drag.as_mut() else {
+                    return;
+                };
+                external_drag.action_selected =
+                    matches!(dnd_action, WEnum::Value(action) if !action.is_empty());
+            }
+            (DataSourceKind::Drag, wl_data_source::Event::DndDropPerformed) => {
+                let Some(external_drag) = state.external_drag.as_mut() else {
+                    return;
+                };
+                external_drag.released_without_target =
+                    !(external_drag.target_accepted && external_drag.action_selected);
+            }
             (
                 DataSourceKind::Drag,
                 event @ (wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled),
@@ -3085,11 +3190,7 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 };
                 external_drag.source.destroy();
 
-                let result = if matches!(event, wl_data_source::Event::DndFinished) {
-                    ExternalDragResult::Dropped
-                } else {
-                    ExternalDragResult::NotDropped { reason: None }
-                };
+                let result = external_drag_result(&event, external_drag.released_without_target);
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended { result });
                 drop(state);
                 external_drag.window.handle_input(input);
@@ -3409,6 +3510,60 @@ mod tests {
         assert!(!data_offer_b.destroyed.get());
         assert_eq!(drag.data_offer.as_ref().map(|offer| offer.name), Some("B"));
         assert_eq!(drag.window, Some("window B"));
+    }
+
+    #[test]
+    fn dragged_value_enter_reports_empty_paths() {
+        let mut drag = drag_state();
+        let data_offer = FakeDataOffer::new("A");
+
+        let input =
+            drag.handle_dragged_value_enter(data_offer.clone(), "window A", Point::default(), true);
+
+        assert!(matches!(
+            input,
+            Some(("window A", PlatformInput::FileDrop(FileDropEvent::Entered { paths, .. })))
+                if paths.paths().is_empty()
+        ));
+        assert!(!data_offer.destroyed.get());
+        assert_eq!(drag.data_offer.as_ref().map(|offer| offer.name), Some("A"));
+        assert_eq!(drag.window, Some("window A"));
+    }
+
+    #[test]
+    fn dragged_value_enter_without_own_drag_destroys_offer() {
+        let mut drag = drag_state();
+        let data_offer = FakeDataOffer::new("A");
+
+        let input = drag.handle_dragged_value_enter(
+            data_offer.clone(),
+            "window A",
+            Point::default(),
+            false,
+        );
+
+        assert!(input.is_none());
+        assert!(data_offer.destroyed.get());
+        assert!(drag.data_offer.is_none());
+        assert_eq!(drag.window, None);
+    }
+
+    #[test]
+    fn cancelled_drag_has_no_target_only_when_released_without_target() {
+        assert_eq!(
+            external_drag_result(&wl_data_source::Event::Cancelled, true),
+            ExternalDragResult::NotDropped {
+                reason: Some(NotDroppedReason::NoTarget)
+            }
+        );
+        assert_eq!(
+            external_drag_result(&wl_data_source::Event::Cancelled, false),
+            ExternalDragResult::NotDropped { reason: None }
+        );
+        assert_eq!(
+            external_drag_result(&wl_data_source::Event::DndFinished, true),
+            ExternalDragResult::Dropped
+        );
     }
 
     #[derive(Default)]
