@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -107,8 +107,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -404,6 +404,8 @@ pub(crate) struct WaylandClientState {
     scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touches: Touches,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
@@ -441,6 +443,109 @@ impl<DataOffer, Window> DragState<DataOffer, Window> {
 
     fn is_uri_read_current(&self, generation: u64) -> bool {
         self.uri_read_generation == generation
+    }
+}
+
+/// The fingers on a touchscreen. `wl_touch` names the surface only when a
+/// touch goes down, and its up and cancel events carry no position, so each
+/// touch keeps the window it began in and where it last was. The
+/// compositor's ids are reused for later touches; GPUI's are not.
+struct Touches<Window = WaylandWindowStatePtr> {
+    active: Vec<ActiveTouch<Window>>,
+    next_id: u64,
+}
+
+struct ActiveTouch<Window> {
+    wayland_id: i32,
+    id: TouchId,
+    window: Window,
+    position: Point<Pixels>,
+}
+
+impl<Window> Default for Touches<Window> {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            next_id: 0,
+        }
+    }
+}
+
+impl<Window: Clone> Touches<Window> {
+    fn down(
+        &mut self,
+        wayland_id: i32,
+        window: Window,
+        position: Point<Pixels>,
+    ) -> SmallVec<[(Window, TouchEvent); 2]> {
+        // A compositor that lost a touch's up and gives its id out again
+        // would otherwise leave GPUI waiting for that touch to end.
+        let mut events: SmallVec<[(Window, TouchEvent); 2]> = self
+            .remove(wayland_id, TouchPhase::Cancelled)
+            .into_iter()
+            .collect();
+        self.next_id += 1;
+        let id = TouchId(self.next_id);
+        self.active.push(ActiveTouch {
+            wayland_id,
+            id,
+            window: window.clone(),
+            position,
+        });
+        events.push((window, touch_event(id, TouchPhase::Started, position)));
+        events
+    }
+
+    fn motion(&mut self, wayland_id: i32, position: Point<Pixels>) -> Option<(Window, TouchEvent)> {
+        let touch = self
+            .active
+            .iter_mut()
+            .find(|touch| touch.wayland_id == wayland_id)?;
+        touch.position = position;
+        Some((
+            touch.window.clone(),
+            touch_event(touch.id, TouchPhase::Moved, position),
+        ))
+    }
+
+    fn up(&mut self, wayland_id: i32) -> Option<(Window, TouchEvent)> {
+        self.remove(wayland_id, TouchPhase::Ended)
+    }
+
+    /// The compositor took every touch for itself, such as for a gesture of its own.
+    fn cancel(&mut self) -> Vec<(Window, TouchEvent)> {
+        self.active
+            .drain(..)
+            .map(|touch| {
+                (
+                    touch.window,
+                    touch_event(touch.id, TouchPhase::Cancelled, touch.position),
+                )
+            })
+            .collect()
+    }
+
+    fn forget_window(&mut self, mut closed: impl FnMut(&Window) -> bool) {
+        self.active.retain(|touch| !closed(&touch.window));
+    }
+
+    fn remove(&mut self, wayland_id: i32, phase: TouchPhase) -> Option<(Window, TouchEvent)> {
+        let index = self
+            .active
+            .iter()
+            .position(|touch| touch.wayland_id == wayland_id)?;
+        let touch = self.active.remove(index);
+        Some((touch.window, touch_event(touch.id, phase, touch.position)))
+    }
+}
+
+fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> TouchEvent {
+    TouchEvent {
+        id,
+        phase,
+        position,
+        predicted_position: None,
+        force: None,
     }
 }
 
@@ -822,6 +927,9 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        state
+            .touches
+            .forget_window(|window| window.ptr_eq(&closed_window));
     }
 }
 
@@ -1126,6 +1234,8 @@ impl WaylandConnection {
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
+            wl_touch: None,
+            touches: Touches::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
@@ -2005,6 +2115,66 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                if state.wl_touch.is_none() {
+                    state.wl_touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                let cancelled = state.touches.cancel();
+                drop(state);
+                for (window, event) in cancelled {
+                    window.handle_input(PlatformInput::Touch(event));
+                }
+            }
+        }
+    }
+}
+
+/// Raw touches go to GPUI as they are; its portable gesture recognizer turns
+/// them into taps, pans with momentum and long presses.
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let events: SmallVec<[(WaylandWindowStatePtr, TouchEvent); 2]> = match event {
+            wl_touch::Event::Down {
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                // Moving or resizing a window, opening a popup and asking for
+                // activation all want the serial of the latest press.
+                state.serial_tracker.update(SerialKind::MousePress, serial);
+                state
+                    .touches
+                    .down(id, window, point(px(x as f32), px(y as f32)))
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => state
+                .touches
+                .motion(id, point(px(x as f32), px(y as f32)))
+                .into_iter()
+                .collect(),
+            wl_touch::Event::Up { id, .. } => state.touches.up(id).into_iter().collect(),
+            wl_touch::Event::Cancel => state.touches.cancel().into_iter().collect(),
+            _ => return,
+        };
+        drop(state);
+        for (window, event) in events {
+            window.handle_input(PlatformInput::Touch(event));
         }
     }
 }
@@ -3502,5 +3672,92 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    fn touch_steps(
+        events: impl IntoIterator<Item = (&'static str, TouchEvent)>,
+    ) -> Vec<(&'static str, u64, TouchPhase, Point<Pixels>)> {
+        events
+            .into_iter()
+            .map(|(window, event)| (window, event.id.0, event.phase, event.position))
+            .collect()
+    }
+
+    #[test]
+    fn a_touch_stays_with_the_window_it_began_in() {
+        let mut touches = Touches::<&'static str>::default();
+        let start = point(px(10.), px(20.));
+        let moved = point(px(30.), px(25.));
+        assert_eq!(
+            touch_steps(touches.down(0, "window A", start)),
+            [("window A", 1, TouchPhase::Started, start)]
+        );
+        assert_eq!(
+            touch_steps(touches.motion(0, moved)),
+            [("window A", 1, TouchPhase::Moved, moved)]
+        );
+        // Up carries no position: the touch ends where it last was.
+        assert_eq!(
+            touch_steps(touches.up(0)),
+            [("window A", 1, TouchPhase::Ended, moved)]
+        );
+        assert!(touches.motion(0, start).is_none());
+        assert!(touches.up(0).is_none());
+    }
+
+    #[test]
+    fn a_reused_wayland_id_starts_a_new_touch() {
+        let mut touches = Touches::<&'static str>::default();
+        let first = point(px(1.), px(2.));
+        let second = point(px(3.), px(4.));
+        touches.down(0, "window A", first);
+        touches.up(0);
+        assert_eq!(
+            touch_steps(touches.down(0, "window B", second)),
+            [("window B", 2, TouchPhase::Started, second)]
+        );
+    }
+
+    #[test]
+    fn a_touch_whose_up_was_lost_is_cancelled_when_its_id_comes_back() {
+        let mut touches = Touches::<&'static str>::default();
+        let first = point(px(1.), px(2.));
+        let second = point(px(3.), px(4.));
+        touches.down(5, "window A", first);
+        assert_eq!(
+            touch_steps(touches.down(5, "window A", second)),
+            [
+                ("window A", 1, TouchPhase::Cancelled, first),
+                ("window A", 2, TouchPhase::Started, second),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_ends_every_touch_in_every_window() {
+        let mut touches = Touches::<&'static str>::default();
+        let a = point(px(1.), px(2.));
+        let b = point(px(3.), px(4.));
+        touches.down(0, "window A", a);
+        touches.down(1, "window B", b);
+        assert_eq!(
+            touch_steps(touches.cancel()),
+            [
+                ("window A", 1, TouchPhase::Cancelled, a),
+                ("window B", 2, TouchPhase::Cancelled, b),
+            ]
+        );
+        assert!(touches.up(0).is_none());
+        assert!(touches.cancel().is_empty());
+    }
+
+    #[test]
+    fn a_closed_window_keeps_no_touches() {
+        let mut touches = Touches::<&'static str>::default();
+        touches.down(0, "window A", point(px(1.), px(2.)));
+        touches.down(1, "window B", point(px(3.), px(4.)));
+        touches.forget_window(|window| *window == "window A");
+        assert!(touches.motion(0, point(px(5.), px(6.))).is_none());
+        assert_eq!(touch_steps(touches.cancel()).len(), 1);
     }
 }
