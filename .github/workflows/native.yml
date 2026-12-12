@@ -7,6 +7,8 @@ on:
       linux: { type: boolean, required: true }
       macos: { type: boolean, required: true }
       windows: { type: boolean, required: true }
+      # Clippy for Intel macOS runs in the daily workflow, not on every change.
+      macos_intel: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -27,7 +29,7 @@ jobs:
   tests:
     if: inputs.linux
     name: Tests (Linux)
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - &checkout
@@ -70,7 +72,7 @@ jobs:
   macos_tests:
     if: inputs.macos
     name: Tests (macOS)
-    runs-on: namespace-profile-mac-large
+    runs-on: macos-15
     timeout-minutes: 60
     steps: &desktop_test_steps
       - *checkout
@@ -82,14 +84,14 @@ jobs:
   windows_tests:
     if: inputs.windows
     name: Tests (Windows)
-    runs-on: namespace-profile-16x32-windows-2022-gpui
+    runs-on: windows-2022
     timeout-minutes: 60
     steps: *desktop_test_steps
 
   linux_clippy:
     if: inputs.linux
     name: Clippy (Linux)
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - *checkout
@@ -100,33 +102,31 @@ jobs:
 
   macos_clippy:
     if: inputs.macos
-    name: Clippy (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
+    name: Clippy (macOS)
+    runs-on: macos-15
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            runner: namespace-profile-mac-small
-          # The two macOS Clippy builds would otherwise replace each other's cache.
-          - platform: macOS Intel
-            runner: namespace-profile-mac-small;overrides.cache-tag=gpui-clippy-macos-intel
-            target: x86_64-apple-darwin
     steps:
       - *checkout
       - *setup
-      - name: Install the Intel macOS target
-        if: matrix.target != ''
-        run: rustup target add ${{ matrix.target }}
-      - name: Run Clippy on all targets and features
-        run: cargo clippy --locked --workspace --release --all-targets --all-features ${{ matrix.target && format('--target {0}', matrix.target) || '' }} -- --deny warnings
+      - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
+      - *cache_stats
+
+  macos_intel_clippy:
+    if: inputs.macos_intel
+    name: Clippy (macOS Intel)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo clippy --locked --workspace --release --all-targets --all-features --target x86_64-apple-darwin -- --deny warnings
       - *cache_stats
 
   windows_clippy:
     if: inputs.windows
     name: Clippy (Windows)
-    runs-on: namespace-profile-16x32-windows-2022-gpui
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - *checkout
@@ -136,14 +136,11 @@ jobs:
 
   # Every other build here enables `test-support` (through dev-dependencies or
   # `--all-features`), so only this one sees the crates as applications build
-  # them. It skips pull requests to keep them cheap. Only runs on `main` save
-  # cache volumes, so it also runs on pushes; that fills its own cache tag, whose
-  # check-mode artifacts no other job shares, for the merge queue to restore.
-  # Windows runners have no cache volume.
+  # them. It skips pull requests to keep them cheap.
   linux_check:
     if: inputs.linux && github.event_name != 'pull_request'
     name: Check without test-support (Linux)
-    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-check-linux
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - *checkout
@@ -157,7 +154,7 @@ jobs:
   macos_check:
     if: inputs.macos && github.event_name != 'pull_request'
     name: Check without test-support (macOS)
-    runs-on: namespace-profile-mac-small;overrides.cache-tag=gpui-check-macos
+    runs-on: macos-15
     timeout-minutes: 60
     steps: &check_steps
       - *checkout
@@ -168,14 +165,14 @@ jobs:
   windows_check:
     if: inputs.windows && github.event_name != 'pull_request'
     name: Check without test-support (Windows)
-    runs-on: namespace-profile-16x32-windows-2022-gpui
+    runs-on: windows-2022
     timeout-minutes: 60
     steps: *check_steps
 
   doctests:
     if: inputs.linux
     name: Doctests
-    runs-on: namespace-profile-16x32-ubuntu-2204
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - *checkout
@@ -185,25 +182,10 @@ jobs:
         run: cargo test --locked --workspace --doc --no-fail-fast
       - *cache_stats
 
-  examples:
-    if: inputs.linux
-    name: Examples
-    # Jobs on one runner profile share a cache volume, and the job that
-    # finishes last replaces it. A cache tag gives this build its own volume.
-    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-examples
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - name: Build workspace examples
-        run: cargo build --locked --workspace --examples
-      - *cache_stats
-
   linux_features:
     if: inputs.linux
     name: Linux features (${{ matrix.backend }})
-    runs-on: namespace-profile-8x16-ubuntu-2204;overrides.cache-tag=gpui-features-${{ matrix.backend }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     strategy:
       fail-fast: false

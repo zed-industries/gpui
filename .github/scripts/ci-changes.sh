@@ -8,7 +8,7 @@
 # directories are checked in full until they are classified here.
 set -euo pipefail
 
-native_linux=false     # tests, Clippy, doctests, examples and API docs on Linux
+native_linux=false     # tests, Clippy, doctests and API docs on Linux
 native_macos=false     # tests and Clippy on macOS
 native_windows=false   # tests and Clippy on Windows
 miri=false      # Miri on the scheduler
@@ -18,7 +18,6 @@ linux=false     # platform smokes, one per backend
 windows=false
 metal=false
 web=false
-ios=false
 
 all() {
     miri=true deps=true scripts=true
@@ -31,7 +30,7 @@ natives() {
 }
 
 platforms() {
-    linux=true windows=true metal=true web=true ios=true
+    linux=true windows=true metal=true web=true
 }
 
 classify() {
@@ -63,8 +62,10 @@ classify() {
         crates/gpui_platform_linux/*) native_linux=true linux=true ;;
         crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true ;;
         crates/gpui_platform_macos/*) native_macos=true metal=true ;;
-        crates/gpui_platform_apple/*) native_macos=true metal=true ios=true ;;
-        crates/gpui_platform_ios/*) ios=true ;;
+        crates/gpui_platform_apple/*) native_macos=true metal=true ;;
+
+        # The iOS simulator smoke runs in daily.yml instead of on pull requests.
+        crates/gpui_platform_ios/* | .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
 
         # These backends also compile on the native hosts.
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
@@ -98,10 +99,10 @@ if [[ "$native_linux$native_macos$native_windows" == *true* ]]; then
 fi
 
 platform=false
-if [[ "$linux$windows$metal$web$ios" == *true* ]]; then
+if [[ "$linux$windows$metal$web" == *true* ]]; then
     platform=true
 fi
 
-for job in native native_linux native_macos native_windows miri deps scripts platform linux windows metal web ios; do
+for job in native native_linux native_macos native_windows miri deps scripts platform linux windows metal web; do
     echo "$job=${!job}"
 done
