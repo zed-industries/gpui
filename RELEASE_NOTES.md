@@ -74,7 +74,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui: `LineLayout::x_for_index` and `LineLayout::closest_index_for_x` place the caret on the correct edge of right-to-left characters, such as Arabic. The caret was drawn at the left end of a right-to-left line whatever its position, and clicks in right-to-left text put it at the wrong index.
+- gpui: `LineLayout::x_for_index` and `LineLayout::closest_index_for_x` place the caret on the correct edge of right-to-left characters, such as Arabic. The caret was drawn at the left end of a right-to-left line whatever its position, and clicks in right-to-left text put it at the wrong index. ([#433](https://github.com/zed-industries/gpui/pull/433))
 - gpui_platform_windows: Lay out a line whose first strong character is right-to-left, such as Arabic or Hebrew, as a right-to-left paragraph, as on macOS and Linux. Left-to-right words in such a line were drawn on the wrong side of it. ([#429](https://github.com/zed-industries/gpui/pull/429))
 - gpui_platform_apple: Building for macOS or iOS no longer hangs waiting for Cargo's package cache lock when `gpui` is not in a `../gpui` checkout. The build script ran `cargo metadata` to find `gpui`'s sources; Cargo now passes their location, including a `gpui` replaced with `[patch]`. `gpui` declares `links = "gpui"` for this, so a dependency graph can no longer contain two versions of `gpui`. ([#431](https://github.com/zed-industries/gpui/pull/431))
 - gpui_platform_apple: The macOS headless renderer returns an error for images wider or taller than 16384 pixels instead of aborting the process, as on Windows and Linux. ([#414](https://github.com/zed-industries/gpui/pull/414))
