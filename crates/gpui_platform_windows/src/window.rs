@@ -1124,7 +1124,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
+        let paths = match payload {
+            ExternalDragPayload::Files(paths) => paths,
+            ExternalDragPayload::DraggedValue => return false,
+        };
         // Encode the paths now so a payload with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
         let global = match drop_files_global(paths) {
@@ -1367,12 +1370,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 }
 
 /// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-pub(crate) fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+pub(crate) fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<ExternalDragResult> {
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
     // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
     // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
-    // object keeps the data alive for as long as drop targets can query it.
+    // object keeps the data alive for as long as drop targets can query it. `SHDoDragDrop` takes
+    // a null drop source and writes to `effect`, which outlives the call.
     unsafe {
         let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
         let format = FORMATETC {
@@ -1391,12 +1395,35 @@ pub(crate) fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROP
         // `SetData` took ownership of the handle and frees it when the data object is released.
         // Dropping `global` would free it while drop targets can still read it.
         std::mem::forget(global);
-        Ok(SHDoDragDrop(
-            Some(hwnd),
-            &data_object,
-            None::<&IDropSource>,
+        // Declared here because the `windows` crate's `SHDoDragDrop` turns the `HRESULT` into a
+        // `Result`, and `DRAGDROP_S_DROP` and `DRAGDROP_S_CANCEL` are both success codes.
+        windows_core::link!("shell32.dll" "system" fn SHDoDragDrop(
+            hwnd: HWND,
+            pdata: *mut std::ffi::c_void,
+            pdsrc: *mut std::ffi::c_void,
+            dweffect: DROPEFFECT,
+            pdweffect: *mut DROPEFFECT
+        ) -> HRESULT);
+        let mut effect = DROPEFFECT_NONE;
+        let drag_result = SHDoDragDrop(
+            hwnd,
+            data_object.as_raw(),
+            std::ptr::null_mut(),
             DROPEFFECT_COPY,
-        )?)
+            &mut effect,
+        );
+        drag_result.ok()?;
+        Ok(if drag_result == DRAGDROP_S_CANCEL {
+            ExternalDragResult::NotDropped {
+                reason: Some(NotDroppedReason::Cancelled),
+            }
+        } else if effect == DROPEFFECT_NONE {
+            ExternalDragResult::NotDropped {
+                reason: Some(NotDroppedReason::NoTarget),
+            }
+        } else {
+            ExternalDragResult::Dropped
+        })
     }
 }
 
