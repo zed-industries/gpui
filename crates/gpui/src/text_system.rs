@@ -493,32 +493,64 @@ impl TextSystem {
             .width
     }
 
-    /// Returns the width of an `em`.
+    /// Returns the width of an `em`: the font size.
     ///
-    /// Uses the width of the `m` character in the given font and size.
-    pub fn em_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, 'm')?.size.width)
+    /// See [`Self::m_width`] for the `m` glyph width.
+    pub fn em_width(&self, font_size: Pixels) -> Pixels {
+        font_size
     }
 
-    /// Returns the advance width of an `em`.
-    ///
-    /// Uses the advance width of the `m` character in the given font and size.
-    pub fn em_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, 'm')?.width)
+    /// Returns the advance width of an `em`, which is the font size.
+    pub fn em_advance(&self, font_size: Pixels) -> Pixels {
+        font_size
     }
 
-    /// Returns the width of an `ch`.
-    ///
-    /// Uses the width of the `0` character in the given font and size.
-    pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.typographic_bounds(font_id, font_size, '0')?.size.width)
+    /// Returns the width of the `m` glyph, or `font_size` if it is missing or measures zero.
+    pub fn m_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        let width = self
+            .typographic_bounds(font_id, font_size, 'm')
+            .map(|bounds| bounds.size.width)
+            .unwrap_or(font_size);
+        if width > px(0.0) { width } else { font_size }
     }
 
-    /// Returns the advance width of an `ch`.
-    ///
-    /// Uses the advance width of the `0` character in the given font and size.
-    pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Result<Pixels> {
-        Ok(self.advance(font_id, font_size, '0')?.width)
+    /// Returns the advance width of the `m` glyph, or `font_size` if missing or zero.
+    pub fn m_advance(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        let advance = self
+            .advance(font_id, font_size, 'm')
+            .map(|advance| advance.width)
+            .unwrap_or(font_size);
+        if advance > px(0.0) {
+            advance
+        } else {
+            font_size
+        }
+    }
+
+    /// Returns the width of `0`, or `0.5 * font_size` if it is missing or measures zero.
+    pub fn ch_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        let width = self
+            .typographic_bounds(font_id, font_size, '0')
+            .map(|bounds| bounds.size.width)
+            .unwrap_or(font_size * 0.5);
+        if width > px(0.0) {
+            width
+        } else {
+            font_size * 0.5
+        }
+    }
+
+    /// Returns the advance width of `0`, or `0.5 * font_size` if missing or zero.
+    pub fn ch_advance(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        let advance = self
+            .advance(font_id, font_size, '0')
+            .map(|advance| advance.width)
+            .unwrap_or(font_size * 0.5);
+        if advance > px(0.0) {
+            advance
+        } else {
+            font_size * 0.5
+        }
     }
 
     /// Get the number of font size units per 'em square',
@@ -1095,9 +1127,23 @@ impl WindowTextSystem {
             .width
     }
 
-    /// Returns the shaped layout width of an `em`.
-    pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
-        self.layout_width(font_id, font_size, 'm')
+    /// Returns the shaped layout width of an `em`, which is the font size.
+    pub fn em_layout_width(&self, font_size: Pixels) -> Pixels {
+        font_size
+    }
+
+    /// Returns the shaped layout width of `m`, or `font_size` if missing or zero.
+    pub fn m_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
+        if self
+            .text_system
+            .platform_text_system
+            .glyph_for_char(font_id, 'm')
+            .is_none()
+        {
+            return font_size;
+        }
+        let width = self.layout_width(font_id, font_size, 'm');
+        if width > px(0.0) { width } else { font_size }
     }
 }
 
@@ -1622,6 +1668,74 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    struct MissingMeasurementGlyphs;
+
+    impl PlatformTextSystem for MissingMeasurementGlyphs {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            NoopTextSystem::new().add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            NoopTextSystem::new().all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            NoopTextSystem::new().font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, _font_id: FontId, _ch: char) -> Option<GlyphId> {
+            None
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn named_units_fall_back_without_measurement_glyphs() {
+        let text_system = Arc::new(TextSystem::new(Arc::new(MissingMeasurementGlyphs)));
+        let window_text_system = WindowTextSystem::new(text_system.clone());
+        let font_id = FontId(0);
+        let font_size = px(16.0);
+
+        assert_eq!(text_system.em_width(font_size), font_size);
+        assert_eq!(text_system.em_advance(font_size), font_size);
+        assert_eq!(window_text_system.em_layout_width(font_size), font_size);
+
+        assert_eq!(text_system.m_width(font_id, font_size), font_size);
+        assert_eq!(text_system.m_advance(font_id, font_size), font_size);
+        assert_eq!(
+            window_text_system.m_layout_width(font_id, font_size),
+            font_size
+        );
+
+        assert_eq!(text_system.ch_width(font_id, font_size), font_size * 0.5);
+        assert_eq!(text_system.ch_advance(font_id, font_size), font_size * 0.5);
     }
 }
 
