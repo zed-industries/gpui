@@ -843,7 +843,7 @@ pub fn start() {
 #[cfg(feature = "test-support")]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Modifiers, TestAppContext};
 
     fn input(content: &'static str, cx: &mut Context<TextInput>) -> TextInput {
         TextInput {
@@ -856,6 +856,44 @@ mod tests {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_final_glyph_selects_nearest_boundary(cx: &mut TestAppContext) {
+        for text in ["a", "ab", "abc", "é", "aé", "😀"] {
+            let (view, cx) = cx.add_window_view(|_, cx| input(text, cx));
+            cx.run_until_parked();
+            let (bounds, start, width, index) = view.update_in(cx, |input, _, _| {
+                let bounds = input.last_bounds.expect("input was painted");
+                let line = input.last_layout.as_ref().unwrap();
+                let glyph = line.runs.last().unwrap().glyphs.last().unwrap();
+                (
+                    bounds,
+                    glyph.position.x,
+                    line.width - glyph.position.x,
+                    glyph.index,
+                )
+            });
+
+            for (fraction, expected) in [
+                (0., index),
+                (0.25, index),
+                (0.75, text.len()),
+                (1., text.len()),
+                (1.25, text.len()),
+            ] {
+                let position = point(bounds.left() + start + width * fraction, bounds.center().y);
+                cx.simulate_mouse_move(position, None, Modifiers::default());
+                cx.simulate_click(position, Modifiers::default());
+                view.update_in(cx, |input, _, _| {
+                    assert_eq!(
+                        input.selected_range,
+                        expected..expected,
+                        "{text:?}, final glyph fraction {fraction}"
+                    );
+                });
+            }
         }
     }
 

@@ -282,15 +282,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -1075,6 +1071,34 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 mod tests {
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+
+    #[test]
+    fn closest_index_uses_nearest_boundary_including_line_end() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        for text in ["", "a", "ab", "abc", "é", "aé", "😀"] {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font(".ZedMono"),
+                ..Default::default()
+            }];
+            let line = text_system.shape_line(text.into(), px(20.), &runs, None);
+            assert_eq!(line.closest_index_for_x(px(-10.)), 0);
+            assert_eq!(line.closest_index_for_x(line.width + px(10.)), text.len());
+            for (index, character) in text.char_indices() {
+                let next_index = index + character.len_utf8();
+                let start = line.x_for_index(index);
+                let width = line.x_for_index(next_index) - start;
+                for (fraction, expected) in [(0.25, index), (0.5, index), (0.75, next_index)] {
+                    assert_eq!(
+                        line.closest_index_for_x(start + width * fraction),
+                        expected,
+                        "{text:?}, index {index}, glyph fraction {fraction}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {

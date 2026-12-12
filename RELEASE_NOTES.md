@@ -69,6 +69,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: Place the caret at the nearest boundary when clicking inside the final glyph of a line, including multibyte characters.
+
 - gpui_platform_windows: `Window::activate_window` no longer simulates an Alt key press that can trigger shortcuts in other applications. Launchers forwarding requests to a running instance can use `AllowSetForegroundWindow` to let it come to the foreground. ([#394](https://github.com/zed-industries/gpui/pull/394))
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
