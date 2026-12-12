@@ -43,6 +43,7 @@ cargo run --example uniform_list
 - `focus_visible`: draw a focus indicator for keyboard navigation.
 - `tab_stop`: move focus between controls with `Tab`.
 - `drag_drop`: move an item from a drag source to a drop target.
+- `drag_between_windows`: drag an item to another window of the same application, where supported.
 - `mouse_pressure`: read pressure on devices that report it.
 - `scrollable`: scroll content inside a bounded area.
 - `anchor`: position one element relative to an anchor.
