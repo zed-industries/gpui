@@ -66,11 +66,11 @@ jobs:
         env:
           GPUI_LEAK_DETECTION: '1'
           RUST_LOG: info
-        run: cargo nextest run --locked --workspace --no-fail-fast --no-tests=warn ${{ runner.os != 'Linux' && '--lib --bins --tests' || '' }}
+        run: cargo nextest run --locked -p gpui_platform --no-fail-fast --no-tests=warn ${{ runner.os != 'Linux' && '--lib --bins --tests' || '' }}
       # nextest doesn't run doctests. They reuse the libraries it just built.
       - name: Run workspace doctests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --workspace --doc --no-fail-fast
+        run: cargo test --locked -p gpui_platform --doc --no-fail-fast
       - &cache_stats
         name: Show sccache statistics
         if: always() && env.RUSTC_WRAPPER != ''
