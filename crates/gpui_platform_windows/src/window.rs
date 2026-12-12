@@ -890,9 +890,6 @@ impl PlatformWindow for WindowsWindow {
                         ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
                     }
 
-                    SetActiveWindow(hwnd).ok();
-                    SetFocus(Some(hwnd)).ok();
-
                     // Windows may deny activation. A launcher forwarding an open
                     // request can grant permission with AllowSetForegroundWindow.
                     let _ = SetForegroundWindow(hwnd);
