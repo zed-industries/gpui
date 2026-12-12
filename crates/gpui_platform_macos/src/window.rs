@@ -2491,7 +2491,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
+        let paths = match payload {
+            ExternalDragPayload::Files(paths) => paths,
+            ExternalDragPayload::DraggedValue => return false,
+        };
         if paths.entries().is_empty() {
             log::warn!("start_external_drag declined: no paths");
             return false;

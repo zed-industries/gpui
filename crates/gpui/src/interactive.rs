@@ -727,6 +727,8 @@ impl ExternalPaths {
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+    /// The dragged value alone, handed to the platform as a drag without data.
+    DraggedValue,
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is

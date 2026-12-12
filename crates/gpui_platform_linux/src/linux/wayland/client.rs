@@ -690,7 +690,10 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let ExternalDragPayload::Files(paths) = payload;
+        let paths = match payload {
+            ExternalDragPayload::Files(paths) => paths,
+            ExternalDragPayload::DraggedValue => return false,
+        };
         let uri_list = file_uri_list(paths);
         if uri_list.is_empty() {
             return false;
