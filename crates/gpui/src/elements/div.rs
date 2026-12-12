@@ -1442,6 +1442,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Mark this element as disabled for assistive technology.
+    ///
+    /// Note that this does not block input events or focus on its own; it only
+    /// reports the disabled state in the accessibility tree.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
         self.interactivity().aria.expanded = Some(expanded);
@@ -2198,6 +2207,7 @@ pub(crate) struct AriaProperties {
     pub(crate) description: Option<SharedString>,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
+    pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -3239,7 +3249,9 @@ impl Interactivity {
                                             listener(&mouse_click, window, cx);
                                         }
                                     }
-                                    _ => {
+                                    MouseButton::Right
+                                    | MouseButton::Middle
+                                    | MouseButton::Navigate(_) => {
                                         for listener in &aux_click_listeners {
                                             listener(&mouse_click, window, cx);
                                         }
@@ -3482,7 +3494,10 @@ impl Interactivity {
                         {
                             delta.y
                         }
-                        _ => Pixels::ZERO,
+                        Overflow::Visible
+                        | Overflow::Clip
+                        | Overflow::Hidden
+                        | Overflow::Scroll => Pixels::ZERO,
                     };
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
@@ -3491,7 +3506,10 @@ impl Interactivity {
                         {
                             delta.x
                         }
-                        _ => Pixels::ZERO,
+                        Overflow::Visible
+                        | Overflow::Clip
+                        | Overflow::Hidden
+                        | Overflow::Scroll => Pixels::ZERO,
                     };
                     if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
                         if delta_x.abs() > delta_y.abs() {
@@ -3666,6 +3684,9 @@ impl Interactivity {
         }
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);
+        }
+        if self.aria.disabled {
+            node.set_disabled();
         }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
@@ -4571,8 +4592,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
-        Keystroke, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId, canvas,
-        util::FluentBuilder as _,
+        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
+        canvas, util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
@@ -5598,6 +5619,31 @@ mod tests {
     }
 
     #[test]
+    fn test_aria_disabled_builder_writes_disabled_flag() {
+        let default_element = div().id("switch").role(accesskit::Role::Switch);
+        let mut default_node = accesskit::Node::new(accesskit::Role::Switch);
+        default_element.write_a11y_info(&mut default_node);
+        assert!(!default_node.is_disabled());
+
+        let disabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true);
+        let mut disabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        disabled_element.write_a11y_info(&mut disabled_node);
+        assert!(disabled_node.is_disabled());
+
+        let reenabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true)
+            .aria_disabled(false);
+        let mut reenabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        reenabled_element.write_a11y_info(&mut reenabled_node);
+        assert!(!reenabled_node.is_disabled());
+    }
+
+    #[test]
     fn test_write_a11y_info_string_and_numeric_properties() {
         let mut interactivity = Interactivity::default();
         interactivity.aria.author_id = Some("settings.buffer-font-size".into());
@@ -5714,6 +5760,53 @@ mod tests {
             window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
         })
         .unwrap();
+    }
+
+    /// A key press or auto-repeat between mouse down and mouse up must not cancel the click.
+    #[test]
+    fn key_down_does_not_cancel_mouse_click() {
+        for is_held in [false, true] {
+            let (mut cx, window, clicks, _focus_a, _focus_b) = setup_keyboard_activation_test();
+
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let position = point(px(10.), px(10.));
+                window.simulate_mouse_move(position, cx);
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    KeyDownEvent {
+                        keystroke: Keystroke::parse("a").expect("valid keystroke"),
+                        is_held,
+                        prefer_character_input: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+
+            assert_eq!(*clicks.borrow(), vec!["a"], "is_held: {is_held}");
+        }
     }
 
     /// Pressing and releasing Enter on the same focused element fires a click.

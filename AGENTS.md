@@ -30,6 +30,10 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   the foreground executor.
 - Don't make blocking OS calls on the foreground thread: XPC and notification
   services, modal dialogs, the credential store, and system font refreshes.
+- Run work on GPUI's executors, not on threads from `std::thread`. Work that
+  needs a thread of its own, such as blocking calls into a COM apartment, goes
+  on `BackgroundExecutor::scheduler_executor().dedicated().name(..).spawn(..)`,
+  which the test scheduler can drive.
 - When code must pick an implementation for every target, write one
   `cfg_select!` with a `_` arm for the rest, not a run of `#[cfg]` blocks
   closed by a hand-written `not(any(...))`. `cfg_select!` takes the first
@@ -62,11 +66,32 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - Callbacks and tasks stored on an entity capture `WeakEntity`, not `Entity`,
   so they don't keep it alive.
 
+## Types and matching
+
+- Match every variant of enums GPUI owns, especially ones each backend
+  handles (events, cursor styles, window states). A `_` arm hides a new
+  variant from the backends that need to handle it. Wildcards are fine on
+  integers, strings, OS constants and other crates' enums.
+- In `PartialEq`, `Hash`, and cache or reuse keys written by hand,
+  destructure the struct (`let Foo { a, b, c } = self;`) so that adding a
+  field fails to compile instead of leaving a stale cache.
+- Don't pass identifiers or keys as bare `String`/`SharedString`; give them a
+  newtype. Prefer an enum to a `bool` parameter when call sites would read
+  as `foo(true, false)`.
+- Parse platform and FFI input into precise types at the boundary rather
+  than checking it and passing the raw value on.
+
 ## Tests and benchmarks
 
+- Put `#[cfg(test)]` modules at the end of the file, after all non-test code,
+  not between the items they test.
 - When fixing a bug, write the regression test first and confirm it fails, then
   make the fix and confirm the test passes. Drive the real event sequence rather
   than calling the fixed function directly.
+- A new test that passes has not yet shown that it checks anything. Break the
+  code it covers by hand (invert a condition, drop a call, return early), watch
+  the test fail, then revert. If it still passes, it is not exercising the
+  branch you meant it to.
 - In GPUI tests that drive `run_until_parked()`, use
   `cx.background_executor().timer(duration)` rather than `async_io::Timer::after` or `smol::Timer::after`.
   The test dispatcher needs to see the timer to advance the task.
@@ -74,7 +99,11 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
   `cfg(feature = "test-support")`: applications may compile `test-support` into
   production builds. Gate test-only helpers with
   `cfg(any(test, feature = "test-support"))`.
-- Never assert wall-clock durations in tests. Use the test scheduler's clock.
+- Never assert wall-clock durations in tests, and never sleep in a test to wait
+  for, order or make time pass for other work. Wait on a channel, barrier or
+  task, and advance the test scheduler's clock. Sleep only when real elapsed
+  time is the behavior under test, such as a timeout or a profiler measuring a
+  slow poll, and then assert only lower bounds, which a sleep always meets.
 - Keep performance benchmarks on `bench-support`, not `test-support`. The
   deterministic test scheduler is not representative of the platform executor.
 - The `gpui-test` and `gpui-bench` skills serve both work in this repository
@@ -87,3 +116,6 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - The browser gallery in `crates/gpui_platform_web/examples/hello_web` has its own Cargo
   workspace and toolchain. Test it from that directory; root workspace tests
   do not build or run the gallery.
+- The gallery and `website/demos/counter` don't commit a `Cargo.lock`.
+  `script/sync-lockfile <dir>` derives one from the root lockfile, so update
+  only the root `Cargo.lock` when dependencies change.
