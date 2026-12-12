@@ -70,7 +70,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui_platform_windows: Lay out a line whose first strong character is right-to-left, such as Arabic or Hebrew, as a right-to-left paragraph, as on macOS and Linux. Left-to-right words in such a line were drawn on the wrong side of it.
+- gpui_platform_windows: Lay out a line whose first strong character is right-to-left, such as Arabic or Hebrew, as a right-to-left paragraph, as on macOS and Linux. Left-to-right words in such a line were drawn on the wrong side of it. ([#429](https://github.com/zed-industries/gpui/pull/429))
 - gpui_platform_apple: The macOS headless renderer returns an error for images wider or taller than 16384 pixels instead of aborting the process, as on Windows and Linux. ([#414](https://github.com/zed-industries/gpui/pull/414))
 - gpui_platform_apple: Draw only the glyphs a color font colors as emoji on macOS and iOS, as on Windows. A font with any `COLR`, `CBDT` or `sbix` glyphs had every glyph drawn as emoji, so its plain glyphs ignored the text color. ([#386](https://github.com/zed-industries/gpui/pull/386))
 - gpui_renderer_wgpu: Draw only the glyphs a color font colors as emoji on Linux and the web, as on Windows. A font with any `COLR`, `CBDT` or `sbix` glyphs had every glyph drawn as emoji, so its plain glyphs ignored the text color. ([#386](https://github.com/zed-industries/gpui/pull/386))
