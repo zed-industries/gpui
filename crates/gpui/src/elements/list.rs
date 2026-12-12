@@ -496,6 +496,7 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        let was_empty = state.items.summary().count == 0;
 
         let mut spliced_count = 0;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
@@ -518,7 +519,9 @@ impl ListState {
                     offset_in_item: px(0.),
                 };
                 anchor.pending = None;
-            } else if old_range.end <= anchor.position.item_ix {
+            } else if !was_empty && old_range.end <= anchor.position.item_ix {
+                // Not when the list was empty: its anchor is at the start rather than
+                // after an item, so the new items go below it instead of above.
                 anchor.position.item_ix = anchor.position.item_ix - old_range.len() + spliced_count;
             }
         }
@@ -2700,6 +2703,44 @@ mod test {
         assert_eq!(
             painted.borrow().first().copied(),
             Some((8, px(-40.), px(60.)))
+        );
+    }
+
+    #[gpui::test]
+    fn test_list_filled_after_drawing_empty_starts_at_top(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |state: &ListState, cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                state,
+                100.,
+                move |index| painted_item(index, 20., &painted),
+                cx,
+            );
+        };
+
+        // Drawn while it's empty, as when its items haven't loaded yet.
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        draw(&state, cx);
+        state.splice(0..0, 20);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        draw(&state, cx);
+        assert_eq!(
+            painted.borrow().first().copied(),
+            Some((0, px(0.), px(20.)))
+        );
+
+        // Scrolled to the top while it's empty.
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        state.scroll_to(list_offset(0, 0.));
+        state.splice(0..0, 20);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        draw(&state, cx);
+        assert_eq!(
+            painted.borrow().first().copied(),
+            Some((0, px(0.), px(20.)))
         );
     }
 
