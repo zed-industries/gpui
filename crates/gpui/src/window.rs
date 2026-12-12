@@ -1954,6 +1954,14 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+pub(crate) enum SvgPaintSource<'a> {
+    Path {
+        path: SharedString,
+        data: Option<&'a [u8]>,
+    },
+    Data(&'a crate::SvgData),
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -4274,7 +4282,7 @@ impl Window {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
                     AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
-                    AtlasKey::Svg(_) => true,
+                    AtlasKey::Svg(_) | AtlasKey::SvgData(..) => true,
                     AtlasKey::Image(_) => false,
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
@@ -5901,7 +5909,14 @@ impl Window {
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
-        self.paint_animated_svg(bounds, path, data, transformation, None, color, cx)
+        self.paint_animated_svg(
+            bounds,
+            SvgPaintSource::Path { path, data },
+            transformation,
+            None,
+            color,
+            cx,
+        )
     }
 
     /// Like [`Self::paint_svg`], with an `animation` the window applies before every
@@ -5909,8 +5924,7 @@ impl Window {
     pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
-        path: SharedString,
-        data: Option<&[u8]>,
+        source: SvgPaintSource<'_>,
         transformation: TransformationMatrix,
         animation: Option<SpriteAnimation>,
         color: Hsla,
@@ -5921,22 +5935,30 @@ impl Window {
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
-        let params = RenderSvgParams {
-            path,
-            size: bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
-            }),
+        let size = bounds
+            .size
+            .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
+        let (params, data, key) = match source {
+            SvgPaintSource::Path { path, data } => {
+                let params = RenderSvgParams { path, size };
+                let key = params.clone().into();
+                (params, data, key)
+            }
+            SvgPaintSource::Data(data) => (
+                RenderSvgParams {
+                    path: SharedString::default(),
+                    size,
+                },
+                Some(data.as_bytes()),
+                crate::AtlasKey::SvgData(data.clone(), size),
+            ),
         };
-
-        let Some(tile) =
-            self.sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
+        let Some(tile) = self.sprite_atlas.get_or_insert_with(key, &mut || {
+            let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)? else {
+                return Ok(None);
+            };
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?
         else {
             return Ok(());
         };
@@ -12291,10 +12313,14 @@ mod tests {
             subpixel_rendering: false,
             dilation: 0,
         });
-        let stale_svg = AtlasKey::Svg(RenderSvgParams {
-            path: SharedString::from("icons/test.svg"),
-            size: size(DevicePixels(32), DevicePixels(32)),
-        });
+        let svg_size = size(DevicePixels(32), DevicePixels(32));
+        let stale_svgs = [
+            AtlasKey::Svg(RenderSvgParams {
+                path: SharedString::from("icons/test.svg"),
+                size: svg_size,
+            }),
+            AtlasKey::SvgData(crate::SvgData::from_static(b"<svg/>"), svg_size),
+        ];
 
         cx.update(|window, cx| {
             window
@@ -12306,20 +12332,21 @@ mod tests {
                     )))
                 })
                 .unwrap();
-            window
-                .sprite_atlas
-                .get_or_insert_with(stale_svg.clone(), &mut || {
-                    Ok(Some((
-                        size(DevicePixels(32), DevicePixels(32)),
-                        Cow::Owned(vec![255; 32 * 32]),
-                    )))
-                })
-                .unwrap();
+            for key in &stale_svgs {
+                window
+                    .sprite_atlas
+                    .get_or_insert_with(key.clone(), &mut || {
+                        Ok(Some((svg_size, Cow::Owned(vec![255; 32 * 32]))))
+                    })
+                    .unwrap();
+            }
             window.draw(cx).clear(cx);
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
-        assert!(cx.update(|window, _| window.has_atlas_key(&stale_svg)));
+        for key in &stale_svgs {
+            assert!(cx.update(|window, _| window.has_atlas_key(key)));
+        }
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         cx.update(|window, cx| {
@@ -12328,7 +12355,9 @@ mod tests {
         });
 
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
-        assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
+        for key in &stale_svgs {
+            assert!(!cx.update(|window, _| window.has_atlas_key(key)));
+        }
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
 
