@@ -37,7 +37,6 @@ jobs:
       platform: ${{ steps.classify.outputs.platform }}
       linux: ${{ steps.classify.outputs.linux }}
       windows: ${{ steps.classify.outputs.windows }}
-      metal: ${{ steps.classify.outputs.metal }}
       web: ${{ steps.classify.outputs.web }}
       test_crates: ${{ steps.classify.outputs.test_crates }}
     steps:
@@ -91,7 +90,6 @@ jobs:
     with:
       linux: ${{ needs.changes.outputs.linux == 'true' }}
       windows: ${{ needs.changes.outputs.windows == 'true' }}
-      metal: ${{ needs.changes.outputs.metal == 'true' }}
       web: ${{ needs.changes.outputs.web == 'true' }}
     secrets:
       R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}

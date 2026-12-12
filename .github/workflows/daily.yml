@@ -22,7 +22,6 @@ jobs:
     with:
       linux: false
       windows: false
-      metal: false
       web: true
       ios: true
       freebsd: true

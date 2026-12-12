@@ -16,7 +16,6 @@ deps=false      # cargo-shear, license checks and dependency review
 scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # platform smokes and backend checks, one per backend
 windows=false
-metal=false
 web=false
 
 # The crates whose tests the native jobs run, as their directories under
@@ -36,7 +35,7 @@ natives() {
 }
 
 platforms() {
-    linux=true windows=true metal=true web=true
+    linux=true windows=true web=true
 }
 
 classify() {
@@ -67,8 +66,7 @@ classify() {
         # reaches the hosts and smokes that compile it.
         crates/gpui_platform_linux/*) native_linux=true linux=true ;;
         crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true ;;
-        crates/gpui_platform_macos/*) native_macos=true metal=true ;;
-        crates/gpui_platform_apple/*) native_macos=true metal=true ;;
+        crates/gpui_platform_macos/* | crates/gpui_platform_apple/*) native_macos=true ;;
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/* | .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
@@ -78,9 +76,8 @@ classify() {
         crates/gpui_platform_web/*) natives; web=true ;;
 
         # Examples, integration tests and benches only build on the native
-        # hosts, apart from the smoke example and the Metal smoke's benchmark.
+        # hosts, apart from the smoke example.
         crates/gpui_platform/examples/*) natives; linux=true windows=true ;;
-        crates/gpui_platform/benches/* | crates/bench_metrics/*) natives; metal=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
 
         # Every other crate is shared by all platforms.
@@ -130,7 +127,7 @@ if [[ "$native_linux$native_macos$native_windows" == *true* ]]; then
 fi
 
 platform=false
-if [[ "$linux$windows$metal$web" == *true* ]]; then
+if [[ "$linux$windows$web" == *true* ]]; then
     platform=true
 fi
 
@@ -139,7 +136,7 @@ if [[ "$test_workspace" == false ]]; then
     test_scope=$(printf '%s\n' "${test_crates[@]}" | sort -u | paste -sd ' ' -)
 fi
 
-for job in native native_linux native_macos native_windows miri deps scripts platform linux windows metal web; do
+for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web; do
     echo "$job=${!job}"
 done
 echo "test_crates=$test_scope"

@@ -136,6 +136,15 @@ jobs:
     steps:
       - *checkout
       - *setup
+      # Benchmarks measure GPUI as applications build it, so `bench-support`
+      # must not turn on `test-support`.
+      - name: Check that bench-support doesn't enable test-support
+        run: |
+          feature_tree=$(cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features)
+          if grep -F 'feature "test-support"' <<< "$feature_tree"; then
+            echo 'gpui_platform/bench-support must not enable test-support.' >&2
+            exit 1
+          fi
       - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
       - *cache_stats
 
