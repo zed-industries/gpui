@@ -70,10 +70,11 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui: Place the caret at the nearest boundary when clicking inside the final glyph of a line, including multibyte characters. ([#415](https://github.com/zed-industries/gpui/pull/415))
+- gpui_platform_apple: The macOS headless renderer returns an error for images wider or taller than 16384 pixels instead of aborting the process, as on Windows and Linux. ([#414](https://github.com/zed-industries/gpui/pull/414))
 - gpui_platform_apple: Draw only the glyphs a color font colors as emoji on macOS and iOS, as on Windows. A font with any `COLR`, `CBDT` or `sbix` glyphs had every glyph drawn as emoji, so its plain glyphs ignored the text color. ([#386](https://github.com/zed-industries/gpui/pull/386))
 - gpui_renderer_wgpu: Draw only the glyphs a color font colors as emoji on Linux and the web, as on Windows. A font with any `COLR`, `CBDT` or `sbix` glyphs had every glyph drawn as emoji, so its plain glyphs ignored the text color. ([#386](https://github.com/zed-industries/gpui/pull/386))
 - gpui_platform_windows: `Window::activate_window` no longer simulates an Alt key press that can trigger shortcuts in other applications. Launchers forwarding requests to a running instance can use `AllowSetForegroundWindow` to let it come to the foreground. ([#394](https://github.com/zed-industries/gpui/pull/394))
+- gpui: Fix the FreeBSD Wayland build by enabling the layer-shell window APIs. ([#399](https://github.com/zed-industries/gpui/pull/399))
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
@@ -114,3 +115,4 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui: A mouse click still fires when a key is pressed or auto-repeats between pressing and releasing the button. ([#356](https://github.com/zed-industries/gpui/pull/356))
 - gpui_renderer_wgpu: Linear gradients mix their colors in the color space they ask for, as on macOS and Windows. An sRGB gradient was darker towards its middle, and an Oklab one was mixed from the wrong values. ([#353](https://github.com/zed-industries/gpui/pull/353))
 - gpui_renderer_wgpu: Draw colors correctly on surfaces that support only sRGB texture formats. Every color was gamma-encoded twice and came out too light. On backends that can't reinterpret a surface's format, such as OpenGL and WebGL, gpui logs a warning instead. ([#353](https://github.com/zed-industries/gpui/pull/353))
+- gpui: Place the caret at the nearest boundary when clicking inside the final glyph of a line, including multibyte characters. ([#415](https://github.com/zed-industries/gpui/pull/415))
