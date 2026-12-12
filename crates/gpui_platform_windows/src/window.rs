@@ -892,46 +892,11 @@ impl PlatformWindow for WindowsWindow {
 
                     SetActiveWindow(hwnd).ok();
                     SetFocus(Some(hwnd)).ok();
+
+                    // Windows may deny activation. A launcher forwarding an open
+                    // request can grant permission with AllowSetForegroundWindow.
+                    let _ = SetForegroundWindow(hwnd);
                 }
-
-                // Windows lets a process take the foreground only in some cases, such as
-                // when it received the last input event or already owns the foreground
-                // window. Try that first: the Alt press below goes to every application,
-                // which can trigger their Alt shortcuts or show their windows.
-                if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
-                    return;
-                }
-
-                // Otherwise, simulate user input so that this process may take the
-                // foreground. More info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                // This doesn't reproduce with a debugger attached to the process.
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYBD_EVENT_FLAGS(0),
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
             })
             .detach();
     }

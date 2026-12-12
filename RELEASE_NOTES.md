@@ -69,7 +69,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
-- gpui_platform_windows: `Window::activate_window` no longer simulates an Alt key press, which other applications receive, when Windows already lets the app bring its window to the front. The simulated press is kept only for when Windows refuses. ([#394](https://github.com/zed-industries/gpui/pull/394))
+- gpui_platform_windows: `Window::activate_window` no longer simulates an Alt key press that can trigger shortcuts in other applications. Launchers forwarding requests to a running instance can use `AllowSetForegroundWindow` to let it come to the foreground. ([#394](https://github.com/zed-industries/gpui/pull/394))
 - gpui: Fix the FreeBSD dispatcher build.
 - gpui_platform_apple: Shape characters a font lacks with the fonts it lists as fallbacks on macOS and iOS when the app added those fonts with `add_fonts`. Core Text looked fallback families up only among installed fonts and used a system font instead. ([#380](https://github.com/zed-industries/gpui/pull/380))
 - gpui_renderer_wgpu: Shape characters a font lacks with the fonts it lists as fallbacks on Linux and the web. ASCII characters went to a system font instead, and so did characters only a fallback family's other faces cover, such as a glyph only its Bold face has. ([#380](https://github.com/zed-industries/gpui/pull/380))
