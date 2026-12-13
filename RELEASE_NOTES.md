@@ -53,7 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui: `BackgroundExecutor::dedicated_executor()` starts a persistent session for running multiple tasks on the same dedicated thread.
+- gpui: `BackgroundExecutor::dedicated_executor()` starts a persistent session for running multiple tasks on the same dedicated thread. ([#480](https://github.com/zed-industries/gpui/pull/480))
 - gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `LocalExecutor::for_session` routes local tasks through an existing scheduler session without a custom dispatch callback. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -69,7 +69,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
-- gpui: `BackgroundExecutor` and `ForegroundExecutor` support `AsRef` and `From` for libraries that use `gpui_scheduler`. Use `.as_ref()` to borrow the inner executor or `.into()` to get an owned handle. Both executors also offer `scheduler_executor()` to explicitly clone the handle.
+- gpui: `BackgroundExecutor` and `ForegroundExecutor` support `AsRef` and `From` for libraries that use `gpui_scheduler`. Use `.as_ref()` to borrow the inner executor or `.into()` to get an owned handle. Both executors also offer `scheduler_executor()` to explicitly clone the handle. ([#480](https://github.com/zed-industries/gpui/pull/480))
 - gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `App` derives its background executor from `Platform::foreground_executor()` and no longer calls `Platform::background_executor()`. Backend authors can remove the deprecated override. Callers can use `platform.foreground_executor().background_executor()` instead. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: Use `foreground.background_executor()` instead of the deprecated `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()`. ([#475](https://github.com/zed-industries/gpui/pull/475))
