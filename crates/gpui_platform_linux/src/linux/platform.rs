@@ -29,14 +29,14 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    Action, ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
     WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, px};
+use gpui::{BackgroundExecutor, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -82,7 +82,6 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) struct LinuxCommon {
-    pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -133,10 +132,8 @@ impl LinuxCommon {
         let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
 
         let foreground_executor = ForegroundExecutor::new(dispatcher);
-        let background_executor = foreground_executor.background_executor();
 
         let common = LinuxCommon {
-            background_executor,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -165,7 +162,8 @@ impl LinuxCommon {
         #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
         if self.power_event_listener.is_none() {
             let power_sender = self.power_sender.clone();
-            self.power_event_listener = Some(self.background_executor.spawn(async move {
+            let executor = self.foreground_executor.background_executor();
+            self.power_event_listener = Some(executor.spawn(async move {
                 if let Err(error) = listen_for_system_power_events(power_sender).await {
                     log::debug!("failed to listen for system sleep/wake events: {error:?}");
                 }
@@ -569,10 +567,6 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.with_common(|common| common.background_executor.clone())
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.with_common(|common| common.foreground_executor.clone())
     }
@@ -609,7 +603,8 @@ impl Platform for LinuxPlatform {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             if common.power_mode_listener.is_none() {
                 let sender = common.power_sender.clone();
-                common.power_mode_listener = Some(common.background_executor.spawn(async move {
+                let executor = common.foreground_executor.background_executor();
+                common.power_mode_listener = Some(executor.spawn(async move {
                     let result = async {
                         let connection = ashpd::zbus::Connection::system().await?;
                         crate::linux::power::monitor_power_mode(&connection, |mode| {
@@ -636,7 +631,7 @@ impl Platform for LinuxPlatform {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
-        let executor = self.background_executor();
+        let executor = self.foreground_executor().background_executor();
         let (guard_tx, guard_rx) = oneshot::channel();
         executor
             .spawn({
@@ -941,7 +936,8 @@ impl Platform for LinuxPlatform {
     fn open_with_system(&self, path: &Path) {
         let path = path.to_owned();
         let environment = self.connection.borrow().graphical_environment();
-        self.background_executor()
+        self.foreground_executor()
+            .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
@@ -990,7 +986,7 @@ impl Platform for LinuxPlatform {
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
             common.system_notifications.show(
-                &common.background_executor,
+                &common.foreground_executor.background_executor(),
                 common.app_name.as_deref(),
                 notification,
             )
@@ -1076,7 +1072,8 @@ impl Platform for LinuxPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
             keyring
@@ -1093,7 +1090,8 @@ impl Platform for LinuxPlatform {
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
@@ -1121,7 +1119,8 @@ impl Platform for LinuxPlatform {
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor().background_executor();
+        executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 

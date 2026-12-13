@@ -2153,6 +2153,7 @@ dependencies = [
  "smallvec",
  "spin 0.10.1",
  "stacksafe",
+ "static_assertions",
  "strum",
  "subsecond",
  "taffy",

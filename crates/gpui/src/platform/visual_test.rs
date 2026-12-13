@@ -6,10 +6,10 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Task, TestDispatcher, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor, Keymap, Menu,
+    MenuItem, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task, TestDispatcher,
+    WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -29,7 +29,6 @@ use std::{
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
 pub struct VisualTestPlatform {
     dispatcher: TestDispatcher,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     platform: Rc<dyn Platform>,
     clipboard: Mutex<Option<ClipboardItem>>,
@@ -43,11 +42,9 @@ impl VisualTestPlatform {
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
         let dispatcher = TestDispatcher::new(seed);
         let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
-        let background_executor = foreground_executor.background_executor();
 
         Self {
             dispatcher,
-            background_executor,
             foreground_executor,
             platform,
             clipboard: Mutex::new(None),
@@ -64,10 +61,6 @@ impl VisualTestPlatform {
 impl Platform for VisualTestPlatform {
     fn platform_info(&self) -> crate::PlatformInfo {
         self.platform.platform_info()
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {

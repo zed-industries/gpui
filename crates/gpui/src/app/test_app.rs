@@ -80,12 +80,8 @@ impl TestApp {
         let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
         let background_executor = foreground_executor.background_executor();
         let platform = match platform_text_system.clone() {
-            Some(ts) => TestPlatform::with_text_system(
-                background_executor.clone(),
-                foreground_executor.clone(),
-                ts,
-            ),
-            None => TestPlatform::new(background_executor.clone(), foreground_executor.clone()),
+            Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
+            None => TestPlatform::new(foreground_executor.clone()),
         };
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(

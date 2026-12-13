@@ -64,7 +64,6 @@ pub struct WindowsPlatform {
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
     icon: HICON,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     drop_target_helper: Option<IDropTargetHelper>,
@@ -251,8 +250,8 @@ impl WindowsPlatform {
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
         let foreground_executor = inner.foreground_executor.clone();
-        let background_executor = foreground_executor.background_executor();
-        let system_notifications = SystemNotificationState::new(background_executor.clone());
+        let system_notifications =
+            SystemNotificationState::new(foreground_executor.background_executor());
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
@@ -276,7 +275,6 @@ impl WindowsPlatform {
             vsync_stop: RefCell::new(None),
             headless,
             icon,
-            background_executor,
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -346,7 +344,8 @@ impl WindowsPlatform {
             .map(|menu| (menu.name.clone(), menu.description.clone()))
             .collect::<Vec<_>>();
         let recent_workspaces = borrow.recent_workspaces.clone();
-        self.background_executor
+        self.foreground_executor
+            .background_executor()
             .spawn(async move {
                 update_jump_list(&recent_workspaces, &dock_menus).log_err();
             })
@@ -373,11 +372,13 @@ impl WindowsPlatform {
             .map(|menu| (menu.name.clone(), menu.description.clone()))
             .collect::<Vec<_>>();
         let recent_workspaces = jump_list.recent_workspaces.clone();
-        self.background_executor.spawn(async move {
-            update_jump_list(&recent_workspaces, &dock_menus)
-                .log_err()
-                .unwrap_or_default()
-        })
+        self.foreground_executor
+            .background_executor()
+            .spawn(async move {
+                update_jump_list(&recent_workspaces, &dock_menus)
+                    .log_err()
+                    .unwrap_or_default()
+            })
     }
 
     fn find_current_active_window(&self) -> Option<HWND> {
@@ -465,8 +466,8 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
 
-        self.background_executor
-            .scheduler_executor()
+        self.foreground_executor
+            .background_executor()
             .dedicated()
             .name("VSyncProvider")
             .spawn(move |_| async move {
@@ -558,10 +559,6 @@ impl Platform for WindowsPlatform {
             os: gpui::OperatingSystem::Windows,
             target: gpui::PlatformTarget::Native,
         }
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -785,7 +782,8 @@ impl Platform for WindowsPlatform {
             return;
         }
         let url_string = url.to_string();
-        self.background_executor()
+        self.foreground_executor
+            .background_executor()
             .spawn(async move {
                 open_target(&url_string)
                     .with_context(|| format!("Opening url: {}", url_string))
@@ -837,7 +835,8 @@ impl Platform for WindowsPlatform {
             return;
         }
         let path = path.to_path_buf();
-        self.background_executor()
+        self.foreground_executor
+            .background_executor()
             .spawn(async move {
                 open_target_in_explorer(&path)
                     .with_context(|| format!("Revealing path {} in explorer", path.display()))
@@ -851,7 +850,8 @@ impl Platform for WindowsPlatform {
             return;
         }
         let path = path.to_path_buf();
-        self.background_executor()
+        self.foreground_executor
+            .background_executor()
             .spawn(async move {
                 open_target(&path)
                     .with_context(|| format!("Opening {} with system", path.display()))
@@ -1066,7 +1066,8 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor.background_executor();
+        executor.spawn(async move {
             let credentials = CREDENTIALW {
                 LastWritten: unsafe { GetSystemTimeAsFileTime() },
                 Flags: CRED_FLAGS(0),
@@ -1095,7 +1096,8 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor.background_executor();
+        executor.spawn(async move {
             let mut credentials: *mut CREDENTIALW = std::ptr::null_mut();
             let result = unsafe {
                 CredReadW(
@@ -1131,7 +1133,8 @@ impl Platform for WindowsPlatform {
             .encode_utf16()
             .chain(Some(0))
             .collect_vec();
-        self.background_executor().spawn(async move {
+        let executor = self.foreground_executor.background_executor();
+        executor.spawn(async move {
             unsafe {
                 CredDeleteW(
                     PCWSTR::from_raw(target_name.as_ptr()),

@@ -59,13 +59,8 @@ pub fn bench_platform(
             .clone()
     });
     let foreground_executor = ForegroundExecutor::new(dispatcher);
-    let background_executor = foreground_executor.background_executor();
-    TestPlatform::with_platform(
-        background_executor,
-        foreground_executor,
-        text_system,
-        headless_renderer_factory,
-    ) as Rc<dyn Platform>
+    TestPlatform::with_platform(foreground_executor, text_system, headless_renderer_factory)
+        as Rc<dyn Platform>
 }
 
 /// Default target frame rate when a benchmark doesn't specify `fps = N`.
@@ -638,7 +633,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let background_executor = platform.background_executor();
+        let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         // Validate up front so misconfiguration fails at construction with a
         // clear message instead of deep inside `run_until_idle`.
         assert!(
@@ -646,7 +642,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             "BenchAppContext requires a platform whose executors are backed by a \
              ThreadedDispatcher; construct one with gpui::bench_platform"
         );
-        let foreground_executor = platform.foreground_executor();
         let asset_source = Arc::new(());
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a

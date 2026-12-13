@@ -79,7 +79,6 @@ impl HeadlessAppContext {
         let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
             Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
-            background_executor.clone(),
             foreground_executor.clone(),
             platform_text_system.clone(),
             Some(renderer_factory),

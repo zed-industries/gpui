@@ -43,13 +43,7 @@ impl PlatformScheduler {
     }
 
     pub(crate) fn foreground_executor(self: &Arc<Self>) -> LocalExecutor {
-        let session_id = self.next_session_id();
-        let scheduler = Arc::downgrade(self);
-        LocalExecutor::new(session_id, self.clone(), move |runnable| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                scheduler.schedule_local(session_id, runnable);
-            }
-        })
+        LocalExecutor::for_session(self.clone(), self.next_session_id())
     }
 
     fn next_session_id(&self) -> SessionId {
@@ -236,7 +230,7 @@ mod tests {
         let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
         let background = foreground.background_executor();
         assert!(Arc::ptr_eq(
-            foreground.scheduler_executor().scheduler(),
+            foreground.scheduler(),
             background.scheduler_executor().scheduler(),
         ));
     }
