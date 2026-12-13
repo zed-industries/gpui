@@ -1285,7 +1285,7 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
+    fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let had_cursor = self.state.current_cursor.get().is_some();
 
         self.state.current_cursor.set(if lparam.0 == 0 {
@@ -1294,7 +1294,19 @@ impl WindowsWindowInner {
             Some(HCURSOR(lparam.0 as _))
         });
 
-        if had_cursor != self.state.current_cursor.get().is_some() {
+        if self.state.hovered.get() {
+            let mut point = POINT::default();
+            // SAFETY: `point` outlives the call that writes it, and `handle` is this live window.
+            let hit_test = unsafe {
+                GetCursorPos(&mut point).map(|()| {
+                    let position = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
+                    SendMessageW(handle, WM_NCHITTEST, None, Some(LPARAM(position)))
+                })
+            };
+            if let Ok(hit_test) = hit_test {
+                self.handle_set_cursor(handle, LPARAM(hit_test.0));
+            }
+        } else if had_cursor != self.state.current_cursor.get().is_some() {
             unsafe { SetCursor(self.state.current_cursor.get()) };
         }
 
@@ -1451,7 +1463,7 @@ impl WindowsWindowInner {
             return None;
         }
         match message {
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(handle, lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
