@@ -53,6 +53,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `BackgroundExecutor::dedicated_executor()` starts a persistent session for running multiple tasks on the same dedicated thread.
 - gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `LocalExecutor::for_session` routes local tasks through an existing scheduler session without a custom dispatch callback. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -68,9 +69,10 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: `BackgroundExecutor` and `ForegroundExecutor` support `AsRef` and `From` for libraries that use `gpui_scheduler`. Use `.as_ref()` to borrow the inner executor or `.into()` to get an owned handle. Both executors also offer `scheduler_executor()` to explicitly clone the handle.
 - gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `App` derives its background executor from `Platform::foreground_executor()` and no longer calls `Platform::background_executor()`. Backend authors can remove the deprecated override. Callers can use `platform.foreground_executor().background_executor()` instead. ([#475](https://github.com/zed-industries/gpui/pull/475))
-- gpui: Use `foreground.background_executor()` instead of `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()` instead of `foreground.scheduler_executor().dedicated()`. The old methods are deprecated. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui: Use `foreground.background_executor()` instead of the deprecated `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `BackgroundExecutor::spawn_with_priority` now runs `Priority::RealtimeAudio` tasks on a dedicated realtime thread, matching GPUI. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_renderer_wgpu: On Linux, a window's first GPU context is tried on a Vulkan-only `wgpu` instance before the `VULKAN | GL` one, and kept when it picks a hardware GPU the full selection would also pick: the GL backend's EGL and Mesa software stack are no longer loaded on machines with a hardware Vulkan GPU. Without one, or with `GPUI_DEVICE_ID` set, selection is as before. ([#452](https://github.com/zed-industries/gpui/pull/452))
 - gpui_platform_windows: Glyphs are shaped as emoji when the font's `COLR` table has version 0 layers for them, the only color glyphs DirectWrite is asked to draw. Glyphs with only `CBDT`, `sbix`, `SVG` or PNG images are drawn as text in the text color instead of as a black mask. Layout no longer calls `TranslateColorGlyphRun` for every glyph of a color font. ([#430](https://github.com/zed-industries/gpui/pull/430))
