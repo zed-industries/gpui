@@ -630,38 +630,47 @@ impl<'a> VisualRow<'a> {
         }
     }
 
+    #[inline]
     fn index_for_x(self, x: Pixels, origin: Pixels) -> usize {
         let start = self.start_x();
-        self.runs()
-            .rev()
-            .flat_map(|(_, glyphs)| glyphs.iter().rev())
-            .find(|glyph| origin + (glyph.position.x - start) <= x)
-            .map_or_else(
-                || self.start.map_or(0, |at| self.layout.glyph(at).index),
-                |glyph| glyph.index,
-            )
+        for (_, glyphs) in self.runs().rev() {
+            for glyph in glyphs.iter().rev() {
+                if origin + (glyph.position.x - start) <= x {
+                    return glyph.index;
+                }
+            }
+        }
+        self.start.map_or(0, |at| self.layout.glyph(at).index)
     }
 
+    #[inline]
     fn closest_index_for_x(self, x: Pixels, origin: Pixels) -> usize {
         let start = self.start_x();
-        let mut stops = self
-            .runs()
-            .flat_map(|(_, glyphs)| glyphs)
-            .dedup_by(|a, b| a.index == b.index)
-            .map(|glyph| (origin + (glyph.position.x - start), glyph.index))
-            .chain([(origin + self.width(), self.end_index())]);
-        let mut previous = stops.next().unwrap();
-        for stop in stops {
-            if stop.0 >= x {
-                return if stop.0 - x < x - previous.0 {
-                    stop.1
-                } else {
-                    previous.1
-                };
+        let mut previous = None;
+        for (_, glyphs) in self.runs() {
+            for glyph in glyphs {
+                let next_x = origin + (glyph.position.x - start);
+                if let Some((index, previous_x)) = previous {
+                    if index == glyph.index {
+                        continue;
+                    }
+                    if next_x >= x {
+                        return if next_x - x < x - previous_x {
+                            glyph.index
+                        } else {
+                            index
+                        };
+                    }
+                }
+                previous = Some((glyph.index, next_x));
             }
-            previous = stop;
         }
-        previous.1
+        if let Some((index, previous_x)) = previous
+            && origin + self.width() - x >= x - previous_x
+        {
+            return index;
+        }
+        self.end_index()
     }
 }
 
@@ -824,13 +833,32 @@ impl PlacedLine<'_> {
         self
     }
 
+    fn contains_unwrapped_point(self, position: Point<Pixels>) -> bool {
+        self.layout.wrap_boundaries.is_empty()
+            && self.align == TextAlign::Left
+            && position.y >= self.origin.y
+            && position.y < self.origin.y + self.line_height
+            && position.x >= self.origin.x
+            && position.x < self.origin.x + self.layout.unwrapped_layout.width
+    }
+
     /// Returns the byte index under the point, or the row edge outside the text.
+    #[inline]
     pub fn index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        if self.contains_unwrapped_point(position) {
+            let row = VisualRow::unwrapped(&self.layout.unwrapped_layout);
+            return Ok(row.index_for_x(position.x, self.origin.x));
+        }
         self.hit_test(position, |row, origin| row.index_for_x(position.x, origin))
     }
 
     /// Returns the closest caret stop, or the row edge outside the text.
+    #[inline]
     pub fn closest_index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        if self.contains_unwrapped_point(position) {
+            let row = VisualRow::unwrapped(&self.layout.unwrapped_layout);
+            return Ok(row.closest_index_for_x(position.x, self.origin.x));
+        }
         self.hit_test(position, |row, origin| {
             row.closest_index_for_x(position.x, origin)
         })
@@ -872,7 +900,20 @@ impl PlacedLine<'_> {
     }
 
     /// Returns the caret position, selecting the requested side of a soft wrap.
+    #[inline]
     pub fn position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
+        if self.layout.wrap_boundaries.is_empty() && self.align == TextAlign::Left {
+            return (index <= self.layout.len()).then(|| {
+                point(
+                    self.origin.x + self.layout.unwrapped_layout.x_for_index(index),
+                    self.origin.y,
+                )
+            });
+        }
+        self.row_position_for_index(index, affinity)
+    }
+
+    fn row_position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
         let Self {
             layout,
             origin,
@@ -1518,6 +1559,17 @@ mod tests {
                     Ok(expected)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn closest_caret_uses_the_first_glyph_of_a_cluster() {
+        let line = wrap_fixture("a\u{301}b", &[0, 0, 3], 40., None);
+        for (x, expected) in [(10., 0), (11., 3)] {
+            assert_eq!(
+                line.closest_index_for_position(point(px(x), px(1.)), px(16.)),
+                Ok(expected)
+            );
         }
     }
 

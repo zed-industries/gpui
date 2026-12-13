@@ -596,9 +596,9 @@ fn paint_line(
             let underline_y = row_y + underline_y_offset;
             let strikethrough_y = row_y + (((layout.ascent * 0.5) + baseline_offset.y) * 0.5);
 
-            for (font_id, glyphs) in row.runs() {
+            for (font_id, mut glyphs) in row.runs() {
                 let max_glyph_size = glyph_metrics.size(font_id, layout, window);
-                for glyph in glyphs {
+                while let Some(glyph) = glyphs.first() {
                     let glyph_origin = point(row_x + (glyph.position.x - row_start), row_y);
 
                     if !active.contains(&glyph.index) {
@@ -683,30 +683,42 @@ fn paint_line(
                         }
                     }
 
-                    let max_glyph_bounds = Bounds {
-                        origin: glyph_origin,
-                        size: max_glyph_size,
-                    };
+                    let count = glyphs[1..]
+                        .iter()
+                        .position(|g| !active.contains(&g.index))
+                        .map_or(glyphs.len(), |i| i + 1);
+                    let (span, rest) = glyphs.split_at(count);
+                    glyphs = rest;
+                    let run = window.prepare_glyph_run(
+                        &mut glyph_state,
+                        font_id,
+                        layout.font_size,
+                        color,
+                    );
+                    for glyph in span {
+                        let glyph_origin = point(row_x + (glyph.position.x - row_start), row_y);
+                        let max_glyph_bounds = Bounds {
+                            origin: glyph_origin,
+                            size: max_glyph_size,
+                        };
 
-                    if max_glyph_bounds.intersects(&content_mask.bounds) {
-                        let vertical_offset = point(px(0.0), glyph.position.y);
-                        if glyph.is_emoji {
-                            window.paint_emoji_with_state(
-                                &glyph_state,
-                                glyph_origin + baseline_offset + vertical_offset,
-                                font_id,
-                                glyph.id,
-                                layout.font_size,
-                            )?;
-                        } else {
-                            window.paint_glyph_with_state(
-                                &mut glyph_state,
-                                glyph_origin + baseline_offset + vertical_offset,
-                                font_id,
-                                glyph.id,
-                                layout.font_size,
-                                color,
-                            )?;
+                        if max_glyph_bounds.intersects(&content_mask.bounds) {
+                            let vertical_offset = point(px(0.0), glyph.position.y);
+                            if glyph.is_emoji {
+                                window.paint_emoji_with_state(
+                                    &glyph_state,
+                                    glyph_origin + baseline_offset + vertical_offset,
+                                    font_id,
+                                    glyph.id,
+                                    layout.font_size,
+                                )?;
+                            } else {
+                                window.paint_glyph_with_state(
+                                    &run,
+                                    glyph_origin + baseline_offset + vertical_offset,
+                                    glyph.id,
+                                )?;
+                            }
                         }
                     }
                 }
