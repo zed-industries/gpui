@@ -39,7 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
-- gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle.
+- gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `TouchEvent` has a new `timestamp: Option<Instant>` field, the time the platform sampled the touch, and `gpui` re-exports `Instant`. Fling velocity is estimated from it when set. Code that builds a `TouchEvent` should set `timestamp`, or `None` to keep using dispatch time. ([#366](https://github.com/zed-industries/gpui/pull/366))
 - gpui: `Underline` replaces its `pad` field with `wave_thickness`, the underline's thickness in device pixels before rounding, which sets the period and amplitude of a wavy underline. Code that builds `Underline` primitives directly should set it to the logical thickness times the scale factor. ([#435](https://github.com/zed-industries/gpui/pull/435))
 - gpui: `FontFeatures` holds parsed `FontFeatureTag`s instead of strings, and its field is private. Build it with `FontFeatures::new([(tag, value)])`, parsing each tag with `"calt".parse::<FontFeatureTag>()` or `FontFeatureTag::expect_valid(*b"calt")`. `tag_value_list` returns `&[(FontFeatureTag, u32)]`; `FontFeatureTag` implements `AsRef<str>` and `Display`. A tag other than four ASCII letters or digits used to fail font loading on Linux and the web and pass unchecked on macOS and Windows. ([#430](https://github.com/zed-industries/gpui/pull/430))
@@ -53,10 +53,10 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`.
-- gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`.
-- gpui_scheduler: `LocalExecutor::for_session` routes local tasks through an existing scheduler session without a custom dispatch callback.
-- gpui: `ForegroundExecutor::background_executor()` creates a background executor sharing the foreground executor's scheduler. GPUI's built-in platforms now use one scheduler for both executors.
+- gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui_scheduler: `LocalExecutor::for_session` routes local tasks through an existing scheduler session without a custom dispatch callback. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui: `ForegroundExecutor::background_executor()` creates a background executor sharing the foreground executor's scheduler. GPUI's built-in platforms now use one scheduler for both executors. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: Add `FontFaceInfo`, which a platform text system builds from a face's OpenType tables, given the `ColorGlyphSupport` of its rasterizer, to tell which glyphs to shape as emoji and which `FallbackFontClass` the face reports missing glyphs with. The macOS, Windows, Linux and web text systems all use it. `FallbackFontClass` now implements `Default`. ([#430](https://github.com/zed-industries/gpui/pull/430))
 - gpui: `gpui::queue` and its `PriorityQueueSender` and `PriorityQueueReceiver` re-exports are available on every target. They were limited to Windows, Linux, FreeBSD and the web unless the `test-support` or `bench-support` feature was on. ([#398](https://github.com/zed-industries/gpui/pull/398))
 - gpui: Add `MissingGlyph::for_text_indices`, which turns the text indices of glyphs that exhausted font fallback into one report per grapheme cluster, for platform text systems that implement `set_missing_glyph_sink`. ([#385](https://github.com/zed-industries/gpui/pull/385))
@@ -68,10 +68,10 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
-- gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline.
-- gpui: `App` derives its background executor from `Platform::foreground_executor()` and no longer calls `Platform::background_executor()`. Backend authors can remove the deprecated override. Callers can use `platform.foreground_executor().background_executor()` instead.
-- gpui: Use `foreground.background_executor()` instead of `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()` instead of `foreground.scheduler_executor().dedicated()`. The old methods are deprecated.
-- gpui_scheduler: `BackgroundExecutor::spawn_with_priority` now runs `Priority::RealtimeAudio` tasks on a dedicated realtime thread, matching GPUI.
+- gpui_scheduler: Zero-duration timers on `BackgroundExecutor` and `LocalExecutor` are immediately ready without registering a deadline. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui: `App` derives its background executor from `Platform::foreground_executor()` and no longer calls `Platform::background_executor()`. Backend authors can remove the deprecated override. Callers can use `platform.foreground_executor().background_executor()` instead. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui: Use `foreground.background_executor()` instead of `BackgroundExecutor::new(dispatcher)` to share the foreground scheduler. For dedicated work use `foreground.background_executor().dedicated()` instead of `foreground.scheduler_executor().dedicated()`. The old methods are deprecated. ([#475](https://github.com/zed-industries/gpui/pull/475))
+- gpui_scheduler: `BackgroundExecutor::spawn_with_priority` now runs `Priority::RealtimeAudio` tasks on a dedicated realtime thread, matching GPUI. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_renderer_wgpu: On Linux, a window's first GPU context is tried on a Vulkan-only `wgpu` instance before the `VULKAN | GL` one, and kept when it picks a hardware GPU the full selection would also pick: the GL backend's EGL and Mesa software stack are no longer loaded on machines with a hardware Vulkan GPU. Without one, or with `GPUI_DEVICE_ID` set, selection is as before. ([#452](https://github.com/zed-industries/gpui/pull/452))
 - gpui_platform_windows: Glyphs are shaped as emoji when the font's `COLR` table has version 0 layers for them, the only color glyphs DirectWrite is asked to draw. Glyphs with only `CBDT`, `sbix`, `SVG` or PNG images are drawn as text in the text color instead of as a black mask. Layout no longer calls `TranslateColorGlyphRun` for every glyph of a color font. ([#430](https://github.com/zed-industries/gpui/pull/430))
 - gpui_platform_macos, gpui_platform_windows: `App::on_missing_glyphs` reports a font as monospace when its `post` table sets `isFixedPitch`, as on Linux and the web, instead of asking Core Text or DirectWrite. ([#430](https://github.com/zed-industries/gpui/pull/430))
