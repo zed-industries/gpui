@@ -243,7 +243,7 @@ impl Variants {
 type BuildScene = Box<dyn Fn(&Palette, &mut Window, &mut App) -> AnyView>;
 
 /// Brings a scene's window into the state one frame shows, such as hovering a button.
-pub type PrepareFrame = fn(&mut FrameContext) -> Result<()>;
+type PrepareFrame = fn(&mut FrameContext) -> Result<()>;
 
 /// A scene of the catalog.
 pub struct SceneSpec {
