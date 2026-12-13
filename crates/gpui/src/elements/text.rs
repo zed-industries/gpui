@@ -755,10 +755,8 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
         };
-        let len = text.len();
-
         // Text that fails to shape is measured as empty.
-        let (lines, len) = window
+        let lines = window
             .text_system()
             .shape_text(
                 text,
@@ -768,11 +766,12 @@ impl TextMeasure {
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
             )
             .log_err()
-            .map(|lines| (lines, len))
             .unwrap_or_default();
 
         let mut size: Size<Pixels> = Size::default();
+        let mut len = lines.len().saturating_sub(1);
         for line in &lines {
+            len += line.len();
             let line_size = line.size(line_height);
             size.height += line_size.height;
             size.width = size.width.max(line_size.width).ceil();
@@ -1414,6 +1413,30 @@ mod tests {
                 Err(0),
                 "{align:?}"
             );
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_excludes_lines_past_the_clamp(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        for (ellipsis, expected) in [(false, "α\nβ"), (true, "α\nβ…")] {
+            let text = StyledText::new("α\nβ\nγ");
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(160.), px(100.)), |_, _| {
+                let container = div().w_full().line_clamp(2);
+                let container = if ellipsis {
+                    container.text_ellipsis()
+                } else {
+                    container
+                };
+                container.child(text)
+            });
+            assert_eq!(layout.text(), expected);
+            assert_eq!(layout.len(), expected.len());
+            assert_eq!(layout.line_layouts().len(), 2);
+            assert!(layout.position_for_index(expected.len() + 1).is_none());
+            let bottom = layout.bounds().origin + point(px(1.), layout.line_height() * 2.);
+            assert_eq!(layout.index_for_position(bottom), Err(expected.len()));
         }
     }
 
