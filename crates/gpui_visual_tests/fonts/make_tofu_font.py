@@ -4,7 +4,8 @@
 Scenes list it as their last fallback font, after the bundled script fonts, so a
 character no bundled font covers shows as this box instead of falling back to
 whatever fonts the machine has installed. A format 13 `cmap` subtable maps every
-code point to the one glyph, which keeps the font a few hundred bytes.
+code point to the one glyph, which keeps the font small. Core Text needs a
+PostScript name.
 
 Run from this directory: `python3 make_tofu_font.py`. Needs fontTools.
 """
@@ -63,7 +64,16 @@ def main():
     builder.setupGlyf({".notdef": empty(), "tofu": tofu()})
     builder.setupHorizontalMetrics({".notdef": (ADVANCE, 0), "tofu": (ADVANCE, LEFT)})
     builder.setupHorizontalHeader(ascent=800, descent=-200)
-    builder.setupNameTable({"familyName": FAMILY, "styleName": "Regular"})
+    builder.setupNameTable(
+        {
+            "familyName": FAMILY,
+            "styleName": "Regular",
+            "uniqueFontIdentifier": f"{FAMILY}-Regular",
+            "fullName": f"{FAMILY} Regular",
+            "version": "Version 1.000",
+            "psName": f"{FAMILY}-Regular",
+        }
+    )
     builder.setupOS2(
         sTypoAscender=800,
         sTypoDescender=-200,
