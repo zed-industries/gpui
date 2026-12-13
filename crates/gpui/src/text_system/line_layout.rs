@@ -985,6 +985,8 @@ struct LineLayoutCacheState {
 struct FrameCache {
     lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
     wrapped_lines: FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
+    /// Records uses, not just insertions: a cached view can replay a range that
+    /// doesn't include the first request for a layout.
     used_lines: Vec<Arc<CacheKey>>,
     used_wrapped_lines: Vec<Arc<CacheKey>>,
 }
@@ -1110,20 +1112,20 @@ impl LineLayoutCache {
             force_width: None,
         } as &dyn AsCacheKeyRef;
 
-        let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.wrapped_lines.get(key) {
+        let mut state = self.state.borrow_mut();
+        let LineLayoutCacheState {
+            previous_frame,
+            current_frame,
+        } = &mut *state;
+        if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
+            current_frame.used_wrapped_lines.push(key.clone());
             return layout.clone();
         }
-        drop(state);
-
-        let mut state = self.state.borrow_mut();
-        let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
-        if let Some((key, layout)) = previous_frame_entry {
-            state
-                .current_frame
+        if let Some((key, layout)) = previous_frame.wrapped_lines.remove_entry(key) {
+            current_frame
                 .wrapped_lines
                 .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
+            current_frame.used_wrapped_lines.push(key);
             layout
         } else {
             drop(state);
@@ -1185,17 +1187,15 @@ impl LineLayoutCache {
             force_width,
         } as &dyn AsCacheKeyRef;
 
-        let state = self.state.borrow();
-        if let Some(layout) = state.current_frame.lines.get(key) {
-            return layout.clone();
-        }
-        drop(state);
-
         let mut state = self.state.borrow_mut();
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
         } = &mut *state;
+        if let Some((key, layout)) = current_frame.lines.get_key_value(key) {
+            current_frame.used_lines.push(key.clone());
+            return layout.clone();
+        }
         if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
             current_frame.lines.insert(key.clone(), layout.clone());
             current_frame.used_lines.push(key);
@@ -1389,6 +1389,42 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_layouts_first_requested_outside_the_range() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 8,
+            ..Default::default()
+        }];
+        let shape = || {
+            let line = system.layout_line("abcdefgh", px(14.), &runs, Some(px(6.)));
+            let wrapped = system
+                .shape_text("abcdefgh".into(), px(14.), &runs, Some(px(24.)), None)
+                .unwrap()
+                .remove(0);
+            (Arc::downgrade(&line), Arc::downgrade(&wrapped.layout))
+        };
+        for retry in [false, true] {
+            let checkpoint = system.layout_index();
+            shape();
+            if retry {
+                system.truncate_layouts(checkpoint);
+            }
+            let start = system.layout_index();
+            let (line, wrapped) = shape();
+            let end = system.layout_index();
+            system.finish_frame();
+            system.reuse_layouts(start..end);
+            system.finish_frame();
+            assert!(line.upgrade().is_some());
+            assert!(wrapped.upgrade().is_some());
+            system.finish_frame();
+            assert!(line.upgrade().is_none());
+            assert!(wrapped.upgrade().is_none());
+        }
+    }
+
+    #[test]
     fn layouts_held_outside_the_cache_outlive_frames_that_dont_use_them() {
         let text_system =
             WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
@@ -1413,6 +1449,105 @@ mod tests {
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
         assert!(dropped.upgrade().is_none());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FrameAction {
+        Draw,
+        Hold,
+        Release,
+        Replay,
+        AddFonts,
+    }
+
+    proptest! {
+        #[test]
+        fn frame_cache_matches_fresh_layouts(
+            frames in prop::collection::vec(prop::collection::vec((
+                prop::sample::select(vec![FrameAction::Draw, FrameAction::Hold, FrameAction::Release,
+                    FrameAction::Replay, FrameAction::AddFonts]),
+                0usize..4,
+            ), 1..6), 3..9),
+        ) {
+            let fonts = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+            let system = WindowTextSystem::new(fonts.clone());
+            let requests = [
+                ("abcd efgh", 14., None, None),
+                ("abcd efgh", 14., Some(px(26.)), None),
+                ("abcd efgh", 14., Some(px(26.)), Some(1)),
+                ("🙂 efgh", 18., Some(px(26.)), None),
+            ];
+            let shape = |system: &WindowTextSystem, slot: usize| {
+                let (text, size, width, clamp) = requests[slot];
+                let runs = [TextRun { len: text.len(), ..Default::default() }];
+                system.shape_text(text.into(), px(size), &runs, width, clamp)
+                    .unwrap().remove(0).layout
+            };
+            let mut held = vec![None; requests.len()];
+            let mut identities = vec![std::sync::Weak::new(); requests.len()];
+            let mut previous = vec![None; requests.len()];
+            for frame in frames {
+                let mut current = vec![None; requests.len()];
+                for (action, slot) in frame {
+                    let start = system.layout_index();
+                    match action {
+                        FrameAction::Draw | FrameAction::Hold => {
+                            let line = shape(&system, slot);
+                            let cold = shape(&WindowTextSystem::new(fonts.clone()), slot);
+                            prop_assert_eq!(line.wrap_width, cold.wrap_width);
+                            prop_assert_eq!(line.wrap_boundaries(), cold.wrap_boundaries());
+                            prop_assert_eq!(line.size(px(20.)), cold.size(px(20.)));
+                            for (i, _) in requests[slot].0.char_indices() {
+                                prop_assert_eq!(line.position_for_index(i, px(20.)), cold.position_for_index(i, px(20.)));
+                            }
+                            if let Some(existing) = identities[slot].upgrade() {
+                                prop_assert!(Arc::ptr_eq(&existing, &line));
+                            } else if let Some(stale) = &held[slot] {
+                                prop_assert!(!Arc::ptr_eq(stale, &line));
+                                prop_assert!(!Arc::ptr_eq(&stale.unwrapped_layout, &line.unwrapped_layout));
+                            }
+                            let (text, size, _, _) = requests[slot];
+                            for (&(other_text, other_size, _, _), weak) in requests.iter().zip(&identities) {
+                                if text == other_text && size == other_size && let Some(other) = weak.upgrade() {
+                                    prop_assert!(Arc::ptr_eq(&other.unwrapped_layout, &line.unwrapped_layout));
+                                }
+                            }
+                            identities[slot] = Arc::downgrade(&line);
+                            if matches!(action, FrameAction::Hold) {
+                                held[slot] = Some(line);
+                            }
+                        }
+                        FrameAction::Replay => {
+                            let Some(range) = previous[slot].clone() else { continue };
+                            system.reuse_layouts(range);
+                        }
+                        FrameAction::Release => {
+                            held[slot] = None;
+                            continue;
+                        }
+                        FrameAction::AddFonts => {
+                            fonts.add_fonts(Vec::new()).unwrap();
+                            for range in previous.iter().flatten() {
+                                system.reuse_layouts(range.clone());
+                            }
+                            let reset = system.layout_index();
+                            prop_assert_eq!((reset.lines_index, reset.wrapped_lines_index), (0, 0));
+                            identities.fill(std::sync::Weak::new());
+                            previous.fill(None);
+                            current.fill(None);
+                            continue;
+                        }
+                    }
+                    current[slot] = Some(start..system.layout_index());
+                }
+                system.finish_frame();
+                for (i, weak) in identities.iter().enumerate() {
+                    let retained = held[i].as_ref().is_some_and(|line| weak.ptr_eq(&Arc::downgrade(line)));
+                    prop_assert_eq!(weak.upgrade().is_some(), current[i].is_some() || retained, "slot {}", i);
+                }
+                previous = current;
+            }
+        }
     }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
