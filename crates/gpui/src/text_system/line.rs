@@ -581,12 +581,12 @@ fn paint_line(
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let align_width = align_width.unwrap_or(layout.width);
-        let mut row_y = origin.y;
         let mut glyph_state = window.glyph_paint_state();
         let mut glyph_metrics = GlyphMetrics::default();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
-        for row in rows {
+        for (ix, row) in rows.enumerate() {
+            let row_y = origin.y + line_height * ix;
             let mut active = 0..0;
             let mut color = black();
             let mut current_underline: Option<(Pixels, UnderlineStyle, Range<usize>)> = None;
@@ -712,7 +712,6 @@ fn paint_line(
                 }
             }
 
-            row_y += line_height;
             if current_underline.is_none() && current_strikethrough.is_none() {
                 continue;
             }
@@ -770,16 +769,9 @@ fn is_outside_content_mask(
     if below_mask {
         return true;
     }
-    let mut last_row_y = origin.y;
-    // Add `line_height` once per wrap, as paint_line does, rather than multiplying by the wrap
-    // count: in f32 the two can differ by a few ULPs, and the cull decision has to match the
-    // per-glyph check exactly, even for a glyph that only touches the mask's edge. The loop also
-    // stops at the first row that reaches the mask.
-    for _ in 1..row_count {
-        last_row_y += line_height;
-        if last_row_y >= mask.top() {
-            return false;
-        }
+    let last_row_y = origin.y + line_height * (row_count - 1);
+    if last_row_y >= mask.top() {
+        return false;
     }
     layout.runs.iter().all(|run| {
         last_row_y
@@ -838,9 +830,9 @@ fn paint_line_background(
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
         let align_width = align_width.unwrap_or(layout.width);
-        let mut row_y = origin.y;
         let mut glyph_metrics = GlyphMetrics::default();
-        for row in VisualRow::rows(layout, wrap_boundaries) {
+        for (ix, row) in VisualRow::rows(layout, wrap_boundaries).enumerate() {
+            let row_y = origin.y + line_height * ix;
             let mut active = 0..0;
             let mut current_background: Option<(Pixels, Hsla)> = None;
             let row_x = row.origin_x(origin.x, align, align_width);
@@ -894,7 +886,6 @@ fn paint_line_background(
                     background_color,
                 ));
             }
-            row_y += line_height;
         }
 
         Ok(())
@@ -1251,6 +1242,50 @@ mod tests {
                 );
                 assert_underline_primitives_eq(&window.next_frame.scene.underlines, &original);
             }
+        });
+    }
+
+    #[gpui::test]
+    fn wrapped_paint_uses_fractional_row_origins(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, _| {
+            let line = underline_test_line(
+                "abcdefghijkl",
+                &[DecorationRun {
+                    len: 12,
+                    color: black(),
+                    background_color: None,
+                    underline: Some(UnderlineStyle::default()),
+                    strikethrough: None,
+                }],
+                false,
+                window,
+            );
+            let wraps: Vec<_> = (1..12)
+                .map(|glyph_ix| WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix,
+                })
+                .collect();
+            let origin = point(px(0.), px(10.25));
+            let height = px(10.3);
+            let offset = underline_y_offset(height, line.ascent, line.descent);
+            let mut observed = Vec::new();
+            paint_line(
+                origin,
+                &line.layout,
+                height,
+                TextAlign::Left,
+                None,
+                &line.decoration_runs,
+                &wraps,
+                window,
+                &mut |_, pos, _, _, _| observed.push(pos.y),
+            )
+            .unwrap();
+            let expected: Vec<_> = (0usize..12)
+                .map(|i| origin.y + height * i + offset)
+                .collect();
+            assert_eq!(observed, expected);
         });
     }
 
@@ -2109,6 +2144,49 @@ mod tests {
                 }
                 assert_eq!(total_width, line.width());
                 assert_eq!(text, line.text.as_ref());
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn cursor_matches_compacted_source_spans(
+            clusters in proptest::collection::vec((0u8..16, 1u8..16, 1usize..4), 1..20),
+            cuts in proptest::collection::vec(proptest::prelude::any::<proptest::sample::Index>(), 2..7),
+        ) {
+            let text = "é".repeat(clusters.len());
+            let mut order: Vec<_> = (0..clusters.len()).collect();
+            order.sort_by_key(|&i| clusters[i].0);
+            let mut x = 0.;
+            let mut glyphs = Vec::new();
+            for &i in &order {
+                let (_, advance, count) = clusters[i];
+                glyphs.extend(std::iter::repeat_n((2 * i, x), count));
+                x += f32::from(advance);
+            }
+            let line = make_shaped_line(&text, &glyphs, x, &[]);
+            let mut cursor = line.cursor();
+            let mut ends: Vec<_> = cuts.iter().map(|cut| cut.index(clusters.len() + 1)).collect();
+            ends.sort_unstable();
+            ends.push(clusters.len());
+            let mut start = 0;
+            for end in ends {
+                let piece = cursor.take_until(2 * end);
+                let mut expected = Vec::new();
+                let mut width = Pixels::ZERO;
+                for &i in &order {
+                    if (start..end).contains(&i) {
+                        let (_, advance, count) = clusters[i];
+                        expected.extend(std::iter::repeat_n((2 * (i - start), width), count));
+                        width += px(f32::from(advance));
+                    }
+                }
+                let actual: Vec<_> = piece.runs.iter().flat_map(|run| &run.glyphs)
+                    .map(|glyph| (glyph.index, glyph.position.x)).collect();
+                proptest::prop_assert_eq!(piece.text.as_ref(), &text[2 * start..2 * end]);
+                proptest::prop_assert_eq!(piece.width(), width);
+                proptest::prop_assert_eq!(actual, expected);
+                start = end;
             }
         }
     }

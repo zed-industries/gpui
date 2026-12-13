@@ -943,7 +943,8 @@ impl TextLayout {
             if position.y < line_bottom {
                 return line
                     .placed(line_height, align, bounds.size.width)
-                    .index_for_position(position - line_origin)
+                    .at(line_origin)
+                    .index_for_position(position)
                     .map(|index| line_start_ix + index)
                     .map_err(|index| line_start_ix + index);
             }
@@ -980,8 +981,8 @@ impl TextLayout {
                 let ix_within_line = index - line_start_ix;
                 return line
                     .placed(line_height, align, bounds.size.width)
-                    .position_for_index(ix_within_line, WrapAffinity::Upstream)
-                    .map(|position| line_origin + position);
+                    .at(line_origin)
+                    .position_for_index(ix_within_line, WrapAffinity::Upstream);
             }
         }
 
