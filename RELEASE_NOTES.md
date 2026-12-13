@@ -86,6 +86,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: A uniform list's underlying `ScrollHandle` now reports the row count, row bounds and visible indices, and can scroll to rows outside the viewport without laying them all out.
+- gpui: `UniformListScrollHandle::scroll_to_bottom` now scrolls vertically flipped lists to the bottom without overflowing the item index.
+- gpui: Uniform lists now reserve the requested number of rows below the target when scrolling with `ScrollStrategy::Bottom` and an offset, including when the target is already visible in that margin.
 - gpui_platform_apple: Adding, loading or falling back to a font without a full name or PostScript name no longer panics. A face without a family or PostScript name is skipped with a warning. ([#468](https://github.com/zed-industries/gpui/pull/468))
 - gpui_renderer_wgpu: Shape characters with a listed fallback font that has no Latin glyphs, such as a Noto Arabic, Hebrew or Devanagari font, on Linux and the web. Such fonts were left out of the fallback list, so their characters went to whatever font cosmic-text picked, or to a later fallback font that covers them. ([#471](https://github.com/zed-industries/gpui/pull/471))
 - gpui_renderer_wgpu: Load and fall back to fonts whose only Unicode `cmap` subtable is format 13, such as last-resort fonts that draw every character with one glyph, on Linux and the web. Such a font was skipped as having no glyph for `m`, and characters it covered went to a system font. ([#469](https://github.com/zed-industries/gpui/pull/469))
