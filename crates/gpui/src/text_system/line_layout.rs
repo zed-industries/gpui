@@ -1,7 +1,7 @@
 use crate::{
     FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
@@ -15,6 +15,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::LineWrapper;
 
@@ -441,21 +442,31 @@ impl LineLayout {
             glyph_ix: 0,
         };
         let mut last_boundary_x = px(0.);
-        // Shaping can combine characters across a line break opportunity, so we ignore those
-        // break opportunities that would separate them.
         let WrapScratch {
-            glyph_indices,
+            cluster_starts,
             break_indices,
         } = scratch;
-        glyph_indices.clear();
-        glyph_indices.extend(
-            self.runs
-                .iter()
-                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
-        );
+        cluster_starts.clear();
+        cluster_starts.resize(text.len(), text.len());
+        for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
+            cluster_starts[glyph.index] = glyph.index;
+        }
+        if !text.is_ascii() {
+            let mut start = 0;
+            for (index, grapheme) in text.grapheme_indices(true) {
+                if cluster_starts[index] == index {
+                    start = index;
+                }
+                for (offset, _) in grapheme.char_indices().skip(1) {
+                    cluster_starts[index + offset] = start;
+                }
+            }
+        }
         break_indices.clear();
-        break_indices
-            .extend(LineWrapper::break_indices(text).filter(|index| glyph_indices.contains(index)));
+        break_indices.extend(
+            LineWrapper::break_indices(text).filter(|&i| cluster_starts.get(i) == Some(&i)),
+        );
+        let cluster_starts = cluster_starts.as_slice();
         let mut glyphs = self
             .runs
             .iter()
@@ -464,7 +475,7 @@ impl LineLayout {
                 run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
                     (
                         WrapBoundary { run_ix, glyph_ix },
-                        glyph.index,
+                        cluster_starts[glyph.index],
                         glyph.position.x,
                     )
                 })
@@ -971,7 +982,8 @@ pub(super) struct LineLayoutCache {
 
 #[derive(Default)]
 struct WrapScratch {
-    glyph_indices: FxHashSet<usize>,
+    /// Maps each glyph's byte index to the last boundary shared by shaping and grapheme segmentation.
+    cluster_starts: Vec<usize>,
     break_indices: Vec<usize>,
 }
 
@@ -1976,6 +1988,103 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(placed.position_for_index(text.len() + 1, WrapAffinity::Upstream), None);
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_wrapping_preserves_overlapping_clusters() {
+        let text = "fi\u{301}x";
+        for indices in [[0, 2, 4], [4, 2, 0]] {
+            let layout = wrap_fixture(text, &indices, 1., None);
+            assert_eq!(layout.source_breaks().collect_vec(), [4]);
+            assert_eq!(layout.row_count(), 2);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn unicode_carets_match_cluster_starts(
+            clusters in prop::collection::vec((
+                prop::sample::select(vec!["v\u{304}", "ffi", "👍🏽", "א\u{5b0}"]),
+                1u8..=12, -6i8..=6, any::<bool>(),
+            ), 1..16),
+        ) {
+            let mut text = String::new();
+            let mut line = LineLayout::default();
+            let mut stops = Vec::new();
+            let mut x = 0i32;
+            for (cluster, advance, offset, split) in clusters {
+                let index = text.len();
+                text.push_str(cluster);
+                stops.push((x, index));
+                let mut glyphs = ShapedGlyphs::default();
+                glyphs.push(glyph_at(x as f32, index));
+                if split {
+                    line.runs.push(ShapedRun { font_id: FontId(0), glyphs });
+                    glyphs = ShapedGlyphs::default();
+                }
+                glyphs.push(glyph_at(x as f32 + f32::from(offset), index));
+                line.runs.push(ShapedRun { font_id: FontId(1), glyphs });
+                x += i32::from(advance);
+            }
+            line.len = text.len();
+            line.width = px(x as f32);
+            stops.push((x, text.len()));
+            for half_pixel in 0..=2 * x {
+                let (_, expected) = stops.iter().min_by_key(|(start, _)| (2 * start - half_pixel).abs()).unwrap();
+                let query = px(half_pixel as f32 / 2.);
+                prop_assert_eq!(line.closest_index_for_x(query), *expected, "x={:?}", query);
+            }
+        }
+
+        #[test]
+        fn unicode_wrapping_matches_indivisible_spans(
+            spans in prop::collection::vec((
+                prop::sample::select(vec!["a", "ffi", "é", "v\u{304}", "س\u{64e}", "🇯🇵", "👍🏽", "👩‍💻", "1\u{fe0f}\u{20e3}", "か\u{3099}"]),
+                any::<bool>(), any::<bool>(), 1u8..=12,
+            ), 1..16),
+        ) {
+            let mut text = String::new();
+            let mut groups = Vec::new();
+            for &(span, ligate, reverse, advance) in &spans {
+                let mut indices = span.char_indices().map(|(i, _)| text.len() + i).collect_vec();
+                if ligate || span == "ffi" {
+                    indices.truncate(1);
+                }
+                if reverse {
+                    indices.reverse();
+                }
+                groups.push((text.len(), indices, f32::from(advance)));
+                text.push_str(span);
+            }
+            let breaks = groups.iter().skip(1).map(|(start, _, _)| *start).collect_vec();
+            let mut scratch = WrapScratch::default();
+            for reverse in [false, true] {
+                if reverse { groups.reverse(); }
+                let mut line = LineLayout { len: text.len(), ..Default::default() };
+                for (_, indices, advance) in &groups {
+                    for (i, &index) in indices.iter().enumerate() {
+                        let x = line.width.0 + *advance * i as f32 / indices.len() as f32;
+                        line.runs.push(ShapedRun {
+                            font_id: FontId(i),
+                            glyphs: ShapedGlyphs::from_vec(vec![glyph_at(x, index)]),
+                        });
+                    }
+                    line.width += px(*advance);
+                }
+                let layout = WrappedLineLayout {
+                    wrap_boundaries: line.compute_wrap_boundaries(&text, Pixels::ZERO, None, &mut scratch),
+                    unwrapped_layout: Arc::new(line),
+                    wrap_width: Some(Pixels::ZERO),
+                };
+                prop_assert_eq!(layout.source_breaks().collect_vec(), &breaks[..]);
+                prop_assert_eq!(layout.row_count(), groups.len());
+                for (row, (_, indices, advance)) in layout.rows().zip(&groups) {
+                    let actual = row.runs().flat_map(|(_, glyphs)| glyphs).map(|g| g.index).collect_vec();
+                    prop_assert_eq!(actual, &indices[..]);
+                    prop_assert_eq!(row.width(), px(*advance));
+                }
             }
         }
     }

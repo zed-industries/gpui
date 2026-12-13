@@ -694,6 +694,98 @@ fn byte_order_marks_shape_no_glyphs() -> Result<()> {
 }
 
 #[test]
+fn unicode_shaping_preserves_byte_offsets_and_graphemes() -> Result<()> {
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+    for cluster in [
+        "é",
+        "v\u{304}",
+        "e\u{301}\u{323}",
+        "か\u{3099}",
+        "א\u{5b0}",
+        "س\u{64e}",
+        "\u{200b}",
+        "\u{ad}",
+        "\u{a0}",
+        "𐐀",
+        "👍🏽",
+        "🇯🇵",
+        "👩\u{200d}💻",
+        "1\u{fe0f}\u{20e3}",
+    ] {
+        let text = format!("x{cluster}y");
+        let suffix = text.len() - 1;
+        for split in [false, true] {
+            let runs = if split {
+                text.chars()
+                    .enumerate()
+                    .map(|(i, ch)| TextRun {
+                        len: ch.len_utf8(),
+                        font: font(if i % 2 == 0 { "IBM Plex Sans" } else { "Lilex" }),
+                        ..Default::default()
+                    })
+                    .collect()
+            } else {
+                vec![TextRun {
+                    len: text.len(),
+                    font: font("IBM Plex Sans"),
+                    ..Default::default()
+                }]
+            };
+            let lines =
+                system.shape_text(text.clone().into(), px(16.), &runs, Some(px(1.)), None)?;
+            let [line] = lines.as_slice() else {
+                panic!("expected one hard line for {text:?}")
+            };
+            assert_eq!(line.len(), text.len());
+            assert!(line.row_count() >= 2, "{text:?}, split={split}");
+            let layout = &line.unwrapped_layout;
+            let mut cluster_row = None;
+            let mut offsets = Vec::new();
+            for (row_ix, row) in line.rows().enumerate() {
+                for (font_id, glyphs) in row.runs() {
+                    for glyph in glyphs {
+                        let index = glyph.index;
+                        assert!(
+                            index < text.len() && text.is_char_boundary(index),
+                            "{text:?}: {glyph:?}"
+                        );
+                        assert!(
+                            f32::from(glyph.position.x).is_finite()
+                                && f32::from(glyph.position.y).is_finite()
+                        );
+                        if !offsets.contains(&index) {
+                            assert_eq!(layout.x_for_index(index), glyph.position.x, "{text:?}");
+                            assert_eq!(layout.font_id_for_index(index), Some(font_id), "{text:?}");
+                        }
+                        offsets.push(index);
+                        if (1..suffix).contains(&index) {
+                            assert_eq!(
+                                *cluster_row.get_or_insert(row_ix),
+                                row_ix,
+                                "{text:?}, split={split}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                offsets.contains(&0) && offsets.contains(&suffix),
+                "{text:?}: {offsets:?}"
+            );
+            for index in line.source_breaks() {
+                assert!(
+                    index == 1 || index == suffix,
+                    "{text:?}: break at byte {index}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn glyph_indices_stay_within_text_across_font_runs() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
