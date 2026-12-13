@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -246,86 +248,108 @@ pub struct ShapedGlyph {
 }
 
 impl LineLayout {
+    fn glyph_for_index(&self, index: usize) -> Option<WrapBoundary> {
+        let mut best = None;
+        let mut best_index = usize::MAX;
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            let glyphs = &run.glyphs;
+            let glyph_ix = match glyphs.order {
+                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
+                    glyphs.partition_point(|g| g.index < index)
+                }
+                GlyphIndexOrder::Descending => {
+                    let Some(last) = glyphs.partition_point(|g| g.index >= index).checked_sub(1)
+                    else {
+                        continue;
+                    };
+                    glyphs.partition_point(|g| g.index > glyphs[last].index)
+                }
+                GlyphIndexOrder::Unordered => {
+                    let Some((ix, _)) = glyphs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.index >= index)
+                        .min_by_key(|(_, g)| g.index)
+                    else {
+                        continue;
+                    };
+                    ix
+                }
+            };
+            let Some(glyph) = glyphs.get(glyph_ix) else {
+                continue;
+            };
+            if glyph.index < best_index {
+                best = Some(WrapBoundary { run_ix, glyph_ix });
+                if glyph.index == index {
+                    break;
+                }
+                best_index = glyph.index;
+            }
+        }
+        best
+    }
+
+    fn glyph(&self, at: WrapBoundary) -> &ShapedGlyph {
+        &self.runs[at.run_ix].glyphs[at.glyph_ix]
+    }
+
+    pub(crate) fn is_byte_ordered(&self) -> bool {
+        let mut last = 0;
+        for run in &self.runs {
+            let Some(first) = run.glyphs.first() else {
+                continue;
+            };
+            if first.index < last
+                || matches!(
+                    run.glyphs.order,
+                    GlyphIndexOrder::Descending | GlyphIndexOrder::Unordered
+                )
+            {
+                return false;
+            }
+            last = run.glyphs.last().unwrap().index;
+        }
+        true
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
-        if x >= self.width {
-            None
-        } else {
-            for run in self.runs.iter().rev() {
-                for glyph in run.glyphs.iter().rev() {
-                    if glyph.position.x <= x {
-                        return Some(glyph.index);
-                    }
-                }
-            }
-            Some(0)
-        }
+        (x < self.width).then(|| VisualRow::unwrapped(self).index_for_x(x))
     }
 
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
-        let mut prev_index = 0;
-        let mut prev_x = px(0.);
-
-        for run in self.runs.iter() {
-            for glyph in run.glyphs.iter() {
-                if glyph.position.x >= x {
-                    if glyph.position.x - x < x - prev_x {
-                        return glyph.index;
-                    } else {
-                        return prev_index;
-                    }
-                }
-                prev_index = glyph.index;
-                prev_x = glyph.position.x;
-            }
-        }
-
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
-        }
-
-        self.len
+        VisualRow::unwrapped(self).closest_index_for_x(x)
     }
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index >= index {
-                    return glyph.position.x;
-                }
-            }
-        }
-        self.width
+        self.glyph_for_index(index)
+            .map_or(self.width, |at| self.glyph(at).position.x)
     }
 
     /// The corresponding Font at the given index
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if glyph.index >= index {
-                    return Some(run.font_id);
-                }
-            }
-        }
-        None
+        self.glyph_for_index(index)
+            .map(|at| self.runs[at.run_ix].font_id)
     }
 
     /// Split this layout at a byte index, returning `(prefix, suffix)`.
     ///
-    /// - `prefix` contains glyphs for bytes `[0, byte_index)` with original positions.
+    /// - `prefix` contains glyphs for bytes `[0, byte_index)`.
     ///   Its width equals the x-advance up to the split point.
     /// - `suffix` contains glyphs for bytes `[byte_index, len)` with positions
     ///   shifted left so the first glyph starts at x=0, and byte indices rebased to 0.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
-        let x_offset = self.x_for_index(byte_index);
+        let ordered = self.is_byte_ordered();
+        let x_offset = if ordered {
+            self.x_for_index(byte_index)
+        } else {
+            Pixels::ZERO
+        };
 
         // Partition glyph runs. A single run may contribute glyphs to both halves.
         let mut left_runs = Vec::new();
@@ -349,7 +373,7 @@ impl LineLayout {
             }
         }
 
-        let left = LineLayout {
+        let mut left = LineLayout {
             font_size: self.font_size,
             width: x_offset,
             ascent: self.ascent,
@@ -358,7 +382,7 @@ impl LineLayout {
             len: byte_index,
         };
 
-        let right = LineLayout {
+        let mut right = LineLayout {
             font_size: self.font_size,
             width: self.width - x_offset,
             ascent: self.ascent,
@@ -367,6 +391,37 @@ impl LineLayout {
             len: self.len - byte_index,
         };
 
+        if !ordered {
+            let mut prefix = left
+                .runs
+                .iter_mut()
+                .flat_map(|run| run.glyphs.positions_mut());
+            let mut suffix = right
+                .runs
+                .iter_mut()
+                .flat_map(|run| run.glyphs.positions_mut());
+            let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs).peekable();
+            let mut start = Pixels::ZERO;
+            right.width = Pixels::ZERO;
+            while let Some(glyph) = glyphs.next() {
+                let in_prefix = glyph.index < byte_index;
+                let (position, width) = if in_prefix {
+                    (prefix.next().unwrap(), &mut left.width)
+                } else {
+                    (suffix.next().unwrap(), &mut right.width)
+                };
+                position.x = *width + (glyph.position.x - start);
+                if glyphs
+                    .peek()
+                    .is_some_and(|g| (g.index < byte_index) == in_prefix)
+                {
+                    continue;
+                }
+                let end = glyphs.peek().map_or(self.width, |g| g.position.x);
+                *width += end - start;
+                start = end;
+            }
+        }
         (left, right)
     }
 
@@ -487,19 +542,185 @@ pub struct WrappedLineLayout {
 /// A boundary at which a line was wrapped
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WrapBoundary {
-    /// The index in the run just before the line was wrapped
+    /// The run containing the first glyph of the following row.
     pub run_ix: usize,
-    /// The index of the glyph just before the line was wrapped
+    /// The first glyph of the following row within that run.
     pub glyph_ix: usize,
 }
 
+/// Selects a caret position at a soft wrap in paint order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WrapAffinity {
+    /// Place the caret at the end of the preceding row.
+    #[default]
+    Upstream,
+    /// Place the caret at the start of the following row.
+    Downstream,
+}
+
+/// A visual row borrowing its glyphs from the original shaped line.
+#[derive(Clone, Copy, Debug)]
+pub struct VisualRow<'a> {
+    layout: &'a LineLayout,
+    start: Option<WrapBoundary>,
+    end: Option<WrapBoundary>,
+}
+
+impl<'a> VisualRow<'a> {
+    fn unwrapped(layout: &'a LineLayout) -> Self {
+        Self {
+            layout,
+            start: None,
+            end: None,
+        }
+    }
+
+    pub(crate) fn rows(
+        layout: &'a LineLayout,
+        boundaries: &'a [WrapBoundary],
+    ) -> impl ExactSizeIterator<Item = Self> {
+        (0..boundaries.len() + 1).map(move |i| Self {
+            layout,
+            start: i.checked_sub(1).map(|previous| boundaries[previous]),
+            end: boundaries.get(i).copied(),
+        })
+    }
+
+    /// Returns the nonempty run fragments in paint order, with unwrapped glyph positions.
+    pub fn runs(self) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph])> {
+        let first = self.start.map_or(0, |at| at.run_ix);
+        let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
+        (first..limit).filter_map(move |ix| {
+            let run = &self.layout.runs[ix];
+            let start = self
+                .start
+                .filter(|at| at.run_ix == ix)
+                .map_or(0, |at| at.glyph_ix);
+            let end = self
+                .end
+                .filter(|at| at.run_ix == ix)
+                .map_or(run.glyphs.len(), |at| at.glyph_ix);
+            (start < end).then(|| (run.font_id, &run.glyphs[start..end]))
+        })
+    }
+
+    /// Returns the row's horizontal offset in the unwrapped line.
+    pub fn start_x(self) -> Pixels {
+        self.start
+            .map_or(Pixels::ZERO, |at| self.layout.glyph(at).position.x)
+    }
+
+    fn end_index(self) -> usize {
+        self.end
+            .map_or(self.layout.len, |at| self.layout.glyph(at).index)
+    }
+
+    /// Returns the row's actual advance, independent of the wrapping constraint.
+    pub fn width(self) -> Pixels {
+        let end = self
+            .end
+            .map_or(self.layout.width, |at| self.layout.glyph(at).position.x);
+        (end.min(self.layout.width) - self.start_x()).max(Pixels::ZERO)
+    }
+
+    /// Places the row within the available horizontal space.
+    pub fn origin_x(self, origin: Pixels, align: TextAlign, available_width: Pixels) -> Pixels {
+        match align {
+            TextAlign::Left => origin,
+            TextAlign::Center => origin + (available_width - self.width()) / 2.,
+            TextAlign::Right => origin + (available_width - self.width()),
+        }
+    }
+
+    fn index_for_x(self, x: Pixels) -> usize {
+        let start = self.start_x();
+        self.runs()
+            .rev()
+            .flat_map(|(_, glyphs)| glyphs.iter().rev())
+            .find(|glyph| glyph.position.x - start <= x)
+            .map_or_else(
+                || self.start.map_or(0, |at| self.layout.glyph(at).index),
+                |glyph| glyph.index,
+            )
+    }
+
+    fn closest_index_for_x(self, x: Pixels) -> usize {
+        let start = self.start_x();
+        let mut stops = self
+            .runs()
+            .flat_map(|(_, glyphs)| glyphs)
+            .dedup_by(|a, b| a.index == b.index)
+            .map(|glyph| (glyph.position.x - start, glyph.index))
+            .chain([(self.width(), self.end_index())]);
+        let mut previous = stops.next().unwrap();
+        for stop in stops {
+            if stop.0 >= x {
+                return if stop.0 - x < x - previous.0 {
+                    stop.1
+                } else {
+                    previous.1
+                };
+            }
+            previous = stop;
+        }
+        previous.1
+    }
+}
+
 impl WrappedLineLayout {
+    /// Iterates visual rows, including one row for an empty line.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = VisualRow<'_>> {
+        VisualRow::rows(&self.unwrapped_layout, &self.wrap_boundaries)
+    }
+
+    /// Returns the number of visual rows.
+    pub fn row_count(&self) -> usize {
+        self.rows().len()
+    }
+
+    /// Returns the advance of the widest visual row, including overflow.
+    pub fn content_width(&self) -> Pixels {
+        self.rows()
+            .map(VisualRow::width)
+            .fold(Pixels::ZERO, Pixels::max)
+    }
+
+    /// Returns source offsets where adjacent logical clusters occupy different rows.
+    ///
+    /// A mixed-direction row may contain several disjoint spans of source text.
+    pub fn source_breaks(&self) -> impl Iterator<Item = usize> + '_ {
+        if self.wrap_boundaries.is_empty() || self.unwrapped_layout.is_byte_ordered() {
+            return itertools::Either::Left(
+                self.wrap_boundaries
+                    .iter()
+                    .map(|&at| self.unwrapped_layout.glyph(at).index),
+            );
+        }
+        let mut clusters = self
+            .rows()
+            .enumerate()
+            .flat_map(|(i, row)| {
+                row.runs()
+                    .flat_map(|(_, glyphs)| glyphs)
+                    .map(move |g| (g.index, i))
+            })
+            .collect_vec();
+        clusters.sort_unstable();
+        clusters.dedup_by_key(|(index, _)| *index);
+        itertools::Either::Right(
+            clusters
+                .into_iter()
+                .tuple_windows()
+                .filter_map(|((_, prev), (index, row))| (row != prev).then_some(index)),
+        )
+    }
+
     /// The length of the underlying text, in utf8 bytes.
     pub fn len(&self) -> usize {
         self.unwrapped_layout.len
     }
 
-    /// The width of this line, in pixels, whether or not it was wrapped.
+    /// Returns the constrained layout width. See [`Self::content_width`] for actual advances.
     pub fn width(&self) -> Pixels {
         self.wrap_width
             .unwrap_or(Pixels::MAX)
@@ -511,7 +732,7 @@ impl WrappedLineLayout {
     pub fn size(&self, line_height: Pixels) -> Size<Pixels> {
         Size {
             width: self.width(),
-            height: line_height * (self.wrap_boundaries.len() + 1),
+            height: line_height * self.row_count(),
         }
     }
 
@@ -540,6 +761,21 @@ impl WrappedLineLayout {
         &self.unwrapped_layout.runs
     }
 
+    /// Places the rows for coordinate queries without reshaping or rewrapping the line.
+    pub fn placed(
+        &self,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> PlacedLine<'_> {
+        PlacedLine {
+            layout: self,
+            line_height,
+            align,
+            available_width,
+        }
+    }
+
     /// The index corresponding to a given position in this layout for the given line height.
     ///
     /// See also [`Self::closest_index_for_position`].
@@ -548,7 +784,8 @@ impl WrappedLineLayout {
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, false)
+        self.placed(line_height, TextAlign::Left, self.width())
+            .index_for_position(position)
     }
 
     /// The closest index to a given position in this layout for the given line height.
@@ -561,95 +798,91 @@ impl WrappedLineLayout {
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, true)
+        self.placed(line_height, TextAlign::Left, self.width())
+            .closest_index_for_position(position)
     }
 
-    fn _index_for_position(
-        &self,
-        position: Point<Pixels>,
-        line_height: Pixels,
-        closest: bool,
-    ) -> Result<usize, usize> {
-        let wrapped_line_ix = (position.y / line_height) as usize;
-
-        let wrapped_line_start_index;
-        let wrapped_line_start_x;
-        if wrapped_line_ix > 0 {
-            let Some(line_start_boundary) = self.wrap_boundaries.get(wrapped_line_ix - 1) else {
-                return Err(0);
-            };
-            let run = &self.unwrapped_layout.runs[line_start_boundary.run_ix];
-            let glyph = &run.glyphs[line_start_boundary.glyph_ix];
-            wrapped_line_start_index = glyph.index;
-            wrapped_line_start_x = glyph.position.x;
-        } else {
-            wrapped_line_start_index = 0;
-            wrapped_line_start_x = Pixels::ZERO;
-        };
-
-        let wrapped_line_end_index;
-        let wrapped_line_end_x;
-        if wrapped_line_ix < self.wrap_boundaries.len() {
-            let next_wrap_boundary_ix = wrapped_line_ix;
-            let next_wrap_boundary = self.wrap_boundaries[next_wrap_boundary_ix];
-            let run = &self.unwrapped_layout.runs[next_wrap_boundary.run_ix];
-            let glyph = &run.glyphs[next_wrap_boundary.glyph_ix];
-            wrapped_line_end_index = glyph.index;
-            wrapped_line_end_x = glyph.position.x;
-        } else {
-            wrapped_line_end_index = self.unwrapped_layout.len;
-            wrapped_line_end_x = self.unwrapped_layout.width;
-        };
-
-        let mut position_in_unwrapped_line = position;
-        position_in_unwrapped_line.x += wrapped_line_start_x;
-        if position_in_unwrapped_line.x < wrapped_line_start_x {
-            Err(wrapped_line_start_index)
-        } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
-            Err(wrapped_line_end_index)
-        } else {
-            if closest {
-                Ok(self
-                    .unwrapped_layout
-                    .closest_index_for_x(position_in_unwrapped_line.x))
-            } else {
-                // The shaper can place a trailing zero-width wrap boundary glyph slightly past
-                // the line's width, so the row can extend past where `index_for_x` has glyphs.
-                self.unwrapped_layout
-                    .index_for_x(position_in_unwrapped_line.x)
-                    .ok_or(wrapped_line_end_index)
-            }
-        }
-    }
-
-    /// Returns the pixel position for the given byte index.
+    /// Returns the pixel position for a byte index, preferring the preceding row at a wrap.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
-        let mut line_start_ix = 0;
-        let line_end_indices = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
-            .chain([self.len()])
-            .enumerate();
-        for (ix, line_end_ix) in line_end_indices {
-            let line_y = ix as f32 * line_height;
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_start_ix = line_end_ix;
-                continue;
-            } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_y));
-            }
-        }
+        self.placed(line_height, TextAlign::Left, self.width())
+            .position_for_index(index, WrapAffinity::Upstream)
+    }
+}
 
-        None
+/// A wrapped line in the local coordinates of its alignment container.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedLine<'a> {
+    layout: &'a WrappedLineLayout,
+    line_height: Pixels,
+    align: TextAlign,
+    available_width: Pixels,
+}
+
+impl PlacedLine<'_> {
+    /// Returns the byte index under the point, or the row edge outside the text.
+    pub fn index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        self.hit_test(position, |row, x| row.index_for_x(x))
+    }
+
+    /// Returns the closest caret stop, or the row edge outside the text.
+    pub fn closest_index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        self.hit_test(position, |row, x| row.closest_index_for_x(x))
+    }
+
+    fn hit_test(
+        self,
+        position: Point<Pixels>,
+        lookup: impl FnOnce(VisualRow<'_>, Pixels) -> usize,
+    ) -> Result<usize, usize> {
+        let Self {
+            layout,
+            line_height,
+            align,
+            available_width,
+        } = self;
+        if position.y < Pixels::ZERO {
+            return Err(0);
+        }
+        let Some(row) = layout.rows().nth((position.y / line_height) as usize) else {
+            return Err(layout.len());
+        };
+        let x = position.x - row.origin_x(Pixels::ZERO, align, available_width);
+        if x < Pixels::ZERO {
+            return Err(row.runs().next().map_or(0, |(_, glyphs)| glyphs[0].index));
+        }
+        if x >= row.width() {
+            return Err(row.end_index());
+        }
+        Ok(lookup(row, x))
+    }
+
+    /// Returns the caret position, selecting the requested side of a soft wrap.
+    pub fn position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
+        let Self {
+            layout,
+            line_height,
+            align,
+            available_width,
+        } = self;
+        if index > layout.len() {
+            return None;
+        }
+        let line = &layout.unwrapped_layout;
+        let (ix, x) = match line.glyph_for_index(index) {
+            Some(at) => {
+                let ix = layout
+                    .wrap_boundaries
+                    .partition_point(|&boundary| match affinity {
+                        WrapAffinity::Upstream => boundary < at,
+                        WrapAffinity::Downstream => boundary <= at,
+                    });
+                (ix, line.glyph(at).position.x)
+            }
+            None => (layout.row_count() - 1, line.width),
+        };
+        let row = layout.rows().nth(ix)?;
+        let origin = row.origin_x(Pixels::ZERO, align, available_width);
+        Some(point(origin + (x - row.start_x()), line_height * ix))
     }
 }
 
@@ -1227,6 +1460,151 @@ mod tests {
             layout.index_for_position(at_width_in_second_row, line_height),
             Err(3)
         );
+    }
+
+    fn wrap_fixture(
+        text: &str,
+        indices: &[usize],
+        width: f32,
+        limit: Option<usize>,
+    ) -> WrappedLineLayout {
+        let mut layout = make_layout(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(i, &index)| glyph_at(i as f32 * 10., index))
+                .collect(),
+        );
+        layout.width = px(indices.len() as f32 * 10.);
+        layout.len = text.len();
+        let wrap_boundaries =
+            layout.compute_wrap_boundaries(text, px(width), limit, &mut WrapScratch::default());
+        WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries,
+            wrap_width: Some(px(width)),
+        }
+    }
+
+    #[test]
+    fn visual_row_final_caret() {
+        for (text, indices, last) in [("é", &[0][..], 0), ("ab", &[0, 1], 1)] {
+            let layout = wrap_fixture(text, indices, 100., None);
+            for (dx, expected) in [(4., last), (6., text.len())] {
+                let x = px(last as f32 * 10. + dx);
+                assert_eq!(layout.unwrapped_layout.closest_index_for_x(x), expected);
+                assert_eq!(
+                    layout.closest_index_for_position(point(x, px(0.)), px(16.)),
+                    Ok(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visual_row_source_lookup() {
+        for (text, indices) in [
+            ("אבג דהו", [11, 9, 7, 6, 4, 2, 0]),
+            ("a אבג b", [0, 1, 6, 4, 2, 8, 9]),
+        ] {
+            let layout = wrap_fixture(text, &indices, 20., None);
+            for (i, index) in indices.into_iter().enumerate() {
+                assert_eq!(
+                    layout.unwrapped_layout.x_for_index(index),
+                    px(i as f32 * 10.)
+                );
+            }
+            for row in 0..layout.wrap_boundaries.len() + 1 {
+                let pos = point(px(10.), px(row as f32 * 16.));
+                if let Ok(index) = layout.index_for_position(pos, px(16.)) {
+                    assert_eq!(layout.position_for_index(index, px(16.)), Some(pos));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visual_row_split_rebases_both_halves() {
+        let layout = wrap_fixture("abc", &[2, 1, 0], 100., None);
+        let (prefix, suffix) = layout.unwrapped_layout.split_at(1);
+        assert_eq!(prefix.width, px(10.));
+        assert_eq!(glyph_x_positions(&prefix), [0.]);
+        assert_eq!(glyph_x_positions(&suffix), [0., 10.]);
+    }
+
+    #[test]
+    fn visual_row_vertical_edges() {
+        let layout = wrap_fixture("abcd", &[0, 1, 2, 3], 20., None);
+        assert_eq!(
+            layout.index_for_position(point(px(1.), px(-1.)), px(16.)),
+            Err(0)
+        );
+        assert_eq!(
+            layout.index_for_position(point(px(1.), px(32.)), px(16.)),
+            Err(4)
+        );
+    }
+
+    #[test]
+    fn visual_row_fragments_and_affinity() {
+        let mut layout = wrap_fixture("abcde", &[0, 1, 2, 3, 4], 30., None);
+        let line = Arc::get_mut(&mut layout.unwrapped_layout).unwrap();
+        let glyphs = ShapedGlyphs::from_vec(line.runs[0].glyphs[2..].to_vec());
+        line.runs[0].glyphs = ShapedGlyphs::from_vec(line.runs[0].glyphs[..2].to_vec());
+        line.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs,
+        });
+        layout.wrap_boundaries =
+            line.compute_wrap_boundaries("abcde", px(30.), None, &mut WrapScratch::default());
+        assert_eq!(
+            layout
+                .rows()
+                .map(|row| row
+                    .runs()
+                    .map(|(font, glyphs)| (font, glyphs.len()))
+                    .collect_vec())
+                .collect_vec(),
+            [vec![(FontId(0), 2), (FontId(1), 1)], vec![(FontId(1), 2)]]
+        );
+        assert_eq!(
+            layout.position_for_index(3, px(16.)),
+            Some(point(px(30.), px(0.)))
+        );
+        assert_eq!(
+            layout
+                .placed(px(16.), TextAlign::Left, px(30.))
+                .position_for_index(3, WrapAffinity::Downstream),
+            Some(point(px(0.), px(16.)))
+        );
+        assert_eq!(
+            layout.index_for_position(point(px(0.), px(16.)), px(16.)),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn visual_row_content_width() {
+        for (text, indices, width, limit, content) in [
+            ("", &[][..], 20., None, 0.),
+            ("a", &[0], 5., None, 10.),
+            ("abcd", &[0, 1, 2, 3], 20., Some(1), 40.),
+        ] {
+            let layout = wrap_fixture(text, indices, width, limit);
+            assert_eq!(layout.row_count(), 1);
+            assert_eq!(layout.content_width(), px(content));
+            assert_eq!(layout.width(), px(width.min(content)));
+            assert_eq!(
+                layout.position_for_index(0, px(16.)),
+                Some(Point::default())
+            );
+            for x in [px(0.), px(6.), px(12.)] {
+                assert_eq!(
+                    layout.index_for_position(point(x, px(0.)), px(16.)).ok(),
+                    layout.unwrapped_layout.index_for_x(x)
+                );
+            }
+        }
     }
 
     fn glyph_x_positions(layout: &LineLayout) -> Vec<f32> {

@@ -1,9 +1,9 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
-    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
+    WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -273,10 +273,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window)
     }
 
     fn paint(
@@ -339,10 +339,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window)
     }
 
     fn paint(
@@ -557,10 +557,10 @@ impl Element for StyledText {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        self.layout.prepaint(bounds, &self.text)
+        self.layout.prepaint(bounds, &self.text, window)
     }
 
     fn paint(
@@ -595,7 +595,13 @@ struct TextLayoutInner {
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
-    bounds: Option<Bounds<Pixels>>,
+    placement: Option<TextPlacement>,
+}
+
+#[derive(Clone, Copy)]
+struct TextPlacement {
+    bounds: Bounds<Pixels>,
+    align: TextAlign,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -640,7 +646,7 @@ impl TextMeasure {
         let Some(mut measured) = measured else {
             return false;
         };
-        measured.bounds = None;
+        measured.placement = None;
         *self.element_state.0.borrow_mut() = Some(measured);
         true
     }
@@ -779,7 +785,7 @@ impl TextMeasure {
                 wrap_width,
                 truncate_width,
                 size: Some(size),
-                bounds: None,
+                placement: None,
             });
         }
         size
@@ -803,7 +809,7 @@ impl TextLayoutInner {
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
             size: self.size,
-            bounds: None,
+            placement: None,
         }
     }
 }
@@ -855,13 +861,16 @@ impl TextLayout {
         }
     }
 
-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &Window) {
         let mut element_state = self.0.borrow_mut();
         let element_state = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
-        element_state.bounds = Some(bounds);
+        element_state.placement = Some(TextPlacement {
+            bounds,
+            align: window.text_style().text_align,
+        });
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -892,35 +901,20 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .context("measurement has not been performed")?;
-        let bounds = element_state
-            .bounds
+        let TextPlacement { bounds, align } = element_state
+            .placement
             .context("prepaint has not been performed")?;
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
-                line.paint_background(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
+                line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
+                    .log_err();
             }
             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
-                line.paint(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
+                line.paint(line_origin, line_height, align, Some(bounds), window, cx)
+                    .log_err();
             }
             line_origin.y += line.size(line_height).height;
         }
@@ -933,8 +927,8 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
+        let TextPlacement { bounds, align } = element_state
+            .placement
             .expect("prepaint has not been performed");
 
         if position.y < bounds.top() {
@@ -946,16 +940,15 @@ impl TextLayout {
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
-            if position.y > line_bottom {
-                line_origin.y = line_bottom;
-                line_start_ix += line.len() + 1;
-            } else {
-                let position_within_line = position - line_origin;
-                match line.index_for_position(position_within_line, line_height) {
-                    Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
-                    Err(index_within_line) => return Err(line_start_ix + index_within_line),
-                }
+            if position.y < line_bottom {
+                return line
+                    .placed(line_height, align, bounds.size.width)
+                    .index_for_position(position - line_origin)
+                    .map(|index| line_start_ix + index)
+                    .map_err(|index| line_start_ix + index);
             }
+            line_origin.y = line_bottom;
+            line_start_ix += line.len() + 1;
         }
 
         Err(line_start_ix.saturating_sub(1))
@@ -967,8 +960,8 @@ impl TextLayout {
         let element_state = element_state
             .as_ref()
             .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
+        let TextPlacement { bounds, align } = element_state
+            .placement
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;
 
@@ -985,7 +978,10 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                return line
+                    .placed(line_height, align, bounds.size.width)
+                    .position_for_index(ix_within_line, WrapAffinity::Upstream)
+                    .map(|position| line_origin + position);
             }
         }
 
@@ -1029,7 +1025,7 @@ impl TextLayout {
 
     /// The bounds of this layout.
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.0.borrow().as_ref().unwrap().bounds.unwrap()
+        self.0.borrow().as_ref().unwrap().placement.unwrap().bounds
     }
 
     /// The line height for this layout.
@@ -1060,11 +1056,7 @@ impl TextLayout {
 
         for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
             let mut seen = 0;
-            for boundary in wrapped.layout.wrap_boundaries.iter() {
-                let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
-                    [boundary.glyph_ix]
-                    .index;
-
+            for index in wrapped.source_breaks() {
                 accumulator.push_str(&wrapped.text[seen..index]);
                 accumulator.push('\n');
                 seen = index;
@@ -1376,6 +1368,142 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ParentElement as _, Styled as _, div, point, px, size};
+
+    #[crate::test]
+    fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        let origin = point(px(13.), px(23.));
+        for align in [TextAlign::Center, TextAlign::Right] {
+            let text = StyledText::new("AB");
+            let layout = text.layout().clone();
+            window.draw(origin, size(px(160.), px(100.)), |_, _| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .text_align(align)
+                    .child(text)
+            });
+
+            let bounds = layout.bounds();
+            let line = &layout.line_layouts()[0];
+            let slack = bounds.size.width - line.width();
+            assert!(slack > line.width());
+            let offset = match align {
+                TextAlign::Left => Pixels::ZERO,
+                TextAlign::Center => slack / 2.,
+                TextAlign::Right => slack,
+            };
+            let second_glyph_x = line.unwrapped_layout.x_for_index(1);
+            assert_eq!(
+                layout.position_for_index(1),
+                Some(bounds.origin + point(offset + second_glyph_x, Pixels::ZERO)),
+                "{align:?}"
+            );
+            assert_eq!(
+                layout.index_for_position(
+                    bounds.origin + point(offset + second_glyph_x + px(1.), px(1.))
+                ),
+                Ok(1),
+                "{align:?}"
+            );
+            assert_eq!(
+                layout.index_for_position(bounds.origin + point(px(1.), px(1.))),
+                Err(0),
+                "{align:?}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_hit_tests_at_hard_line_boundary(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        let text = StyledText::new("AB\nWXYZ");
+        let layout = text.layout().clone();
+        window.draw(point(px(13.), px(23.)), size(px(160.), px(100.)), |_, _| {
+            text
+        });
+
+        let origin = layout.bounds().origin;
+        let line_height = layout.line_height();
+        assert_eq!(
+            layout.index_for_position(origin + point(px(1.), line_height - px(1.))),
+            Ok(0)
+        );
+        assert_eq!(
+            layout.index_for_position(origin + point(px(1.), line_height)),
+            Ok(3)
+        );
+        assert_eq!(
+            layout.position_for_index(3),
+            Some(origin + point(Pixels::ZERO, line_height))
+        );
+        assert_eq!(
+            layout.index_for_position(origin + point(px(1.), line_height * 2.)),
+            Err(7)
+        );
+    }
+
+    #[test]
+    fn wrapped_text_preserves_rtl_source_order() {
+        use crate::{
+            FontId, GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun, WrapBoundary,
+        };
+        use smallvec::smallvec;
+
+        let text = "אבגדהו";
+        let len = text.len();
+        let glyphs = text
+            .char_indices()
+            .rev()
+            .enumerate()
+            .map(|(column, (index, _))| ShapedGlyph {
+                id: GlyphId(1),
+                position: point(px(column as f32 * 10.), Pixels::ZERO),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        let line = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: Arc::new(LineLayout {
+                    width: px(60.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(glyphs),
+                    }],
+                    len,
+                    ..LineLayout::default()
+                }),
+                wrap_boundaries: smallvec![
+                    WrapBoundary {
+                        run_ix: 0,
+                        glyph_ix: 2
+                    },
+                    WrapBoundary {
+                        run_ix: 0,
+                        glyph_ix: 4
+                    },
+                ],
+                wrap_width: Some(px(20.)),
+            }),
+            text: text.into(),
+            decoration_runs: Vec::new(),
+        };
+        let layout = TextLayout::default();
+        layout.0.replace(Some(TextLayoutInner {
+            len,
+            lines: smallvec![line],
+            line_height: px(20.),
+            wrap_width: Some(px(20.)),
+            truncate_width: None,
+            size: None,
+            placement: None,
+        }));
+
+        assert_eq!(layout.wrapped_text(), "אב\nגד\nהו");
+    }
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
