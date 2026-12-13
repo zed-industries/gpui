@@ -39,7 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
-- gpui: The `windows-manifest` feature moved to `gpui_platform_windows`. Remove it from your `gpui` dependency. `gpui_platform` still embeds the manifest by default. If you use `gpui_platform_windows` without default features, enable `windows-manifest` there to embed it.
+- gpui: The `windows-manifest` feature moved to `gpui_platform_windows`. Remove it from your `gpui` dependency. `gpui_platform` still embeds the manifest by default. If you use `gpui_platform_windows` without default features, enable `windows-manifest` there to embed it. ([#496](https://github.com/zed-industries/gpui/pull/496))
 - gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `TouchEvent` has a new `timestamp: Option<Instant>` field, the time the platform sampled the touch, and `gpui` re-exports `Instant`. Fling velocity is estimated from it when set. Code that builds a `TouchEvent` should set `timestamp`, or `None` to keep using dispatch time. ([#366](https://github.com/zed-industries/gpui/pull/366))
