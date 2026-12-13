@@ -78,6 +78,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Fixed
 
 - gpui_platform_apple: Adding, loading or falling back to a font without a full name or PostScript name no longer panics. A face without a family or PostScript name is skipped with a warning. ([#468](https://github.com/zed-industries/gpui/pull/468))
+- gpui_renderer_wgpu: Shape characters with a listed fallback font that has no Latin glyphs, such as a Noto Arabic, Hebrew or Devanagari font, on Linux and the web. Such fonts were left out of the fallback list, so their characters went to whatever font cosmic-text picked, or to a later fallback font that covers them. ([#471](https://github.com/zed-industries/gpui/pull/471))
 - gpui_renderer_wgpu: Load and fall back to fonts whose only Unicode `cmap` subtable is format 13, such as last-resort fonts that draw every character with one glyph, on Linux and the web. Such a font was skipped as having no glyph for `m`, and characters it covered went to a system font. ([#469](https://github.com/zed-industries/gpui/pull/469))
 - gpui_platform_web, gpui_platform_ios: A flick released right after a slow frame no longer flings far faster than the finger moved. Touch samples that queued during the frame used to be timed by when they were dispatched, so they looked almost simultaneous. ([#366](https://github.com/zed-industries/gpui/pull/366))
 - gpui_platform_linux: Wayland apps no longer panic at startup with libxkbcommon older than 1.6, which rejected the NUL byte that ends the compositor's keymap since the `xkbcommon` 0.9 update.
