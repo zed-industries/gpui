@@ -84,6 +84,7 @@ where
 
 impl BackgroundExecutor {
     /// Creates a new BackgroundExecutor from the given PlatformDispatcher.
+    /// To share a foreground executor's scheduler, use [`ForegroundExecutor::background_executor`].
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         let scheduler: Arc<dyn Scheduler> = if let Some(test_dispatcher) = dispatcher.as_test() {
@@ -320,6 +321,14 @@ impl BackgroundExecutor {
 }
 
 impl ForegroundExecutor {
+    /// Returns a background executor that shares this executor's scheduler and dispatcher.
+    pub fn background_executor(&self) -> BackgroundExecutor {
+        BackgroundExecutor {
+            inner: gpui_scheduler::BackgroundExecutor::new(self.inner.scheduler().clone()),
+            dispatcher: self.dispatcher.clone(),
+        }
+    }
+
     /// Creates a thread-safe handle that submits `Send` futures to this foreground executor.
     pub fn to_send(&self) -> SendForegroundExecutor {
         SendForegroundExecutor {
@@ -573,9 +582,8 @@ mod test {
     /// Returns (dispatcher, background_executor, app).
     fn create_test_app() -> (TestDispatcher, BackgroundExecutor, Rc<crate::AppCell>) {
         let dispatcher = TestDispatcher::new(0);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
 
         let platform = TestPlatform::new(background_executor.clone(), foreground_executor);
         let asset_source = Arc::new(());

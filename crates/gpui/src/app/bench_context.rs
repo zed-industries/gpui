@@ -58,8 +58,8 @@ pub fn bench_platform(
         cell.get_or_init(|| Arc::new(ThreadedDispatcher::new()))
             .clone()
     });
-    let background_executor = BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = ForegroundExecutor::new(dispatcher);
+    let background_executor = foreground_executor.background_executor();
     TestPlatform::with_platform(
         background_executor,
         foreground_executor,
@@ -2007,8 +2007,8 @@ mod tests {
     #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         background_executor

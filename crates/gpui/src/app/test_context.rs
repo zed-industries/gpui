@@ -143,9 +143,8 @@ impl TestAppContext {
 
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
         let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
         Self::build_with_platform(
             dispatcher,
@@ -162,9 +161,8 @@ impl TestAppContext {
         fn_name: Option<&'static str>,
         platform_text_system: Arc<dyn PlatformTextSystem>,
     ) -> Self {
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
         let platform = TestPlatform::with_text_system(
             background_executor.clone(),
             foreground_executor.clone(),

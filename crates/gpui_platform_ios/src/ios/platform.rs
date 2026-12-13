@@ -66,15 +66,15 @@ impl Default for IosPlatform {
 
 impl IosPlatform {
     pub fn new() -> Self {
-        let dispatcher = Arc::new(AppleDispatcher::new());
+        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
 
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         let state = Rc::new(IosPlatformState {
             application: IosApplicationState::default(),
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            background_executor: foreground_executor.background_executor(),
+            foreground_executor,
             text_system,
             thermal_observer: RefCell::new(None),
             power_mode_observer: RefCell::new(None),

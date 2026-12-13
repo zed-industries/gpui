@@ -214,7 +214,6 @@ impl WindowsPlatform {
             validation_number,
             main_sender: Some(main_sender),
             main_receiver: Some(main_receiver),
-            dispatcher: None,
         };
         // A hidden top-level window rather than a message-only one, since only
         // top-level windows receive system broadcasts such as `WM_DISPLAYCHANGE`
@@ -247,16 +246,12 @@ impl WindowsPlatform {
                 .set(power_status.SystemStatusFlag == 1),
             Err(error) => log::warn!("Failed to query Windows battery saver status: {error}"),
         }
-        let dispatcher = context
-            .dispatcher
-            .take()
-            .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
 
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
-        let background_executor = BackgroundExecutor::new(dispatcher);
         let foreground_executor = inner.foreground_executor.clone();
+        let background_executor = foreground_executor.background_executor();
         let system_notifications = SystemNotificationState::new(background_executor.clone());
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
@@ -1174,13 +1169,11 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
-    fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
+    fn new(
+        context: &mut PlatformWindowCreateContext,
+        dispatcher: Arc<WindowsDispatcher>,
+    ) -> Result<Rc<Self>> {
         let state = WindowsPlatformState::new();
-        let dispatcher = context
-            .dispatcher
-            .as_ref()
-            .context("missing dispatcher")?
-            .clone();
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
@@ -1539,7 +1532,6 @@ struct PlatformWindowCreateContext {
     validation_number: usize,
     main_sender: Option<PriorityQueueSender<RunnableVariant>>,
     main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
-    dispatcher: Option<Arc<WindowsDispatcher>>,
 }
 
 fn has_package_identity() -> bool {
@@ -1817,13 +1809,13 @@ unsafe extern "system" fn window_procedure(
             creation_context.inner = Some(Err(anyhow!("missing main sender")));
             return LRESULT(0);
         };
-        creation_context.dispatcher = Some(Arc::new(WindowsDispatcher::new(
+        let dispatcher = Arc::new(WindowsDispatcher::new(
             main_sender,
             hwnd,
             creation_context.validation_number,
-        )));
+        ));
 
-        return match WindowsPlatformInner::new(creation_context) {
+        return match WindowsPlatformInner::new(creation_context, dispatcher) {
             Ok(inner) => {
                 let weak = Box::new(Rc::downgrade(&inner));
                 unsafe { set_window_long(hwnd, GWLP_USERDATA, Box::into_raw(weak) as isize) };

@@ -42,10 +42,8 @@ impl VisualTestPlatform {
     /// The seed is used for deterministic random number generation in the TestDispatcher.
     pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
         let dispatcher = TestDispatcher::new(seed);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let background_executor = foreground_executor.background_executor();
 
         Self {
             dispatcher,

@@ -132,11 +132,12 @@ impl LinuxCommon {
 
         let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
 
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
 
         let common = LinuxCommon {
             background_executor,
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,

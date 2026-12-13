@@ -232,6 +232,16 @@ mod tests {
     }
 
     #[test]
+    fn platform_executors_share_scheduler() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher));
+        let background = foreground.background_executor();
+        assert!(Arc::ptr_eq(
+            foreground.scheduler_executor().scheduler(),
+            background.scheduler_executor().scheduler(),
+        ));
+    }
+
+    #[test]
     fn dedicated_executor_tasks_share_one_thread() {
         let background =
             BackgroundExecutor::new(Arc::new(PlatformScheduler::new(Arc::new(SmokeDispatcher))));

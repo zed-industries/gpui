@@ -507,7 +507,7 @@ mod tests {
         dispatcher.run_until_idle();
         assert!(dispatcher.is_idle());
 
-        let background = BackgroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
         let timer = background.timer(Duration::from_secs(60));
         // The timer future's initial poll runs on a worker thread; wait for
         // it so only the armed, not-yet-due timer remains.
@@ -525,8 +525,8 @@ mod tests {
     #[test]
     fn run_ready_main_tasks_does_not_wait_for_background_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
         // The background task hands off only once the test releases it, so the
@@ -561,8 +561,8 @@ mod tests {
     #[test]
     fn run_until_idle_completes_background_to_main_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
         // The background task hands off only once the foreground task is
