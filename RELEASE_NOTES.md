@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop.
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `TouchEvent` has a new `timestamp: Option<Instant>` field, the time the platform sampled the touch, and `gpui` re-exports `Instant`. Fling velocity is estimated from it when set. Code that builds a `TouchEvent` should set `timestamp`, or `None` to keep using dispatch time. ([#366](https://github.com/zed-industries/gpui/pull/366))
 - gpui: `Underline` replaces its `pad` field with `wave_thickness`, the underline's thickness in device pixels before rounding, which sets the period and amplitude of a wavy underline. Code that builds `Underline` primitives directly should set it to the logical thickness times the scale factor. ([#435](https://github.com/zed-industries/gpui/pull/435))
