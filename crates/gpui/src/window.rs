@@ -1701,6 +1701,17 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    /// Set by [`Self::focus_next`] / [`Self::focus_prev`]. Taken at the start of
+    /// the next [`Self::draw`] so that draw's prepaint can reveal the focused
+    /// element. A later tab during this draw queues a reveal for the following
+    /// frame.
+    pending_focus_reveal: bool,
+    /// True while drawing a frame that should autoscroll overflow containers
+    /// to the focused element.
+    focus_reveal: bool,
+    /// Set during prepaint when a scrolling `div` adjusts its offset to reveal
+    /// the focused element, causing `draw_roots` to re-prepaint once before paint.
+    focus_reveal_scrolled: bool,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -2910,6 +2921,9 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            pending_focus_reveal: false,
+            focus_reveal: false,
+            focus_reveal_scrolled: false,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -3232,6 +3246,7 @@ impl Window {
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
         self.focus = Some(handle.id);
+        self.pending_focus_reveal = false;
         self.sync_native_view_focus();
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
@@ -3268,7 +3283,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.pending_focus_reveal = true;
         }
     }
 
@@ -3279,8 +3295,17 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.pending_focus_reveal = true;
         }
+    }
+
+    pub(crate) fn should_reveal_focused(&self) -> bool {
+        self.focus_reveal
+    }
+
+    pub(crate) fn mark_focus_reveal_scrolled(&mut self) {
+        self.focus_reveal_scrolled = true;
     }
 
     /// Accessor for the text system.
@@ -4411,6 +4436,7 @@ impl Window {
             || self.window_profiler.now(),
         );
         self.requested_autoscroll = None;
+        self.focus_reveal = mem::take(&mut self.pending_focus_reveal);
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4717,15 +4743,36 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
-        let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
-        let prepaint_start = self.window_profiler.now();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+        let mut prepaint_start = request_layout_start;
+        let line_layout_index = self.prepaint_index().line_layout_index;
+        let mut attempt = 0;
+        let mut root_element = loop {
+            self.focus_reveal_scrolled = false;
+            let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+            let root_layout_id = root_element.request_layout(self, cx);
+            #[cfg(feature = "profiler")]
+            {
+                prepaint_start = self.window_profiler.now();
+            }
+            self.layout_engine
+                .as_mut()
+                .unwrap()
+                .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
+            root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+            if self.focus_reveal_scrolled && attempt < 2 {
+                attempt += 1;
+                self.requested_autoscroll = None;
+                self.layout_engine.as_mut().unwrap().clear();
+                self.next_frame.clear();
+                self.text_system.truncate_layouts(line_layout_index.clone());
+                if self.a11y.is_active() {
+                    self.a11y.begin_frame();
+                }
+                continue;
+            }
+            break root_element;
+        };
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
