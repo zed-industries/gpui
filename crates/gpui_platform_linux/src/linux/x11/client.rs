@@ -907,7 +907,7 @@ impl X11Client {
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
-                let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
+                let [atom, _, arg2, arg3, arg4] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if atom == delete_window_atom {
@@ -930,20 +930,31 @@ impl X11Client {
 
                 if event.type_ == state.atoms.XdndEnter {
                     state.xdnd_state.other_window = atom;
-                    if (arg1 & 0x1) == 0x1 {
-                        state.xdnd_state.drag_type = xdnd_get_supported_atom(
-                            &state.xcb_connection,
-                            &state.atoms,
-                            state.xdnd_state.other_window,
-                        );
-                    } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
-                            .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
-                            state.xdnd_state.drag_type = atom;
-                        }
-                    }
+                    let atoms = &state.atoms;
+                    // File drops need URLs; a plain-text offer may contain only bare paths.
+                    let preference = [
+                        atoms.TextUriList,
+                        atoms.TEXT_PLAIN_UTF8,
+                        atoms.TEXT_PLAIN,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        atoms.STRING,
+                    ];
+                    state.xdnd_state.drag_type =
+                        xdnd_enter_atom(event.data, &preference, |source| {
+                            get_reply(
+                                || "Failed to get XDnD supported atoms",
+                                state.xcb_connection.get_property(
+                                    false,
+                                    source,
+                                    atoms.XdndTypeList,
+                                    AtomEnum::ANY,
+                                    0,
+                                    1024,
+                                ),
+                            )
+                            .log_with_level(Level::Warn)
+                        });
                 } else if event.type_ == state.atoms.XdndLeave {
                     let position = state.xdnd_state.position;
                     drop(state);
@@ -2362,41 +2373,29 @@ fn check_gtk_frame_extents_supported(
     supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
 }
 
-fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
-    atom == atoms.TEXT
-        || atom == atoms.STRING
-        || atom == atoms.UTF8_STRING
-        || atom == atoms.TEXT_PLAIN
-        || atom == atoms.TEXT_PLAIN_UTF8
-        || atom == atoms.TextUriList
+fn xdnd_enter_atom(
+    data: ClientMessageData,
+    preference: &[xproto::Atom],
+    read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
+) -> xproto::Atom {
+    let [source, flags, first, second, third] = data.as_data32();
+    if flags & 1 != 0 {
+        let reply = read_type_list(source);
+        let offered = reply.as_ref().and_then(|reply| reply.value32());
+        xdnd_preferred_atom(offered.into_iter().flatten(), preference)
+    } else {
+        xdnd_preferred_atom([first, second, third].into_iter(), preference)
+    }
 }
 
-fn xdnd_get_supported_atom(
-    xcb_connection: &XCBConnection,
-    supported_atoms: &XcbAtoms,
-    target: xproto::Window,
-) -> u32 {
-    if let Some(reply) = get_reply(
-        || "Failed to get XDnD supported atoms",
-        xcb_connection.get_property(
-            false,
-            target,
-            supported_atoms.XdndTypeList,
-            AtomEnum::ANY,
-            0,
-            1024,
-        ),
-    )
-    .log_with_level(Level::Warn)
-        && let Some(atoms) = reply.value32()
-    {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
-        }
-    }
-    0
+fn xdnd_preferred_atom(
+    offered: impl Iterator<Item = xproto::Atom>,
+    preference: &[xproto::Atom],
+) -> xproto::Atom {
+    offered
+        .filter_map(|atom| preference.iter().position(|&preferred| preferred == atom))
+        .min()
+        .map_or(x11rb::NONE, |rank| preference[rank])
 }
 
 fn xdnd_send_finished(
@@ -2889,6 +2888,58 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
+        let source = 100;
+        let destination = 200;
+        let enter: xproto::Atom = 300;
+        let plain: xproto::Atom = 10;
+        let plain_utf8: xproto::Atom = 11;
+        let uri_list: xproto::Atom = 12;
+        let extra: xproto::Atom = 13;
+        let supported = [uri_list, plain_utf8, plain];
+
+        let inline = ClientMessageEvent::new(
+            32,
+            destination,
+            enter,
+            [source, 5 << 24, plain, plain_utf8, uri_list],
+        );
+        let property =
+            ClientMessageEvent::new(32, destination, enter, [source, (5 << 24) | 1, 0, 0, 0]);
+
+        let reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: [plain, plain_utf8, uri_list, extra]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+            ..Default::default()
+        };
+
+        let inline_target = xdnd_enter_atom(inline.data, &supported, |_| {
+            panic!("inline XdndEnter should not read XdndTypeList");
+        });
+        let property_target = xdnd_enter_atom(property.data, &supported, |window| {
+            assert_eq!(window, source);
+            Some(reply)
+        });
+        assert_eq!([inline_target, property_target], [uri_list, uri_list]);
+    }
+
+    #[test]
+    fn xdnd_enter_falls_back_to_supported_text_or_none() {
+        let plain = 10;
+        let unsupported = 20;
+        let supported = [12, 11, plain];
+        for (offered, expected) in [(plain, plain), (unsupported, x11rb::NONE)] {
+            let data = ClientMessageData::from([100, 5 << 24, offered, 0, 0]);
+            assert_eq!(xdnd_enter_atom(data, &supported, |_| None), expected);
+        }
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")
