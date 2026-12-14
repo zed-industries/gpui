@@ -221,10 +221,14 @@ jobs:
       - name: Upload the site
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
+          # Pages looks up artifacts across all attempts of the same run.
+          name: &pages-artifact github-pages-${{ github.run_attempt }}
           path: visual/site
       - name: Deploy the site
         id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: *pages-artifact
       - name: Link this run's page
         if: ${{ !inputs.promote_run }}
         env:
