@@ -5,7 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
-use crate::taffy::TaffyLayoutEngine;
+use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
@@ -1068,7 +1068,7 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
-    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
+    pub(crate) window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1102,6 +1102,7 @@ pub(crate) struct PaintIndex {
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
+    window_control_hitboxes_index: usize,
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
@@ -1459,6 +1460,16 @@ pub(crate) struct GlyphPaintState {
     resolved_font: Option<(FontId, Pixels)>,
     subpixel_rendering: bool,
     raw_color: Option<Hsla>,
+    color: Hsla,
+    dilation: u8,
+}
+
+/// The resolved rendering parameters shared by a span of glyphs with one font and color.
+pub(crate) struct PreparedGlyphRun {
+    content_mask: ContentMask<ScaledPixels>,
+    font_id: FontId,
+    font_size: Pixels,
+    subpixel_rendering: bool,
     color: Hsla,
     dilation: u8,
 }
@@ -2624,8 +2635,8 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
+                            if window.mouse_hit_test.ids.contains(hitbox_id) {
                                 return Some(*area);
                             }
                         }
@@ -3720,7 +3731,8 @@ impl Window {
         self.platform_window.zoom();
     }
 
-    /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
+    /// Opens the native window menu at a position relative to the client area on Windows,
+    /// Wayland and X11.
     pub fn show_window_menu(&self, position: Point<Pixels>) {
         self.platform_window.show_window_menu(position)
     }
@@ -4931,6 +4943,7 @@ impl Window {
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
@@ -4965,6 +4978,10 @@ impl Window {
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
                 .iter_mut()
                 .map(|listener| listener.take()),
+        );
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
@@ -5760,7 +5777,8 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let mut state = self.glyph_paint_state();
-        self.paint_glyph_with_state(&mut state, origin, font_id, glyph_id, font_size, color)
+        let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
+        self.paint_glyph_with_state(&run, origin, glyph_id)
     }
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes
@@ -5776,15 +5794,13 @@ impl Window {
         }
     }
 
-    pub(crate) fn paint_glyph_with_state(
-        &mut self,
+    pub(crate) fn prepare_glyph_run(
+        &self,
         state: &mut GlyphPaintState,
-        origin: Point<Pixels>,
         font_id: FontId,
-        glyph_id: GlyphId,
         font_size: Pixels,
         color: Hsla,
-    ) -> Result<()> {
+    ) -> PreparedGlyphRun {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
             state.subpixel_rendering = self.can_use_subpixel_rendering
@@ -5800,6 +5816,22 @@ impl Window {
             state.dilation = self.text_system().glyph_dilation_for_color(color);
             state.color = color.opacity(self.element_opacity);
         }
+        PreparedGlyphRun {
+            content_mask: state.content_mask,
+            font_id,
+            font_size,
+            subpixel_rendering: state.subpixel_rendering,
+            color: state.color,
+            dilation: state.dilation,
+        }
+    }
+
+    pub(crate) fn paint_glyph_with_state(
+        &mut self,
+        state: &PreparedGlyphRun,
+        origin: Point<Pixels>,
+        glyph_id: GlyphId,
+    ) -> Result<()> {
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
 
@@ -5815,9 +5847,9 @@ impl Window {
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let params = RenderGlyphParams {
-            font_id,
+            font_id: state.font_id,
             glyph_id,
-            font_size,
+            font_size: state.font_size,
             subpixel_variant,
             scale_factor,
             is_emoji: false,
@@ -6259,8 +6291,9 @@ impl Window {
             &style,
             (),
             |_, _| false,
-            move |_, known_dimensions, available_space, _, window, cx| {
-                measure(known_dimensions, available_space, window, cx)
+            move |_, known_dimensions, available_space, _, window, cx| LeafMeasurement {
+                size: measure(known_dimensions, available_space, window, cx),
+                first_baseline: None,
             },
         )
     }
@@ -6289,15 +6322,17 @@ impl Window {
             &style,
             key,
             |key, previous| key == previous,
-            move |_, known_dimensions, available_space, _, window, cx| {
-                measure(known_dimensions, available_space, window, cx)
+            move |_, known_dimensions, available_space, _, window, cx| LeafMeasurement {
+                size: measure(known_dimensions, available_space, window, cx),
+                first_baseline: None,
             },
         )
     }
 
     /// Like [`Self::request_keyed_measured_layout`], but `reuse` decides whether a key measures
     /// the same as the previous one, and `measure` is given the key and whether this is
-    /// the node's final measurement rather than a sizing probe.
+    /// the node's final measurement rather than a sizing probe, and can report the first
+    /// baseline of the content along with its size.
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
         style: &Style,
@@ -6314,7 +6349,7 @@ impl Window {
                 bool,
                 &mut Window,
                 &mut App,
-            ) -> Size<Pixels>
+            ) -> LeafMeasurement
             + 'static,
     {
         self.invalidator.debug_assert_prepaint();
@@ -6403,12 +6438,14 @@ impl Window {
         hitbox
     }
 
-    /// Set a hitbox which will act as a control area of the platform window.
+    /// Registers an existing hitbox as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: Hitbox) {
+    pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox_id: HitboxId) {
         self.invalidator.debug_assert_paint();
-        self.next_frame.window_control_hitboxes.push((area, hitbox));
+        self.next_frame
+            .window_control_hitboxes
+            .push((area, hitbox_id));
     }
 
     /// Sets the key context for the current element. This context will be used to translate
@@ -12109,6 +12146,73 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn cached_view_preserves_window_control_hitboxes(cx: &mut TestAppContext) {
+        use crate::{StyleRefinement, WindowControlArea};
+
+        #[derive(Default)]
+        struct CloseButton {
+            renders: usize,
+        }
+
+        impl Render for CloseButton {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+                    .size_full()
+                    .window_control_area(WindowControlArea::Close)
+            }
+        }
+
+        struct Root {
+            button: Entity<CloseButton>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.button
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(32.))),
+                )
+            }
+        }
+
+        let button = cx.new(|_| CloseButton::default());
+        let window = cx.add_window(|_, _| Root {
+            button: button.clone(),
+        });
+        let mut platform_window = cx.test_window(window.into());
+        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(16.), px(16.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(),
+            Some(WindowControlArea::Close),
+            "the initial paint registers the close button"
+        );
+
+        // Redraw the root without invalidating the cached button. Repeat to
+        // check that the hitbox is available to the following frame too.
+        for _ in 0..2 {
+            window
+                .update(cx, |_, _, cx| cx.notify())
+                .expect("invalidate the root");
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(button.read(cx).renders, 1, "the close button is reused");
+            })
+            .expect("redraw the window");
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                Some(WindowControlArea::Close),
+                "reusing the paint preserves the close button"
+            );
+        }
     }
 
     #[gpui::test]

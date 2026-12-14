@@ -226,18 +226,20 @@ impl WindowsWindowState {
         }
     }
 
+    fn placement(&self) -> Result<WINDOWPLACEMENT> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The window is alive and placement has the required length.
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
+            .context("failed to get window placement")?;
+        Ok(placement)
+    }
+
     // Calculate the bounds used for saving and whether the window is maximized.
     fn calculate_window_bounds(&self) -> (Bounds<Pixels>, bool) {
-        let placement = unsafe {
-            let mut placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            GetWindowPlacement(self.hwnd, &mut placement)
-                .context("failed to get window placement")
-                .log_err();
-            placement
-        };
+        let placement = self.placement().log_err().unwrap_or_default();
         (
             calculate_client_rect(
                 placement.rcNormalPosition,
@@ -323,6 +325,46 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    // DWM can only measure the border once we have an HWND. Grow the restored
+    // frame upwards before showing it, keeping the requested client bounds.
+    fn reserve_visible_frame(&self) -> Result<()> {
+        let top = visible_frame_thickness(self.hwnd)?;
+        if top == 0 {
+            return Ok(());
+        }
+        if let Some(mut restored) = self.state.fullscreen.get() {
+            self.state.border_offset.set_top(top);
+            restored.y -= top;
+            restored.cy += top;
+            self.state.fullscreen.set(Some(restored));
+        } else {
+            let mut placement = self.state.placement()?;
+            placement.rcNormalPosition.top -= top;
+            placement.showCmd = SW_HIDE.0 as u32;
+            self.state.border_offset.set_top(top);
+            // SAFETY: This placement belongs to the still-hidden window being created.
+            if let Err(error) = unsafe { SetWindowPlacement(self.hwnd, &placement) } {
+                self.state.border_offset.set_top(0);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+        // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
+        // SAFETY: The message carries only the window token and signed screen coordinates.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(self.validation_number),
+                screen_position,
+            )
+        }
+        .log_err();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -624,6 +666,8 @@ impl WindowsWindow {
         configure_dwm_dark_mode(hwnd, appearance);
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
+        } else if hide_title_bar && windows_build_number >= 22000 {
+            this.reserve_visible_frame().log_err();
         }
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
@@ -676,22 +720,23 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
-        // clone this `Rc` to prevent early release of the pointer
         let this = self.inner.clone();
-        self.inner
-            .executor
-            .spawn(async move {
-                this.dialog_owner.when_idle().await;
-                if this.destroyed.get() {
-                    return;
-                }
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
-                }
-            })
-            .detach();
+        let destruction = self.inner.executor.spawn(async move {
+            this.dialog_owner.when_idle().await;
+            if this.destroyed.get() {
+                return;
+            }
+            // SAFETY: the owner thread still has a live HWND and no dialog is using it.
+            unsafe {
+                RevokeDragDrop(this.hwnd).log_err();
+                DestroyWindow(this.hwnd).log_err();
+            }
+        });
+        if let Some(platform) = self.inner.platform.upgrade() {
+            platform.track_window_destruction(destruction);
+        } else {
+            destruction.detach();
+        }
     }
 }
 
@@ -1117,6 +1162,19 @@ impl PlatformWindow for WindowsWindow {
 
         self.inner
             .update_ime_position(self.inner.hwnd, caret_position);
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.scale(self.scale_factor());
+        let mut screen = POINT {
+            x: position.x.as_f32().round() as i32,
+            y: position.y.as_f32().round() as i32,
+        };
+        // SAFETY: The window is alive and screen is a writable client point.
+        if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            self.request_window_menu(LPARAM(packed as isize));
+        }
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -1553,14 +1611,18 @@ pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
     /// Distance from the window rect's top-left corner to the client area's, in device pixels.
-    /// The frame is not always split evenly: windows without a system title bar keep the client
-    /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
+    /// Without a system title bar only the visible DWM border remains above the client.
     pub(crate) left_offset: Cell<i32>,
     pub(crate) top_offset: Cell<i32>,
     caption_height: Cell<i32>,
 }
 
 impl WindowBorderOffset {
+    fn set_top(&self, top: i32) {
+        let delta = top - self.top_offset.replace(top);
+        self.height_offset.set(self.height_offset.get() + delta);
+    }
+
     pub(crate) fn new(
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
@@ -1584,6 +1646,9 @@ impl WindowBorderOffset {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
+        if hide_title_bar && self.top_offset.get() > 0 {
+            new.set_top(visible_frame_thickness(hwnd).unwrap_or(self.top_offset.get()));
+        }
         self.left_offset.set(new.left_offset.get());
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
@@ -1784,6 +1849,20 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, b
     }
 }
 
+fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
+    let mut thickness = 0u32;
+    // SAFETY: The attribute writes a UINT into the supplied buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+            (&raw mut thickness).cast(),
+            std::mem::size_of_val(&thickness) as u32,
+        )?;
+    }
+    Ok(thickness as i32)
+}
+
 /// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
 fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
@@ -1892,6 +1971,163 @@ mod tests {
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
+
+    #[cfg(feature = "d3d11")]
+    fn with_custom_title_bar<T: 'static>(
+        inspect: impl FnOnce(&gpui::Window, super::HWND, Bounds<DevicePixels>) -> T + 'static,
+    ) -> anyhow::Result<Option<T>> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::rc::Rc;
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostQuitMessage};
+
+        let result = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let result = result.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, move |window, cx| {
+                    let RawWindowHandle::Win32(handle) =
+                        HasWindowHandle::window_handle(window).unwrap().as_raw()
+                    else {
+                        unreachable!()
+                    };
+                    let hwnd = HWND(handle.hwnd.get() as _);
+                    let requested = bounds.to_device_pixels(window.scale_factor());
+                    result.set(Some(inspect(window, hwnd, requested)));
+                    cx.new(|_| Empty)
+                });
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let _ = window.await;
+                        // SAFETY: This is the test's own UI thread.
+                        unsafe { PostQuitMessage(0) };
+                    })
+                    .detach();
+            }
+        });
+        if headless.get() {
+            return Ok(None);
+        }
+        Ok(Some(result.take().expect("window did not open")))
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+        if crate::util::windows_build_number() < 22000 {
+            return Ok(());
+        }
+        let Some((info, thickness, requested)) = with_custom_title_bar(|_, hwnd, requested| {
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: The window is alive and info has the required size.
+            unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+            (
+                info,
+                super::visible_frame_thickness(hwnd).unwrap(),
+                requested,
+            )
+        })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
+        assert_eq!(info.rcClient.top, requested.top().0);
+        assert_eq!(info.rcClient.bottom, requested.bottom().0);
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
+        use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
+        use gpui::DispatchEventResult;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                HTCAPTION, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            },
+        };
+
+        let Some((consumed, prevented, unhandled, explicit, expected)) =
+            with_custom_title_bar(|window, hwnd, bounds| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let request = || {
+                    let mut msg = MSG::default();
+                    // SAFETY: Inspect only this window's posted request, without entering a modal loop.
+                    unsafe {
+                        PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool()
+                    .then_some((
+                        i32::from(msg.lParam.signed_loword()),
+                        i32::from(msg.lParam.signed_hiword()),
+                    ))
+                };
+                let click = |result: DispatchEventResult| {
+                    inner
+                        .state
+                        .callbacks
+                        .input
+                        .set(Some(Box::new(move |_| result.clone())));
+                    let caption = Some(WPARAM(HTCAPTION as usize));
+                    // SAFETY: Both mouse messages carry coordinates, not pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_NCRBUTTONDOWN, caption, Some(LPARAM(0x0010_fffc)));
+                        SendMessageW(hwnd, WM_NCRBUTTONUP, caption, Some(LPARAM(0x0011_fffd)));
+                    }
+                    request()
+                };
+                let consumed = click(DispatchEventResult::default());
+                let prevented = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: true,
+                });
+                let unhandled = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                });
+                window.show_window_menu(point(px(32.), px(16.)));
+                let offset = size(px(32.), px(16.)).to_device_pixels(window.scale_factor());
+                let expected = (
+                    bounds.origin.x.0 + offset.width.0,
+                    bounds.origin.y.0 + offset.height.0,
+                );
+                (consumed, prevented, unhandled, request(), expected)
+            })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(consumed, None);
+        assert_eq!(prevented, None);
+        assert_eq!(unhandled, Some((-3, 17)));
+        assert_eq!(explicit, Some(expected));
+        Ok(())
+    }
 
     fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
         WindowBorderOffset {

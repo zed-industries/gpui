@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Pull requests only run the jobs their changed paths can affect. Pushes and
-  # the merge queue run everything.
+  # Pull requests run affected jobs. The merge queue runs everything unless
+  # the entire group changes only documentation. Pushes always run everything.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -51,10 +51,14 @@ jobs:
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           if [[ "$EVENT" == pull_request ]]; then
             git diff --name-only --no-renames -z HEAD^1 HEAD | .github/scripts/ci-changes.sh
+          elif [[ "$EVENT" == merge_group && -n "$GROUP_BASE" ]] && git cat-file -e "$GROUP_BASE^{commit}"; then
+            git diff --name-only --no-renames -z "$GROUP_BASE" HEAD | .github/scripts/ci-changes.sh --merge-group
           else
+            # A multi-PR group's base may be outside the shallow checkout.
             .github/scripts/ci-changes.sh --all
           fi | tee -a "$GITHUB_OUTPUT"
 
