@@ -65,7 +65,7 @@ The title can change without breaking links.
 
 ## Cutting a release
 
-Start with a clean checkout of the intended release commit and full Git
+Start with a clean, complete checkout of the intended release commit and full Git
 history. From the repository root, run, for example:
 
 ```sh

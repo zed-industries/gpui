@@ -32,7 +32,7 @@ function parseFragment(path, slug, source) {
     throw new Error(
       `${path}: invalid PR attribution; omit the PR link for new entries`,
     );
-  const linked = /\[[^\]]+\]\(#migration\)/.test(summary);
+  const linked = /\[.+\]\(#migration\)/.test(summary);
   const hasSection = rest.length > 0;
   if (linked !== hasSection || summary.includes(migrationUrl))
     throw new Error(
@@ -42,22 +42,15 @@ function parseFragment(path, slug, source) {
   let migration;
   if (linked) {
     const heading = rest.shift();
-    const body = rest.join("\n\n").trim();
-    if (!/^## \S[^\n]*$/.test(heading) || heading.includes("{#") || !body)
+    const body = rest.join("\n\n");
+    if (
+      !/^## \S[^\n]*$/.test(heading) ||
+      heading.includes("{#") ||
+      !body.trim()
+    )
       throw new Error(
         `${path}: expected ## Title, a blank line and migration steps`,
       );
-    // Code examples can contain comments that look like Markdown headings.
-    let fence;
-    for (const line of body.split("\n")) {
-      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-      if (fence) {
-        if (marker?.startsWith(fence)) fence = undefined;
-      } else if (marker) fence = marker;
-      else if (/^ {0,3}#{1,3}(\s|$)/.test(line))
-        throw new Error(`${path}: only one migration section is allowed`);
-    }
-    if (fence) throw new Error(`${path}: unclosed code fence`);
     migration = `#${heading} {#${slug}}\n\n${body}`;
   }
   return {
@@ -69,16 +62,42 @@ function parseFragment(path, slug, source) {
   };
 }
 
+// Check the same headings before and after archiving a migration. Ignore
+// Markdown examples, which can include headings with real migration IDs.
+function checkHeadings(path, markdown, ids) {
+  let fence;
+  for (const [index, line] of markdown.split("\n").entries()) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker)
+        fence = undefined;
+      continue;
+    }
+    if (marker) {
+      fence = marker;
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]|$)/.exec(line);
+    if (!heading) continue;
+    const pending = path !== guidePath;
+    if (pending && index > 0 && heading[1].length <= 3)
+      throw new Error(`${path}: only one migration section is allowed`);
+    const id = /\s\{#([\w-]+)\}\s*$/.exec(line)?.[1];
+    if (!id) continue;
+    if (ids.has(id) || (pending && /^v\d+-\d+-\d+$/.test(id)))
+      throw new Error(`${path}: duplicate or reserved migration ID ${id}`);
+    ids.add(id);
+  }
+  if (fence) throw new Error(`${path}: unclosed code fence`);
+}
+
 export function readRelease(root) {
   const read = (path) =>
     readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n");
   const notes = read(notesPath);
   const guide = read(guidePath);
   const ids = new Set();
-  for (const [, id] of guide.matchAll(/^#+ .* \{#([\w-]+)\}$/gm)) {
-    if (ids.has(id)) throw new Error(`${guidePath}: duplicate ID ${id}`);
-    ids.add(id);
-  }
+  checkHeadings(guidePath, guide, ids);
   const summaries = new Set();
   const fragments = [];
   const list = (path) => readdirSync(join(root, path), { withFileTypes: true });
@@ -96,13 +115,7 @@ export function readRelease(root) {
       const summary = fragment.summary.replace(attribution, "");
       if (summaries.has(summary)) throw new Error(`${path}: duplicate summary`);
       summaries.add(summary);
-      if (fragment.migration) {
-        if (ids.has(slug) || /^v\d+-\d+-\d+$/.test(slug))
-          throw new Error(
-            `${path}: duplicate or reserved migration ID ${slug}`,
-          );
-        ids.add(slug);
-      }
+      if (fragment.migration) checkHeadings(path, fragment.migration, ids);
       fragments.push({ ...fragment, category: dir.name });
     }
   }

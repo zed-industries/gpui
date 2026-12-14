@@ -76,6 +76,21 @@ function main([command, version, flag, date, ...extra]) {
       "Commit pending changes to release notes and migrations first",
     );
 
+  // Sparse checkouts can be clean and have full history while omitting files.
+  const paths = new Set(input.fragments.map(({ path }) => path));
+  const tracked = git(
+    "ls-tree",
+    "-r",
+    "--name-only",
+    "HEAD",
+    "--",
+    "release_notes",
+  );
+  for (const path of tracked.split("\n")) {
+    if (path !== "release_notes/README.md" && !paths.has(path))
+      throw new Error(`Missing ${path}; cut releases from a complete checkout`);
+  }
+
   const { notes, guide } = renderRelease(input, { version, date, pullRequest });
   writeFileSync(notesPath, notes);
   if (guide !== input.guide) writeFileSync(guidePath, guide);

@@ -44,8 +44,56 @@ function fixture(t) {
       message,
     );
   }
-  return { write, read, notes, commit };
+  return { write, read, notes, commit, run, cwd };
 }
+
+test("release refuses to omit tracked fragments in a sparse checkout", (t) => {
+  const { write, read, notes, commit, run, cwd } = fixture(t);
+  mkdirSync(join(cwd, "release_notes/fixed"));
+  write(fragment, "gpui: Rename an API.");
+  write("release_notes/fixed/layout.md", "gpui: Fix layout.");
+  commit("Two changes (#42)");
+  run("git", "sparse-checkout", "set", "--cone", "docs", "release_notes/fixed");
+  assert.throws(() => read(fragment), { code: "ENOENT" });
+  assert.throws(
+    () => notes("release", "0.3.0", "--date", "2027-01-15"),
+    /new-api.md/,
+  );
+  assert.equal(read("RELEASE_NOTES.md"), "# Notes\n\n## Unreleased\n");
+  assert.equal(read("release_notes/fixed/layout.md"), "gpui: Fix layout.");
+});
+
+test("migration link text can contain indexing expressions", (t) => {
+  const { write, notes } = fixture(t);
+  write(
+    fragment,
+    "gpui: [Replace `items[i]`](#migration).\n\n## Steps\n\nUse `get`.",
+  );
+  assert.ok(
+    notes("preview").includes(
+      "[Replace `items[i]`](https://gpui.rs/docs/reference/migrations/#new-api)",
+    ),
+  );
+});
+
+test("migration examples keep their first line indented through release", (t) => {
+  const { write, read, notes, commit } = fixture(t);
+  const example = "    old();\n    new();";
+  write(fragment, `gpui: [See](#migration).\n\n## Steps\n\n${example}`);
+  commit("Example (#42)");
+  assert.ok(notes("preview").includes(example));
+  notes("release", "0.3.0", "--date", "2027-01-15");
+  assert.ok(read(guide).includes(example));
+});
+
+test("migration subheadings cannot reuse a published anchor", (t) => {
+  const { write, notes } = fixture(t);
+  write(
+    fragment,
+    "gpui: [See](#migration).\n\n## Steps\n\n#### More {#older}\n\nUpdate.",
+  );
+  assert.throws(() => notes("check"), /new-api.md.*older/);
+});
 
 test("cut preserves links and attributes the introducing PR, not the edit", (t) => {
   const { write, read, notes, commit } = fixture(t);
