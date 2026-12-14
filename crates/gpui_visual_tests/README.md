@@ -111,10 +111,14 @@ they don't cover draw with the tofu font described below. `tests/compare.rs` tes
 
 Scenes draw text only with fonts in the repository: IBM Plex Sans and Lilex from
 `assets/fonts`, the `GpuiTest*` fonts from `crates/gpui/test_fonts`, and, in `fonts/`, the
-Noto fonts for Arabic, Hebrew, Devanagari and CJK text (see `fonts/noto/README.md`). Every
-text style falls back through the Noto fonts to `GpuiVisualTofu`, which draws every character
+Noto fonts for Arabic, Hebrew, Devanagari and CJK text (see `fonts/noto/README.md`). Native
+text falls back through the Noto fonts to `GpuiVisualTofu`, which draws every character
 as a crossed box. A character no bundled font covers therefore shows as that box instead of in
 whatever font the machine has. `fonts/make_tofu_font.py` generates the tofu font.
+
+SVG text uses a separate font database, populated only with the embedded fonts in `FONTS`
+in `src/render.rs`. Order matters: the `sprites` scene relies on Lilex being the first
+font after IBM Plex Sans that covers `│` (U+2502). Its two `Å│Å` samples should be identical.
 
 The CJK font is 16 MB, so it isn't in the repository. Download it once before rendering or
 running the tests:

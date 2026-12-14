@@ -130,12 +130,13 @@ impl SceneRenderer {
     pub fn new() -> Result<Self> {
         gpui_platform::current_headless_renderer()?
             .context("this platform has no headless renderer")?;
-        let cx = HeadlessAppContext::with_platform(
+        let mut cx = HeadlessAppContext::with_platform(
             gpui_platform::current_text_system(),
             Arc::new(()),
             gpui_platform::current_headless_renderer,
         );
         cx.text_system().add_fonts(bundled_fonts()?)?;
+        cx.update(|app| app.svg_renderer().init_test_fonts(FONTS));
         Ok(Self { cx })
     }
 

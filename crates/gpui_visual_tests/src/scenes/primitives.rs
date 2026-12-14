@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::{
-    cells::{Grid, label, painted, scene_root},
+    cells::{Grid, label, labeled_row, painted, scene_root},
     scene::{Palette, SceneSpec, element_view},
     scenes::images,
 };
@@ -1107,7 +1107,10 @@ pub(crate) fn sprites() -> SceneSpec {
          zone plate of concentric rings minified, where new rings that don't follow the \
          source's are aliasing; and a 64 px field of hues, light at the top and dark at the \
          bottom, with corner radii 0, 8 and full, and in grayscale. Images must not \
-         bleed colors from the atlas at their edges.",
+         bleed colors from the atlas at their edges. SVG text below the grid shows Plex \
+         regular, semibold, italic and monospaced Lilex. Below that, only the digits are \
+         bold Lilex at 12 and 20 px. The two Å│Å samples must match: Plex lacks │, so \
+         the first falls back to Lilex and the second selects it explicitly.",
         size(px(540.), px(560.)),
         |palette, _, cx| {
             let palette = *palette;
@@ -1167,7 +1170,17 @@ pub(crate) fn sprites() -> SceneSpec {
                         "hues 0/r=8/full/gray",
                         ["0", "r=8", "full", "grayscale"].map(hue_cell),
                     );
-                scene_root(&palette, "sprites").child(grid)
+                scene_root(&palette, "sprites")
+                    .child(grid)
+                    .child(labeled_row(
+                        &palette,
+                        "SVG text / fallback",
+                        svg()
+                            .data(images::TEXT_SVG)
+                            .w(px(344.))
+                            .h(px(40.))
+                            .text_color(palette.text),
+                    ))
             })
         },
     )
