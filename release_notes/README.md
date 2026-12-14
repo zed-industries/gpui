@@ -28,6 +28,21 @@ release command gets the PR number from the commit that added the file.
 Run `./script/release-notes check` and `./script/release-notes preview`
 from the repository root with Node.js 22.23.4 or newer. No packages needed.
 
+## Previewing an upgrade between Git commits
+
+If you pin GPUI to a Git revision, run `./script/release-notes preview OLD..NEW`
+with your current and target commit SHAs. For example, to upgrade to `HEAD`:
+
+```sh
+./script/release-notes preview b8373bb27291..HEAD
+```
+
+Use commits on the same first-parent history. The preview includes fragments
+added after `OLD` through `NEW`, using their text at `NEW` or just before a
+release consumed them. It ignores uncommitted changes and prints only the
+selected notes and migration steps. Changes predating the fragment system
+aren't tracked individually.
+
 ## Documenting migrations
 
 Keep simple fixes like renames in the summary. If upgrading takes multiple
