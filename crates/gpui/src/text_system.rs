@@ -369,15 +369,18 @@ impl TextSystem {
     /// Try the requested families in order before using the system fallback stack.
     pub(crate) fn resolve_font_stack(
         &self,
-        mut fonts: impl Iterator<Item = Font>,
+        mut font: Font,
+        mut families: impl Iterator<Item = SharedString>,
     ) -> Option<FontId> {
         let mut ids = self.font_ids_by_font.upgradable_read();
-        while let Some(mut font) = fonts.next() {
+        let default_family = font.family.clone();
+        while let Some(family) = families.next() {
+            font.family = family;
             let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
                 continue;
             };
-            let fallbacks = fonts
-                .map(|font| font.family.to_string())
+            let fallbacks = families
+                .map(|family| family.to_string())
                 .collect::<Vec<_>>();
             if !fallbacks.is_empty() {
                 font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
@@ -387,11 +390,18 @@ impl TextSystem {
             }
             return Some(id);
         }
-        std::iter::once(&Font::default())
-            .chain(&self.fallback_font_stack)
-            .find_map(|font| match self.lookup_font(&mut ids, font) {
-                CachedFont::Direct(id) => Some(id),
-                CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+        std::iter::once(default_family)
+            .chain(
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| fallback.family.clone()),
+            )
+            .find_map(|family| {
+                font.family = family;
+                match self.lookup_font(&mut ids, &font) {
+                    CachedFont::Direct(id) => Some(id),
+                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+                }
             })
     }
 

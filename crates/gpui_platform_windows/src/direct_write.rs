@@ -2434,16 +2434,48 @@ mod tests {
 
     #[test]
     fn font_data_preserves_collection_face_index() -> Result<()> {
+        let collection = test_font_collection([
+            include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf"),
+            include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf"),
+        ]);
         let system = DirectWriteTextSystem::new()?;
-        let id = system.font_id(&gpui::font("Cambria Math"))?;
-        let data = system.font_data(id).context("missing Cambria Math data")?;
-        assert!(data.data.as_ref().as_ref().starts_with(b"ttcf"));
-        assert_eq!(data.index, 1);
-        let regular = system.font_id(&gpui::font("Cambria"))?;
-        let regular = system.font_data(regular).context("missing Cambria data")?;
-        assert_eq!(regular.index, 0);
-        assert!(Arc::ptr_eq(&data.data, &regular.data));
+        system.add_fonts(vec![Cow::Owned(collection.clone())])?;
+        let load = |family| {
+            let id = system.font_id(&gpui::font(family))?;
+            system
+                .font_data(id)
+                .with_context(|| format!("missing {family} data"))
+        };
+        let first = load("GpuiTestFeatures")?;
+        let second = load("GpuiTestWithoutM")?;
+        assert_eq!((first.index, second.index), (0, 1));
+        assert!(first.data.as_ref().as_ref() == collection);
+        assert!(Arc::ptr_eq(&first.data, &second.data));
         Ok(())
+    }
+
+    fn test_font_collection(fonts: [&[u8]; 2]) -> Vec<u8> {
+        let mut collection = b"ttcf".to_vec();
+        collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        collection.extend_from_slice(&(fonts.len() as u32).to_be_bytes());
+        let directory_start = collection.len();
+        collection.resize(directory_start + 4 * fonts.len(), 0);
+        for (index, font) in fonts.into_iter().enumerate() {
+            collection.resize(collection.len().next_multiple_of(4), 0);
+            let start = collection.len();
+            let offset = u32::try_from(start).unwrap();
+            let entry = directory_start + 4 * index;
+            collection[entry..entry + 4].copy_from_slice(&offset.to_be_bytes());
+            collection.extend_from_slice(font);
+            // TTC table offsets are relative to the collection, not the face.
+            let table_count = usize::from(u16::from_be_bytes(font[4..6].try_into().unwrap()));
+            let tables = &mut collection[start + 12..start + 12 + table_count * 16];
+            for record in tables.chunks_exact_mut(16) {
+                let table_offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(offset + table_offset).to_be_bytes());
+            }
+        }
+        collection
     }
 
     #[test]

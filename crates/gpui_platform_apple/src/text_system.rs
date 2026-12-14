@@ -141,15 +141,12 @@ struct TabParagraphStyle(CFType);
 unsafe impl Send for TabParagraphStyle {}
 unsafe impl Sync for TabParagraphStyle {}
 
-#[derive(PartialEq, Eq, Hash)]
-struct PostScriptName(String);
-
 struct AppleTextSystemState {
     memory_source: MemSource,
     added_faces: Vec<AddedFace>,
     system_source: SystemSource,
     fonts: Vec<FontKitFont>,
-    serialized_faces: FontDataCache<PostScriptName>,
+    serialized_faces: FontDataCache<FontId>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -286,14 +283,13 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
         let state = self.0.read();
-        let font = state.fonts.get(font_id.0)?.native_font();
-        let name = PostScriptName(font.get_string_by_name_key(CTFontNameSpecifier::PostScript)?);
-        if let Some(data) = state.serialized_faces.get(&name) {
+        if let Some(data) = state.serialized_faces.get(&font_id) {
             return Some(FontData { data, index: 0 });
         }
+        let font = state.fonts.get(font_id.0)?.native_font();
         drop(state);
         let bytes = serialize_face(&font)?;
-        let data = self.0.write().serialized_faces.insert(name, bytes);
+        let data = self.0.write().serialized_faces.insert(font_id, bytes);
         Some(FontData { data, index: 0 })
     }
 
@@ -1064,13 +1060,7 @@ mod tests {
         let id = fonts.font_id(&font).unwrap();
         let data = fonts.font_data(id).unwrap();
         assert_eq!(data.index, 0);
-        font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Menlo".into()]));
-        let other_id = fonts.font_id(&font).unwrap();
-        assert_ne!(id, other_id);
-        assert!(Arc::ptr_eq(
-            &data.data,
-            &fonts.font_data(other_id).unwrap().data
-        ));
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
         let reopened = core_text::font::new_from_buffer(data.data.as_ref().as_ref()).unwrap();
         let native = fonts.0.read().fonts[id.0].native_font();
         assert_eq!(

@@ -46,6 +46,20 @@ pub(crate) enum SvgContent<'a> {
     Parsed(&'a ParsedSvg),
 }
 
+impl SvgContent<'_> {
+    pub(crate) fn atlas_path(self, path: &SharedString) -> SharedString {
+        // Keep ordinary asset paths allocation-free, but escape the namespace
+        // reserved for generated keys even when the asset name is itself a key.
+        match self {
+            Self::Embedded if path.starts_with("__") => format!("__embedded_svg__{path}").into(),
+            Self::Bytes(_) if !path.starts_with("__binary_svg__") => {
+                format!("__bytes_svg__{path}").into()
+            }
+            Self::Embedded | Self::Bytes(_) | Self::Parsed(_) => path.clone(),
+        }
+    }
+}
+
 /// The font of an SVG `<text>` element, as the values of its presentation attributes.
 #[derive(Clone, Copy, Debug)]
 pub struct SvgTextFont<'a> {
@@ -317,28 +331,25 @@ struct SvgFonts<'a>(&'a TextSystem);
 impl FontResolver for SvgFonts<'_> {
     fn select_font(&self, font: &usvg::Font) -> Option<FontKey> {
         let generic = |family| self.0.platform().generic_font_family(family);
-        let fonts = font.families().iter().filter_map(|family| {
-            let family = match family {
-                usvg::FontFamily::Named(name) => name.clone().into(),
-                usvg::FontFamily::Serif => generic(GenericFontFamily::Serif)?,
-                usvg::FontFamily::SansSerif => generic(GenericFontFamily::SansSerif)?,
-                usvg::FontFamily::Monospace => generic(GenericFontFamily::Monospace)?,
-                usvg::FontFamily::Cursive => generic(GenericFontFamily::Cursive)?,
-                usvg::FontFamily::Fantasy => generic(GenericFontFamily::Fantasy)?,
-            };
-            Some(Font {
-                family,
-                weight: FontWeight(f32::from(font.weight())),
-                style: match font.style() {
-                    usvg::FontStyle::Normal => FontStyle::Normal,
-                    usvg::FontStyle::Italic => FontStyle::Italic,
-                    usvg::FontStyle::Oblique => FontStyle::Oblique,
-                },
-                ..Font::default()
-            })
+        let families = font.families().iter().filter_map(|family| match family {
+            usvg::FontFamily::Named(name) => Some(name.clone().into()),
+            usvg::FontFamily::Serif => generic(GenericFontFamily::Serif),
+            usvg::FontFamily::SansSerif => generic(GenericFontFamily::SansSerif),
+            usvg::FontFamily::Monospace => generic(GenericFontFamily::Monospace),
+            usvg::FontFamily::Cursive => generic(GenericFontFamily::Cursive),
+            usvg::FontFamily::Fantasy => generic(GenericFontFamily::Fantasy),
         });
+        let descriptor = Font {
+            weight: FontWeight(f32::from(font.weight())),
+            style: match font.style() {
+                usvg::FontStyle::Normal => FontStyle::Normal,
+                usvg::FontStyle::Italic => FontStyle::Italic,
+                usvg::FontStyle::Oblique => FontStyle::Oblique,
+            },
+            ..Font::default()
+        };
         self.0
-            .resolve_font_stack(fonts)
+            .resolve_font_stack(descriptor, families)
             .map(|id| FontKey(id.0 as u64))
     }
 
@@ -416,6 +427,12 @@ mod tests {
 
         fn font_id(&self, descriptor: &Font) -> Result<FontId> {
             match descriptor.family.as_ref() {
+                ".SystemUIFont"
+                    if descriptor.weight == FontWeight::BOLD
+                        && descriptor.style == FontStyle::Italic =>
+                {
+                    Ok(FontId(0))
+                }
                 "IBM Plex Sans" => Ok(FontId(0)),
                 "Lilex" => Ok(FontId(1)),
                 name => anyhow::bail!("unknown font: {name}"),
@@ -618,6 +635,21 @@ mod tests {
             &first.font(FontKey(0)).unwrap().data,
             &second.font(FontKey(0)).unwrap().data
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_family_retains_weight_and_style() -> Result<()> {
+        let ParsedSvg(tree) = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+                <text id="line" y="25" font-family="Missing" font-weight="bold" font-style="italic">A</text>
+            </svg>"#,
+        )?;
+        let Some(usvg::Node::Text(line)) = tree.node_by_id("line") else {
+            panic!("expected a text node");
+        };
+        let glyph = &line.layouted()[0].positioned_glyphs[0];
+        assert!(tree.font(glyph.font).unwrap().as_bytes() == IBM_PLEX_REGULAR);
         Ok(())
     }
 

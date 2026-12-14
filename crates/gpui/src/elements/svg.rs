@@ -645,6 +645,7 @@ mod tests {
             assert_eq!(pixels[3], 255);
             assert_eq!(pixels[pixels.len() - 1], 0);
             let svg = cx.fetch_asset::<SvgAsset>(&icon).unwrap().unwrap();
+            assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
             for width in [32, 64] {
                 let params = RenderSvgParams {
                     path: svg.atlas_path.clone(),

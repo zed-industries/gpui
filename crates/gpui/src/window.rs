@@ -6147,16 +6147,16 @@ impl Window {
             }),
         };
 
-        let Some(tile) =
-            self.sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let Some((size, bytes)) =
-                        cx.svg_renderer.render_alpha_mask(&params, content)?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
+        let key = RenderSvgParams {
+            path: content.atlas_path(&params.path),
+            size: params.size,
+        };
+        let Some(tile) = self.sprite_atlas.get_or_insert_with(key.into(), &mut || {
+            let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, content)? else {
+                return Ok(None);
+            };
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?
         else {
             return Ok(());
         };

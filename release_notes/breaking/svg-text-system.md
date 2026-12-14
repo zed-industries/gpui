@@ -10,6 +10,9 @@ yourself, replace `SvgRenderer::new(assets)` with
 with `TextSystem::add_fonts` before loading SVGs. The renderer no longer reads
 IBM Plex Sans or Lilex from hardcoded asset paths.
 
+The platform font descriptor supports weight and style but not `font-stretch`.
+SVGs that select a width within a family may render with the normal width.
+
 Custom `PlatformTextSystem` implementations must provide `font_data` to
 render SVG text. Implement `generic_font_family` and `fallback_font` to
 support generic family names and missing glyphs. Browser-only Canvas fonts
