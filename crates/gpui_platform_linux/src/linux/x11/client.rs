@@ -931,9 +931,7 @@ impl X11Client {
                 if event.type_ == state.atoms.XdndEnter {
                     state.xdnd_state.other_window = atom;
                     let atoms = &state.atoms;
-                    // File drops need URLs; a plain-text offer may contain only bare paths.
-                    let preference = [
-                        atoms.TextUriList,
+                    let supported_text = [
                         atoms.TEXT_PLAIN_UTF8,
                         atoms.TEXT_PLAIN,
                         atoms.UTF8_STRING,
@@ -941,7 +939,7 @@ impl X11Client {
                         atoms.STRING,
                     ];
                     state.xdnd_state.drag_type =
-                        xdnd_enter_atom(event.data, &preference, |source| {
+                        xdnd_enter_atom(event.data, atoms.TextUriList, &supported_text, |source| {
                             get_reply(
                                 || "Failed to get XDnD supported atoms",
                                 state.xcb_connection.get_property(
@@ -2375,27 +2373,36 @@ fn check_gtk_frame_extents_supported(
 
 fn xdnd_enter_atom(
     data: ClientMessageData,
-    preference: &[xproto::Atom],
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
     read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
 ) -> xproto::Atom {
     let [source, flags, first, second, third] = data.as_data32();
     if flags & 1 != 0 {
         let reply = read_type_list(source);
         let offered = reply.as_ref().and_then(|reply| reply.value32());
-        xdnd_preferred_atom(offered.into_iter().flatten(), preference)
+        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, supported_text)
     } else {
-        xdnd_preferred_atom([first, second, third].into_iter(), preference)
+        xdnd_preferred_atom([first, second, third], uri_list, supported_text)
     }
 }
 
 fn xdnd_preferred_atom(
-    offered: impl Iterator<Item = xproto::Atom>,
-    preference: &[xproto::Atom],
+    offered: impl IntoIterator<Item = xproto::Atom>,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
 ) -> xproto::Atom {
-    offered
-        .filter_map(|atom| preference.iter().position(|&preferred| preferred == atom))
-        .min()
-        .map_or(x11rb::NONE, |rank| preference[rank])
+    let mut fallback = None;
+    for atom in offered {
+        // File drops need URLs; a plain-text offer may contain only bare paths.
+        if atom == uri_list {
+            return atom;
+        }
+        if fallback.is_none() && supported_text.contains(&atom) {
+            fallback = Some(atom);
+        }
+    }
+    fallback.unwrap_or(x11rb::NONE)
 }
 
 fn xdnd_send_finished(
@@ -2898,7 +2905,7 @@ mod tests {
         let plain_utf8: xproto::Atom = 11;
         let uri_list: xproto::Atom = 12;
         let extra: xproto::Atom = 13;
-        let supported = [uri_list, plain_utf8, plain];
+        let supported_text = [plain_utf8, plain];
 
         let inline = ClientMessageEvent::new(
             32,
@@ -2920,10 +2927,10 @@ mod tests {
             ..Default::default()
         };
 
-        let inline_target = xdnd_enter_atom(inline.data, &supported, |_| {
+        let inline_target = xdnd_enter_atom(inline.data, uri_list, &supported_text, |_| {
             panic!("inline XdndEnter should not read XdndTypeList");
         });
-        let property_target = xdnd_enter_atom(property.data, &supported, |window| {
+        let property_target = xdnd_enter_atom(property.data, uri_list, &supported_text, |window| {
             assert_eq!(window, source);
             Some(reply)
         });
@@ -2931,13 +2938,21 @@ mod tests {
     }
 
     #[test]
-    fn xdnd_enter_falls_back_to_supported_text_or_none() {
+    fn xdnd_enter_falls_back_to_first_supported_text_or_none() {
         let plain = 10;
+        let plain_utf8 = 11;
+        let uri_list = 12;
         let unsupported = 20;
-        let supported = [12, 11, plain];
-        for (offered, expected) in [(plain, plain), (unsupported, x11rb::NONE)] {
-            let data = ClientMessageData::from([100, 5 << 24, offered, 0, 0]);
-            assert_eq!(xdnd_enter_atom(data, &supported, |_| None), expected);
+        let supported_text = [plain_utf8, plain];
+        for ([first, second, third], expected) in [
+            ([unsupported, plain, plain_utf8], plain),
+            ([unsupported, 0, 0], x11rb::NONE),
+        ] {
+            let data = ClientMessageData::from([100, 5 << 24, first, second, third]);
+            assert_eq!(
+                xdnd_enter_atom(data, uri_list, &supported_text, |_| None),
+                expected
+            );
         }
     }
 
