@@ -32,7 +32,7 @@ jobs:
       - name: Run example tests
         run: cargo test --locked -p gpui --examples --features test-support
       - name: Run hot reload tests
-        run: cargo test --locked -p gpui --lib --features hot-reload hot_reload::
+        run: 'cargo test --locked -p gpui --lib --features hot-reload hot_reload::'
 
   platform:
     if: github.repository == 'zed-industries/gpui'
