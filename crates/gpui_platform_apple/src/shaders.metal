@@ -24,6 +24,15 @@ float4 tile_texel_centers(AtlasTile tile, constant Size_DevicePixels *atlas_size
 float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixels bounds,
                                Bounds_ScaledPixels clip_bounds, TransformationMatrix transformation);
 
+// Element transformations (`Window::with_element_transformation`) on quads,
+// shadows and polychrome sprites. A transformed primitive is drawn from its whole
+// transformed rectangle; the fragment maps its window position back into the
+// primitive's own space for the SDF and clips against the content mask itself.
+bool is_unit_transformation(TransformationMatrix t);
+float2 apply_transformation(TransformationMatrix t, float2 p);
+float2 untransform_point(TransformationMatrix t, float2 p);
+bool outside_bounds(float2 p, Bounds_ScaledPixels b);
+
 struct ClippedVertex {
   float2 position;
   // The corner as a fraction of the original bounds.
@@ -74,7 +83,8 @@ float quad_depth(uint quad_id, float depth_scale) {
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+         !has_border(quad.border_widths) &&
+         is_unit_transformation(quad.transformation);
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -91,13 +101,21 @@ vertex QuadFragmentInput quad_vertex(
   }
 
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  bool transformed = !is_unit_transformation(quad.transformation);
+  float4 device_position;
+  if (transformed) {
+    float2 position = unit_vertex * float2(quad.bounds.size.width, quad.bounds.size.height) +
+                      float2(quad.bounds.origin.x, quad.bounds.origin.y);
+    device_position = to_device_position_impl(
+        apply_transformation(quad.transformation, position), viewport_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+  }
   device_position.z = quad_depth(quad_id, *depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
-  bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  bool simple = !transformed && !is_shaped(quad) && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
 
   return QuadFragmentInput{
@@ -115,13 +133,20 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   Quad quad = quads[input.quad_id];
+  float2 frag_position = input.position.xy;
+  if (!is_unit_transformation(quad.transformation)) {
+    if (outside_bounds(frag_position, quad.content_mask.bounds)) {
+      discard_fragment();
+    }
+    frag_position = untransform_point(quad.transformation, frag_position);
+  }
   float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+                                       quad.bounds, frag_position);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
   float2 half_size = size / 2.0;
-  float2 point = input.position.xy - float2(quad.bounds.origin.x, quad.bounds.origin.y);
+  float2 point = frag_position - float2(quad.bounds.origin.x, quad.bounds.origin.y);
   float2 center_to_point = point - half_size;
 
   // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -560,10 +585,15 @@ vertex ShadowFragmentInput shadow_vertex(
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 device_position;
+  if (!is_unit_transformation(shadow.transformation)) {
+    device_position = to_device_position_transformed(unit_vertex, shadow.bounds,
+                                                     shadow.transformation, viewport_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+  }
   float4 color = hsla_to_rgba(shadow.color);
   PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
       float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
@@ -583,10 +613,17 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
                                 [[buffer(ShadowInputIndex_Shadows)]]) {
   Shadow shadow = shadows[input.shadow_id];
+  float2 frag_position = input.position.xy;
+  if (!is_unit_transformation(shadow.transformation)) {
+    if (outside_bounds(frag_position, shadow.content_mask.bounds)) {
+      discard_fragment();
+    }
+    frag_position = untransform_point(shadow.transformation, frag_position);
+  }
 
   float alpha;
   if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.shape_bounds,
+    float distance = quad_sdf(frag_position, shadow.shape_bounds,
                               shadow.shape_corner_radii);
     alpha = saturate(0.5 - distance);
   } else {
@@ -595,7 +632,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     float2 center = origin + size / 2.;
     PreparedBlurredRoundedRect blur = {input.blur_shape, input.blur_r1,
                                        input.blur_exponent, input.blur_scale};
-    alpha = blurred_rounded_rect(input.position.xy - center, blur);
+    alpha = blurred_rounded_rect(frag_position - center, blur);
   }
 
   if (shadow.inset != 0u) {
@@ -603,7 +640,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
     float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        quad_sdf(frag_position, shadow.bounds, shadow.corner_radii);
     alpha *= saturate(0.5 - element_distance);
   }
 
@@ -732,13 +769,20 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   PolychromeSprite sprite = sprites[sprite_id];
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
-  float2 tile_position =
-      to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
-  bool simple =
+  bool transformed = !is_unit_transformation(sprite.transformation);
+  float4 device_position;
+  float2 tile_position;
+  if (transformed) {
+    device_position = to_device_position_transformed(unit_vertex, sprite.bounds,
+                                                     sprite.transformation, viewport_size);
+    tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+  } else {
+    ClippedVertex clipped =
+        clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
+    device_position = to_device_position_impl(clipped.position, viewport_size);
+    tile_position = to_tile_position(clipped.unit_vertex, sprite.tile, atlas_size);
+  }
+  bool simple = !transformed &&
       !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
   return PolychromeSpriteFragmentInput{
       device_position,
@@ -763,6 +807,13 @@ fragment float4 polychrome_sprite_fragment(
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
+  float2 frag_position = input.position.xy;
+  if (!is_unit_transformation(sprite.transformation)) {
+    if (outside_bounds(frag_position, sprite.content_mask.bounds)) {
+      discard_fragment();
+    }
+    frag_position = untransform_point(sprite.transformation, frag_position);
+  }
   if (sprite.grayscale) {
     float grayscale = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
     color.r = grayscale;
@@ -770,7 +821,7 @@ fragment float4 polychrome_sprite_fragment(
     color.b = grayscale;
   }
   float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+      quad_sdf(frag_position, sprite.bounds, sprite.corner_radii);
   color.a *= input.opacity * saturate(0.5 - distance);
   return color;
 }
@@ -1371,4 +1422,31 @@ bool has_border(Edges_ScaledPixels border_widths) {
 
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+}
+
+bool is_unit_transformation(TransformationMatrix t) {
+  return t.rotation_scale[0][0] == 1. && t.rotation_scale[0][1] == 0. &&
+         t.rotation_scale[1][0] == 0. && t.rotation_scale[1][1] == 1. &&
+         t.translation[0] == 0. && t.translation[1] == 0.;
+}
+
+float2 apply_transformation(TransformationMatrix t, float2 p) {
+  return float2(t.rotation_scale[0][0] * p.x + t.rotation_scale[0][1] * p.y + t.translation[0],
+                t.rotation_scale[1][0] * p.x + t.rotation_scale[1][1] * p.y + t.translation[1]);
+}
+
+float2 untransform_point(TransformationMatrix t, float2 p) {
+  float a = t.rotation_scale[0][0], b = t.rotation_scale[0][1];
+  float c = t.rotation_scale[1][0], d = t.rotation_scale[1][1];
+  float2 q = p - float2(t.translation[0], t.translation[1]);
+  float det = a * d - b * c;
+  if (det == 0.) {
+    return float2(-1.e9);
+  }
+  return float2(d * q.x - b * q.y, -c * q.x + a * q.y) / det;
+}
+
+bool outside_bounds(float2 p, Bounds_ScaledPixels b) {
+  return p.x < b.origin.x || p.y < b.origin.y ||
+         p.x >= b.origin.x + b.size.width || p.y >= b.origin.y + b.size.height;
 }

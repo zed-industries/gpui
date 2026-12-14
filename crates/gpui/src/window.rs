@@ -1568,6 +1568,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    pub(crate) element_transformation: TransformationMatrix,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -2778,6 +2779,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            element_transformation: TransformationMatrix::unit(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -5112,6 +5114,35 @@ impl Window {
         result
     }
 
+    /// Paint everything `f` paints transformed by `transformation`, which is applied
+    /// before any transformation already in effect. The matrix works in window
+    /// coordinates, in scaled pixels, so to rotate or scale an element about its center,
+    /// move the center to the origin and back:
+    /// `TransformationMatrix::unit().translate(center).rotate(angle).translate(-center)`.
+    ///
+    /// Layout, hit testing and the content mask are not affected: the content mask still
+    /// clips in window space. Quads, borders, shadows, images, SVGs and text follow it on
+    /// every renderer (Metal, wgpu, Direct3D 11). Paths and underlines are not transformed.
+    pub fn with_element_transformation<R>(
+        &mut self,
+        transformation: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let previous = self.element_transformation;
+        self.element_transformation = previous.compose(transformation);
+        let result = f(self);
+        self.element_transformation = previous;
+        result
+    }
+
+    /// The transform painted primitives pick up (see
+    /// [`Self::with_element_transformation`]).
+    #[inline]
+    pub fn element_transformation(&self) -> TransformationMatrix {
+        self.element_transformation
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5466,6 +5497,7 @@ impl Window {
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
+                transformation: self.element_transformation(),
             });
         }
     }
@@ -5511,6 +5543,7 @@ impl Window {
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
                 pad: 0,
+                transformation: self.element_transformation(),
             });
         }
     }
@@ -5585,6 +5618,8 @@ impl Window {
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            transformation: self.element_transformation(),
+            transformation_pad: [0; 2],
         };
         self.insert_quad(quad);
     }
@@ -5599,6 +5634,12 @@ impl Window {
 
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
+        // The split below masks strips in window space, which a transformed quad does
+        // not line up with, so it is drawn whole.
+        if quad.transformation != TransformationMatrix::unit() {
+            self.next_frame.scene.insert_primitive(quad);
+            return;
+        }
         if has_background && is_rectangle {
             self.next_frame.scene.insert_primitive(quad);
             return;
@@ -5842,7 +5883,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: self.element_transformation(),
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5852,7 +5893,7 @@ impl Window {
                     content_mask: state.content_mask,
                     color: state.color,
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: self.element_transformation(),
                 });
             }
         }
@@ -5920,6 +5961,7 @@ impl Window {
                 content_mask: state.content_mask,
                 tile,
                 opacity: self.element_opacity,
+                transformation: self.element_transformation(),
             });
         }
         Ok(())
@@ -5999,7 +6041,7 @@ impl Window {
             content_mask,
             color: color.opacity(element_opacity),
             tile,
-            transformation,
+            transformation: self.element_transformation().compose(transformation),
         };
         match animation {
             Some(animation) => self
@@ -6130,6 +6172,7 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
+            transformation: self.element_transformation(),
         });
         Ok(())
     }
@@ -11459,6 +11502,73 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_element_transformation_reaches_quads_and_shadows(cx: &mut TestAppContext) {
+        use crate::{BorderStyle, BoxShadow, TransformationMatrix, quad, radians};
+
+        test_paint_at_scales(cx, |window| {
+            let rotate = TransformationMatrix::unit().rotate(radians(0.05));
+            let grow = TransformationMatrix::unit().scale(size(1.05, 1.05));
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(20.)));
+            let corner_radii = Corners::all(px(4.));
+            let shadow = BoxShadow {
+                color: hsla(0., 0., 0., 0.3),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            };
+            let paint = |window: &mut Window| {
+                window.paint_drop_shadows(bounds, corner_radii, std::slice::from_ref(&shadow));
+                window.paint_quad(quad(
+                    bounds,
+                    corner_radii,
+                    hsla(0., 1., 0.5, 1.),
+                    px(1.),
+                    hsla(0.6, 1., 0.5, 1.),
+                    BorderStyle::Solid,
+                ));
+            };
+
+            window.next_frame.scene.clear();
+            window.with_element_transformation(rotate, |window| {
+                window.with_element_transformation(grow, |window| {
+                    assert_eq!(window.element_transformation(), rotate.compose(grow));
+                    paint(window);
+                });
+                assert_eq!(window.element_transformation(), rotate);
+            });
+            assert_eq!(
+                window.element_transformation(),
+                TransformationMatrix::unit()
+            );
+
+            let scene = &window.next_frame.scene;
+            // The border-strip split masks in window space, so a transformed quad stays whole.
+            assert_eq!(scene.quads.len(), 1);
+            assert_eq!(scene.quads[0].transformation, rotate.compose(grow));
+            assert_eq!(scene.shadows.len(), 1);
+            assert_eq!(scene.shadows[0].transformation, rotate.compose(grow));
+
+            window.next_frame.scene.clear();
+            paint(window);
+            let scene = &window.next_frame.scene;
+            assert!(!scene.quads.is_empty());
+            assert!(
+                scene
+                    .quads
+                    .iter()
+                    .all(|quad| quad.transformation == TransformationMatrix::unit())
+            );
+            assert!(
+                scene
+                    .shadows
+                    .iter()
+                    .all(|shadow| shadow.transformation == TransformationMatrix::unit())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_underline_exclusions_adversarial_permutations(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let style = UnderlineStyle {
@@ -12004,6 +12114,152 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_follows_element_transformation(cx: &mut TestAppContext) {
+        use crate::{
+            AnyElement, App, Element, GlobalElementId, InspectorElementId, LayoutId,
+            TransformationMatrix, radians,
+        };
+
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0xff0000))
+            }
+        }
+
+        /// Prepaints and paints its child under a transformation.
+        struct Transformed {
+            transformation: TransformationMatrix,
+            child: AnyElement,
+        }
+
+        impl Element for Transformed {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<crate::ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, ()) {
+                (self.child.request_layout(window, cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                window.with_element_transformation(self.transformation, |window| {
+                    self.child.prepaint(window, cx)
+                });
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                window.with_element_transformation(self.transformation, |window| {
+                    self.child.paint(window, cx)
+                });
+            }
+        }
+
+        struct Root {
+            transformation: TransformationMatrix,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Transformed {
+                    transformation: self.transformation,
+                    child: self
+                        .child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.)))
+                        .into_any_element(),
+                }
+            }
+        }
+
+        /// Updates the root, draws until no more frames are requested, and returns the
+        /// child's painted transformation and how many times it has rendered.
+        fn update_and_draw(
+            window: crate::WindowHandle<Root>,
+            child: &crate::Entity<Child>,
+            cx: &mut TestAppContext,
+            update: impl FnOnce(&mut Root),
+        ) -> (TransformationMatrix, usize) {
+            window
+                .update(cx, |root, _, cx| {
+                    update(root);
+                    cx.notify();
+                })
+                .expect("update root");
+            for _ in 0..3 {
+                let (transformation, renders, requested_frames) = cx
+                    .update_window(window.into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        let quads = &window.rendered_frame.scene.quads;
+                        assert_eq!(quads.len(), 1);
+                        (
+                            quads[0].transformation,
+                            child.read(cx).renders,
+                            window.simulate_next_frame(cx),
+                        )
+                    })
+                    .expect("draw window");
+                if requested_frames == 0 {
+                    return (transformation, renders);
+                }
+            }
+            panic!("cached child kept requesting frames");
+        }
+
+        let unit = TransformationMatrix::unit();
+        let tilted = unit.rotate(radians(0.05));
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            transformation: unit,
+            child: child.clone(),
+        });
+
+        // Changing the transformation redraws the child; an unchanged one reuses it.
+        assert_eq!(update_and_draw(window, &child, cx, |_| {}), (unit, 1));
+        assert_eq!(update_and_draw(window, &child, cx, |_| {}), (unit, 1));
+        let tilt = |root: &mut Root| root.transformation = tilted;
+        assert_eq!(update_and_draw(window, &child, cx, tilt), (tilted, 2));
+        assert_eq!(update_and_draw(window, &child, cx, |_| {}), (tilted, 2));
+        let straighten = |root: &mut Root| root.transformation = unit;
+        assert_eq!(update_and_draw(window, &child, cx, straighten), (unit, 3));
     }
 
     #[gpui::test]
