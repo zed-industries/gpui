@@ -1682,6 +1682,23 @@ impl Drop for ImeContext {
     }
 }
 
+fn is_gpui_modifier_vkey(vkey: VIRTUAL_KEY) -> bool {
+    matches!(
+        vkey,
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
+
 fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
@@ -1695,7 +1712,7 @@ where
     let modifiers = current_modifiers();
 
     match virtual_key {
-        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {
+        vkey if is_gpui_modifier_vkey(vkey) => {
             if state
                 .last_reported_modifiers
                 .get()
@@ -1992,10 +2009,17 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{hidden_titlebar_getobject_result, is_gpui_modifier_vkey};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        UI::{
+            Input::KeyboardAndMouse::{
+                VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+                VK_MENU, VK_NONAME, VK_PROCESSKEY, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+                VK_SHIFT, VK_SPACE,
+            },
+            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        },
     };
 
     #[test]
@@ -2022,5 +2046,37 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn gpui_modifier_vkey_matches_tracked_modifiers_only() {
+        for vkey in [
+            VK_SHIFT,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            assert!(is_gpui_modifier_vkey(vkey), "expected modifier: {vkey:?}");
+        }
+
+        for vkey in [
+            VIRTUAL_KEY(0xFF),
+            VK_NONAME,
+            VK_CAPITAL,
+            VK_PROCESSKEY,
+            VK_SPACE,
+        ] {
+            assert!(
+                !is_gpui_modifier_vkey(vkey),
+                "expected non-tracked vkey: {vkey:?}"
+            );
+        }
     }
 }
