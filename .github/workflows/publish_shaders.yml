@@ -107,6 +107,7 @@ jobs:
             exit 0
           }
           gh release create $env:TAG `
+            --latest=false `
             --target $env:GITHUB_SHA `
             --title "GPUI Precompiled D3D11 Shaders ($($env:HASH12))" `
             --notes "Precompiled Windows D3D11 shaders for \`gpui_renderer_d3d11\` (input digest \`$($env:DIGEST)\`, archive sha256 \`$($env:ARCHIVE_SHA)\`)." `
@@ -185,6 +186,7 @@ jobs:
             exit 0
           fi
           gh release create "$TAG" \
+            --latest=false \
             --target "$GITHUB_SHA" \
             --title "GPUI Precompiled Metal Shaders (${HASH12})" \
             --notes "Precompiled macOS Metal shaders for \`gpui_platform_apple\` (input digest \`${DIGEST}\`, archive sha256 \`${ARCHIVE_SHA}\`)." \
