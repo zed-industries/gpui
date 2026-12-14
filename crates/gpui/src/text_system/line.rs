@@ -1,8 +1,7 @@
 use crate::{
-    App, Bounds, DevicePixels, FontId, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams,
-    Result, SharedString, Size, StrikethroughStyle, TextAlign, UnderlineStyle, VisualRow, Window,
-    WindowTextSystem, WrapBoundary, WrappedLineLayout, black, fill, point, px, size,
-    underline_y_offset,
+    App, Bounds, DevicePixels, FontId, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
+    RenderGlyphParams, Result, SharedString, Size, StrikethroughStyle, TextAlign, UnderlineStyle,
+    Window, WindowTextSystem, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -138,13 +137,9 @@ impl ShapedLine {
         ),
     ) -> Result<()> {
         paint_line(
-            origin,
-            &self.layout,
-            line_height,
-            align,
-            align_width,
+            self.layout
+                .placement(origin, line_height, align, align_width),
             &self.decoration_runs,
-            &[],
             window,
             &mut paint_underline,
         )
@@ -164,17 +159,11 @@ impl ShapedLine {
             return Ok(());
         }
         paint_line_background(
-            origin,
-            &self.layout,
-            line_height,
-            align,
-            align_width,
+            self.layout
+                .placement(origin, line_height, align, align_width),
             &self.decoration_runs,
-            &[],
             window,
-        )?;
-
-        Ok(())
+        )
     }
 
     /// Split this shaped line at a byte index, returning `(prefix, suffix)`.
@@ -376,6 +365,23 @@ impl<'a> ShapedLineCursor<'a> {
 }
 
 impl LineLayout {
+    fn placement(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+    ) -> PlacedLine<'_> {
+        PlacedLine::new(
+            self,
+            &[],
+            line_height,
+            align,
+            align_width.unwrap_or(self.width),
+        )
+        .at(origin)
+    }
+
     /// Paint this layout to the window, using the given decoration runs to color
     /// glyphs and draw underlines and strikethroughs.
     ///
@@ -392,13 +398,8 @@ impl LineLayout {
         _cx: &mut App,
     ) -> Result<()> {
         paint_line(
-            origin,
-            self,
-            line_height,
-            align,
-            align_width,
+            self.placement(origin, line_height, align, align_width),
             decoration_runs,
-            &[],
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
@@ -423,13 +424,8 @@ impl LineLayout {
             return Ok(());
         }
         paint_line_background(
-            origin,
-            self,
-            line_height,
-            align,
-            align_width,
+            self.placement(origin, line_height, align, align_width),
             decoration_runs,
-            &[],
             window,
         )
     }
@@ -447,6 +443,20 @@ pub struct WrappedLine {
 }
 
 impl WrappedLine {
+    fn placement(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        bounds: Option<Bounds<Pixels>>,
+    ) -> PlacedLine<'_> {
+        let width = bounds
+            .map(|b| b.size.width)
+            .or(self.wrap_width)
+            .unwrap_or(self.unwrapped_layout.width);
+        self.placed(line_height, align, width).at(origin)
+    }
+
     /// The length of the underlying, unwrapped layout, in utf-8 bytes.
     pub fn len(&self) -> usize {
         self.layout.len()
@@ -462,24 +472,12 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        let align_width = match bounds {
-            Some(bounds) => Some(bounds.size.width),
-            None => self.layout.wrap_width,
-        };
-
         paint_line(
-            origin,
-            &self.layout.unwrapped_layout,
-            line_height,
-            align,
-            align_width,
+            self.placement(origin, line_height, align, bounds),
             &self.decoration_runs,
-            &self.wrap_boundaries,
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
-        )?;
-
-        Ok(())
+        )
     }
 
     /// Paint the background of line of text to the window.
@@ -492,26 +490,14 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        let align_width = match bounds {
-            Some(bounds) => Some(bounds.size.width),
-            None => self.layout.wrap_width,
-        };
-
         if !has_background(&self.decoration_runs) {
             return Ok(());
         }
         paint_line_background(
-            origin,
-            &self.layout.unwrapped_layout,
-            line_height,
-            align,
-            align_width,
+            self.placement(origin, line_height, align, bounds),
             &self.decoration_runs,
-            &self.wrap_boundaries,
             window,
-        )?;
-
-        Ok(())
+        )
     }
 }
 
@@ -544,13 +530,8 @@ impl DecorationCursor {
 }
 
 fn paint_line(
-    origin: Point<Pixels>,
-    layout: &LineLayout,
-    line_height: Pixels,
-    align: TextAlign,
-    align_width: Option<Pixels>,
+    line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
-    wrap_boundaries: &[WrapBoundary],
     window: &mut Window,
     paint_underline: &mut dyn FnMut(
         Range<usize>,
@@ -562,13 +543,9 @@ fn paint_line(
 ) -> Result<()> {
     window.invalidator.debug_assert_paint();
     let content_mask = window.content_mask();
-    let rows = VisualRow::rows(layout, wrap_boundaries);
     if is_outside_content_mask(
-        origin,
-        layout,
-        line_height,
+        line,
         decoration_runs,
-        rows.len(),
         &content_mask.bounds,
         window.text_system(),
     ) {
@@ -576,30 +553,29 @@ fn paint_line(
     }
 
     window.paint_layer(|window| {
+        let layout = line.layout;
+        let line_height = line.line_height;
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
-        let align_width = align_width.unwrap_or(layout.width);
         let mut glyph_state = window.glyph_paint_state();
         let mut glyph_metrics = GlyphMetrics::default();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
-        for (ix, row) in rows.enumerate() {
-            let row_y = origin.y + line_height * ix;
+        for placed in line.rows() {
+            let row_y = placed.origin.y;
             let mut active = 0..0;
             let mut color = black();
             let mut current_underline: Option<(Pixels, UnderlineStyle, Range<usize>)> = None;
             let mut current_strikethrough: Option<(Pixels, StrikethroughStyle)> = None;
-            let row_x = row.origin_x(origin.x, align, align_width);
-            let row_start = row.start_x();
             let underline_y = row_y + underline_y_offset;
             let strikethrough_y = row_y + (((layout.ascent * 0.5) + baseline_offset.y) * 0.5);
 
-            for (font_id, mut glyphs) in row.runs() {
+            for (font_id, mut glyphs) in placed.row.runs() {
                 let max_glyph_size = glyph_metrics.size(font_id, layout, window);
                 while let Some(glyph) = glyphs.first() {
-                    let glyph_origin = point(row_x + (glyph.position.x - row_start), row_y);
+                    let glyph_origin = point(placed.glyph_x(glyph), row_y);
 
                     if !active.contains(&glyph.index) {
                         let mut finished_underline = None;
@@ -696,7 +672,7 @@ fn paint_line(
                         color,
                     );
                     for glyph in span {
-                        let glyph_origin = point(row_x + (glyph.position.x - row_start), row_y);
+                        let glyph_origin = point(placed.glyph_x(glyph), row_y);
                         let max_glyph_bounds = Bounds {
                             origin: glyph_origin,
                             size: max_glyph_size,
@@ -728,7 +704,7 @@ fn paint_line(
                 continue;
             }
 
-            let end = row_x + row.width();
+            let end = placed.end_x();
             if let Some((start, style, range)) = current_underline {
                 let start = glyph_metrics.decoration_start(start, end);
                 paint_underline(
@@ -755,21 +731,18 @@ fn paint_line(
 /// each wrap, so the first row and the tallest run on the last row bound every glyph. Lines
 /// with underlines or strikethroughs are always painted, since those report to callers.
 fn is_outside_content_mask(
-    origin: Point<Pixels>,
-    layout: &LineLayout,
-    line_height: Pixels,
+    line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
-    row_count: usize,
     mask: &Bounds<Pixels>,
     text_system: &WindowTextSystem,
 ) -> bool {
     // Culling relies on wrapped rows only moving down, which a negative or NaN line height breaks.
-    if line_height < px(0.) || line_height.0.is_nan() {
+    if line.line_height < px(0.) || line.line_height.0.is_nan() {
         return false;
     }
-    let below_mask = origin.y >= mask.bottom();
+    let below_mask = line.origin.y >= mask.bottom();
     // Most lines start inside the mask, so rule them out before scanning the decorations.
-    if !below_mask && origin.y >= mask.top() {
+    if !below_mask && line.origin.y >= mask.top() {
         return false;
     }
     if decoration_runs
@@ -781,14 +754,14 @@ fn is_outside_content_mask(
     if below_mask {
         return true;
     }
-    let last_row_y = origin.y + line_height * (row_count - 1);
+    let last_row_y = line.last_row_y();
     if last_row_y >= mask.top() {
         return false;
     }
-    layout.runs.iter().all(|run| {
+    line.layout.runs.iter().all(|run| {
         last_row_y
             + text_system
-                .bounding_box(run.font_id, layout.font_size)
+                .bounding_box(run.font_id, line.layout.font_size)
                 .size
                 .height
             <= mask.top()
@@ -830,33 +803,25 @@ impl GlyphMetrics {
 }
 
 fn paint_line_background(
-    origin: Point<Pixels>,
-    layout: &LineLayout,
-    line_height: Pixels,
-    align: TextAlign,
-    align_width: Option<Pixels>,
+    line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
-    wrap_boundaries: &[WrapBoundary],
     window: &mut Window,
 ) -> Result<()> {
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
-        let align_width = align_width.unwrap_or(layout.width);
+        let line_height = line.line_height;
         let mut glyph_metrics = GlyphMetrics::default();
-        for (ix, row) in VisualRow::rows(layout, wrap_boundaries).enumerate() {
-            let row_y = origin.y + line_height * ix;
+        for placed in line.rows() {
+            let row_y = placed.origin.y;
             let mut active = 0..0;
             let mut current_background: Option<(Pixels, Hsla)> = None;
-            let row_x = row.origin_x(origin.x, align, align_width);
-            let row_start = row.start_x();
-
-            for (font_id, glyphs) in row.runs() {
-                glyph_metrics.size(font_id, layout, window);
+            for (font_id, glyphs) in placed.row.runs() {
+                glyph_metrics.size(font_id, line.layout, window);
                 for glyph in glyphs {
                     if active.contains(&glyph.index) {
                         continue;
                     }
-                    let glyph_x = row_x + (glyph.position.x - row_start);
+                    let glyph_x = placed.glyph_x(glyph);
                     let mut finished_background = None;
                     let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
                     active = range;
@@ -888,7 +853,7 @@ fn paint_line_background(
             }
 
             if let Some((start, background_color)) = current_background {
-                let end = row_x + row.width();
+                let end = placed.end_x();
                 let start = glyph_metrics.decoration_start(start, end);
                 window.paint_quad(fill(
                     Bounds {
@@ -909,8 +874,8 @@ mod tests {
     use super::*;
     use crate::{
         AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ScaledPixels, Scene,
-        ShapedGlyph, ShapedGlyphs, ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas,
-        font, hsla,
+        ShapedGlyph, ShapedGlyphs, ShapedRun, Styled, TestAppContext, TextRun, Underline,
+        WrapBoundary, canvas, font, hsla,
     };
     use proptest::prelude::{Strategy, any, prop};
     use std::rc::Rc;
@@ -1227,13 +1192,10 @@ mod tests {
                 window.next_frame.scene.clear();
                 let mut strokes = Vec::new();
                 paint_line(
-                    origin,
-                    &wrapped.unwrapped_layout,
-                    line_height,
-                    TextAlign::Left,
-                    Some(px(16.)),
+                    wrapped
+                        .placed(line_height, TextAlign::Left, px(16.))
+                        .at(origin),
                     &wrapped.decoration_runs,
-                    &wrapped.wrap_boundaries,
                     window,
                     &mut |range, origin, width, style, window| {
                         strokes.push((range, origin, width, *style));
@@ -1285,13 +1247,9 @@ mod tests {
             let offset = underline_y_offset(height, line.ascent, line.descent);
             let mut observed = Vec::new();
             paint_line(
-                origin,
-                &line.layout,
-                height,
-                TextAlign::Left,
-                None,
+                PlacedLine::new(&line.layout, &wraps, height, TextAlign::Left, line.width())
+                    .at(origin),
                 &line.decoration_runs,
-                &wraps,
                 window,
                 &mut |_, pos, _, _, _| observed.push(pos.y),
             )
@@ -1424,13 +1382,9 @@ mod tests {
                 .unwrap();
             let mut segments = Vec::new();
             paint_line(
-                origin,
-                &line.layout,
-                px(20.),
-                TextAlign::Left,
-                None,
+                line.layout
+                    .placement(origin, px(20.), TextAlign::Left, None),
                 &line.decoration_runs,
-                &[],
                 window,
                 &mut |range, pos, width, _, _| {
                     segments.push((range, pos.x, width));
@@ -2068,13 +2022,12 @@ mod tests {
                     .bounding_box(FontId(1), layout.font_size)
                     .size;
                 let last = height * (rows - 1);
+                let placed =
+                    PlacedLine::new(&layout, &wraps, height, TextAlign::Left, layout.width);
                 let culled = |y, window: &Window| {
                     is_outside_content_mask(
-                        point(px(4.), y),
-                        &layout,
-                        height,
+                        placed.at(point(px(4.), y)),
                         std::slice::from_ref(&plain),
-                        rows,
                         &mask,
                         window.text_system(),
                     )
@@ -2082,13 +2035,8 @@ mod tests {
                 let paint = |y, style, window: &mut Window| {
                     window.next_frame.scene.clear();
                     paint_line(
-                        point(px(4.), y),
-                        &layout,
-                        height,
-                        TextAlign::Left,
-                        None,
+                        placed.at(point(px(4.), y)),
                         std::slice::from_ref(style),
-                        &wraps,
                         window,
                         &mut |_, _, _, _, _| {},
                     )

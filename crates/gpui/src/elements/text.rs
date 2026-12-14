@@ -677,24 +677,36 @@ impl TextMeasure {
         } = self;
         let font_size = *font_size;
         let line_height = *line_height;
-        let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-            known_dimensions.width.or(match available_space.width {
-                crate::AvailableSpace::Definite(x) => Some(x),
-                crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
-            })
+        let available_width = match available_space.width {
+            crate::AvailableSpace::Definite(width) => Some(width),
+            crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
+        };
+        let width = known_dimensions.width.or(available_width);
+        let wrap_width = match text_style.white_space {
+            WhiteSpace::Normal => width,
+            WhiteSpace::Nowrap => None,
+        };
+
+        // With nowrap, only a hard break can hide a row. Detect that cut even
+        // during intrinsic measurements, when there is no width constraint.
+        let hard_line_end = if text_style.white_space == WhiteSpace::Nowrap
+            && matches!(text_style.text_overflow, Some(TextOverflow::Truncate(_)))
+            && let Some(max_lines) = text_style.line_clamp
+            && max_lines > 0
+        {
+            text.match_indices('\n')
+                .nth(max_lines - 1)
+                .map(|(ix, _)| ix)
         } else {
             None
         };
 
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.clone() {
-                let width = known_dimensions.width.or(match available_space.width {
-                    crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                        Some(max_lines) => Some(x * max_lines),
-                        None => Some(x),
-                    },
-                    crate::AvailableSpace::MinContent | crate::AvailableSpace::MaxContent => None,
-                });
+                let width = match (known_dimensions.width, text_style.line_clamp, hard_line_end) {
+                    (None, Some(rows), None) => available_width.map(|width| width * rows),
+                    _ => width,
+                };
 
                 match text_overflow {
                     TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
@@ -713,7 +725,19 @@ impl TextMeasure {
             return size;
         }
 
-        let (text, runs) = if let Some(truncate_width) = truncate_width {
+        let (text, runs) = if text_style.line_clamp == Some(0) {
+            (SharedString::default(), Cow::Borrowed(&[][..]))
+        } else if let Some(hard_line_end) = hard_line_end {
+            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            let (text, runs) = line_wrapper.truncate_at_hard_break(
+                text,
+                hard_line_end,
+                truncate_width,
+                &truncation_affix,
+                runs,
+            );
+            (text, Cow::Owned(runs))
+        } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -1438,6 +1462,67 @@ mod tests {
             let bottom = layout.bounds().origin + point(px(1.), layout.line_height() * 2.);
             assert_eq!(layout.index_for_position(bottom), Err(expected.len()));
         }
+    }
+
+    #[crate::test]
+    fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        for (text, max_lines, width, expected) in [
+            ("a\nb", 1, 160., "a…"),
+            ("a\r\nb", 1, 160., "a…"),
+            ("a\nb", 0, 160., ""),
+            ("a\nb", 2, 160., "a\nb"),
+            ("a\nb\nc", 2, 160., "a\nb…"),
+            ("a\n\nc", 2, 160., "a\n…"),
+            ("long first row\nbbbb\nc", 2, 25., "long first row\nb…"),
+            ("a\nbbbb\nc", 2, 13., "a\n…"),
+        ] {
+            let text = StyledText::new(text);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .truncate()
+                    .line_clamp(max_lines)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), expected, "clamp {max_lines}, width {width}");
+            assert_eq!(layout.len(), expected.len());
+            assert_eq!(layout.line_layouts().len(), max_lines);
+            assert!(
+                layout
+                    .line_layouts()
+                    .iter()
+                    .all(|line| line.wrap_boundaries.is_empty())
+            );
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_preserves_run_styles_when_clamping_nowrap_text(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        let red = crate::red();
+        let blue = crate::blue();
+        let mut first = TextStyle::default().to_run("α\nβ".len());
+        first.color = red;
+        let mut second = TextStyle::default().to_run("\nγ".len());
+        second.color = blue;
+        let text = StyledText::new("α\nβ\nγ").with_runs(vec![first, second]);
+        let layout = text.layout().clone();
+        window.draw(point(px(0.), px(0.)), size(px(160.), px(100.)), |_, _| {
+            div().w_full().truncate().line_clamp(2).child(text)
+        });
+
+        assert_eq!(layout.text(), "α\nβ…");
+        let inner = layout.0.borrow();
+        let lines = &inner.as_ref().unwrap().lines;
+        assert_eq!(lines[0].decoration_runs[0].color, red);
+        assert_eq!(lines[1].decoration_runs.len(), 2);
+        assert_eq!(lines[1].decoration_runs[0].len as usize, "β".len());
+        assert_eq!(lines[1].decoration_runs[0].color, red);
+        assert_eq!(lines[1].decoration_runs[1].len as usize, "…".len());
+        assert_eq!(lines[1].decoration_runs[1].color, blue);
     }
 
     #[crate::test]

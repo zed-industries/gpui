@@ -228,6 +228,46 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "i iW".into();
+    let font = font("IBM Plex Sans");
+    let size = px(16.);
+    let width = px(16.256);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let mut wrapper = text_system.line_wrapper(font, size);
+
+    let shaped = window_text_system.shape_text(text.clone(), size, &runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 3);
+
+    let (truncated, truncated_runs) =
+        wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
+    assert_ne!(truncated, text);
+    assert!(truncated.ends_with('…'));
+    let shaped =
+        window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 2);
+
+    let breaks = wrapper
+        .wrap_line(
+            &[LineFragment::text(&text)],
+            width,
+            IndentAdjustment::NoIndent,
+        )
+        .map(|boundary| boundary.ix)
+        .collect::<Vec<_>>();
+    assert_eq!(breaks, [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
 
@@ -741,7 +781,6 @@ fn unicode_shaping_preserves_byte_offsets_and_graphemes() -> Result<()> {
             assert_eq!(line.len(), text.len());
             assert!(line.row_count() >= 2, "{text:?}, split={split}");
             let layout = &line.unwrapped_layout;
-            let mut cluster_row = None;
             let mut offsets = Vec::new();
             for (row_ix, row) in line.rows().enumerate() {
                 for (font_id, glyphs) in row.runs() {
@@ -755,30 +794,25 @@ fn unicode_shaping_preserves_byte_offsets_and_graphemes() -> Result<()> {
                             f32::from(glyph.position.x).is_finite()
                                 && f32::from(glyph.position.y).is_finite()
                         );
-                        if !offsets.contains(&index) {
+                        if !offsets.iter().any(|&(offset, _)| offset == index) {
                             assert_eq!(layout.x_for_index(index), glyph.position.x, "{text:?}");
                             assert_eq!(layout.font_id_for_index(index), Some(font_id), "{text:?}");
                         }
-                        offsets.push(index);
-                        if (1..suffix).contains(&index) {
-                            assert_eq!(
-                                *cluster_row.get_or_insert(row_ix),
-                                row_ix,
-                                "{text:?}, split={split}"
-                            );
-                        }
+                        offsets.push((index, row_ix));
                     }
                 }
             }
-            assert!(
-                offsets.contains(&0) && offsets.contains(&suffix),
-                "{text:?}: {offsets:?}"
-            );
-            for index in line.source_breaks() {
-                assert!(
-                    index == 1 || index == suffix,
-                    "{text:?}: break at byte {index}"
-                );
+            offsets.sort_unstable();
+            assert_eq!(offsets.first().map(|pair| pair.0), Some(0), "{text:?}");
+            assert_eq!(offsets.last().map(|pair| pair.0), Some(suffix), "{text:?}");
+            for pair in offsets.windows(2) {
+                let (index, row) = pair[1];
+                if pair[0].1 != row {
+                    assert!(
+                        pair[0].0 != index && (index == 1 || index == suffix),
+                        "{text:?}, split={split}: break at byte {index}"
+                    );
+                }
             }
         }
     }
