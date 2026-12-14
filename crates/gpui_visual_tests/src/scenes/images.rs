@@ -61,6 +61,24 @@ pub(crate) fn hue_field() -> Arc<RenderImage> {
     render_image(image)
 }
 
+/// A 64×48 target with distinct corners for cropping and a circle for spotting distortion.
+pub(crate) fn fit_target() -> Arc<RenderImage> {
+    let image = ImageBuffer::from_fn(64, 48, |x, y| {
+        let dx = x as f32 - 31.5;
+        let dy = y as f32 - 23.5;
+        if dx * dx + dy * dy < 16. * 16. {
+            return Rgba([255, 255, 255, 255]);
+        }
+        Rgba(match (x < 32, y < 24) {
+            (true, true) => [225, 60, 65, 255],
+            (false, true) => [245, 180, 30, 255],
+            (true, false) => [40, 100, 220, 255],
+            (false, false) => [20, 160, 105, 255],
+        })
+    });
+    render_image(image)
+}
+
 /// The GPUI example app icon, a photo-like image with transparency.
 pub(crate) fn app_icon() -> Result<Arc<RenderImage>> {
     let image = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
