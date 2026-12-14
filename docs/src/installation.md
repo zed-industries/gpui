@@ -53,8 +53,6 @@ If you target one OS, enable only the features you need:
 
 Optional features:
 
-- `screen-capture` enables GPUI's screen capture API and the platform
-  implementation where available.
 - `inspector` enables GPUI's element inspector.
 - `test-support` enables GPUI's testing APIs.
 

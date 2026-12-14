@@ -9,12 +9,12 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    Action, ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardItem, ClipboardReadError,
+    ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Image,
+    ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -32,7 +32,6 @@ use wasm_bindgen::prelude::*;
 pub struct WebPlatform {
     browser_window: web_sys::Window,
     platform_info: gpui::PlatformInfo,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -175,8 +174,7 @@ impl WebPlatform {
             browser_window.clone(),
             allow_multi_threading,
         ));
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
@@ -196,7 +194,6 @@ impl WebPlatform {
         Self {
             browser_window,
             platform_info,
-            background_executor,
             foreground_executor,
             text_system,
             active_window: Rc::new(RefCell::new(None)),
@@ -309,10 +306,6 @@ impl Platform for WebPlatform {
         self.platform_info
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.background_executor.clone()
-    }
-
     fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
         Some(self.gestures.clone())
     }
@@ -422,6 +415,7 @@ impl Platform for WebPlatform {
         let canvas = prepared_window.canvas;
         let canvas_for_cleanup = canvas.clone();
 
+        let window_bounds = params.window_bounds;
         let window = WebWindow::new(
             handle,
             params,
@@ -436,6 +430,11 @@ impl Platform for WebPlatform {
             Ok(window) => {
                 self.window_lifecycle.set(WebWindowLifecycle::Open);
                 *self.active_window.borrow_mut() = Some(handle);
+                match window_bounds {
+                    gpui::WindowBounds::Maximized(_) => window.zoom(),
+                    gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
+                    gpui::WindowBounds::Windowed(_) => {}
+                }
                 Ok(Box::new(window))
             }
             Err(error) => {
