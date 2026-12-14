@@ -40,7 +40,7 @@ latest() {
     fi
   done <<< "$runs"
 
-  echo "::notice::No earlier run has a baseline, so this run's images become the baseline."
+  echo "::notice::No baseline is available for comparison."
 }
 
 promote() {

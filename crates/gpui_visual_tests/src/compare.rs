@@ -430,7 +430,7 @@ impl Report {
             .filter(|finding| !finding.is_failure())
             .collect();
         if self.baseline.is_empty() {
-            markdown.push_str("There is no baseline yet, so these images become it.\n\n");
+            markdown.push_str("No baseline was available for comparison.\n\n");
         } else if failures.is_empty() {
             markdown.push_str("Nothing differs from the baseline.\n\n");
         } else {

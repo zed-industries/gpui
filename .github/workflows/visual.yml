@@ -78,6 +78,14 @@ jobs:
       # scene translates its pixels, and so on.
       - name: Run the visual tests
         run: cargo test --locked --release -p gpui_visual_tests
+      - name: Upload invariant failures
+        if: failure() && !cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: visual-invariants-${{ runner.os }}
+          retention-days: 30
+          path: target/tmp/visual_invariants/*.png
+          if-no-files-found: ignore
       - name: Render the scenes
         if: ${{ !cancelled() }}
         shell: bash
@@ -119,23 +127,9 @@ jobs:
       - name: Compare
         shell: bash
         run: |
-          status=0
           cargo run --locked --release -p gpui_visual_tests --bin compare_scenes -- \
-            --baseline visual/baseline --current visual/current --out visual/report || status=$?
-          if [[ -f visual/report/report.md ]]; then
-            cat visual/report/report.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$status"
-      - name: Upload the report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: visual-report
-          retention-days: 30
-          path: visual/report
-          if-no-files-found: warn
-      # Without a baseline, today's images become it, but only if every
-      # platform rendered.
+            --baseline visual/baseline --current visual/current --out visual/report
+      # Only seed a baseline when every platform passed its tests and rendered.
       - name: Start the baseline
         if: ${{ !cancelled() && needs.render.result == 'success' }}
         shell: bash
@@ -144,6 +138,7 @@ jobs:
             cp -R visual/current/. visual/baseline/
           fi
       - name: Carry the baseline forward
+        id: baseline
         if: ${{ !cancelled() && hashFiles('visual/baseline/**') != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -151,6 +146,34 @@ jobs:
           retention-days: 7
           path: visual/baseline
           if-no-files-found: error
+      - name: Summarize the comparison
+        if: ${{ !cancelled() && hashFiles('visual/report/report.md') != '' }}
+        shell: bash
+        env:
+          BASELINE_UPLOAD: ${{ steps.baseline.outcome }}
+          RENDER_RESULT: ${{ needs.render.result }}
+        run: |
+          if jq -e '.baseline == {}' visual/report/report.json > /dev/null; then
+            if [[ "$BASELINE_UPLOAD" == success ]]; then
+              note="Saved this run's images as the first baseline."
+            elif [[ "$RENDER_RESULT" != success ]]; then
+              note="No baseline was saved because not all platforms passed their tests and rendered."
+            else
+              note="No baseline was saved. Check the baseline upload step."
+            fi
+            printf '\n%s\n' "$note" >> visual/report/report.md
+            jq --arg note "$note" '.baseline_note = $note' visual/report/report.json > visual/report.tmp
+            mv visual/report.tmp visual/report/report.json
+          fi
+          cat visual/report/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: visual-report
+          retention-days: 30
+          path: visual/report
+          if-no-files-found: warn
 
   promote:
     if: github.repository == 'zed-industries/gpui' && inputs.promote_run

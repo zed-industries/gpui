@@ -474,7 +474,7 @@ async function runView(id) {
 
   const sections = [];
   if (Object.keys(data.baseline).length === 0) {
-    sections.push(h("p", { class: "card", text: "There was no baseline, so this run's images became it." }));
+    sections.push(h("p", { class: "card", text: data.baseline_note ?? "No baseline was available for comparison." }));
   }
   sections.push(
     h(

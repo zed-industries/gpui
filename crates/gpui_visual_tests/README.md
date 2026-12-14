@@ -39,7 +39,9 @@ Windows, and uploads each platform's images as a `visual-scenes-<os>` artifact. 
 New and removed images are reported without failing. The job summary lists every difference
 along with each platform's commit and runner image, since a runner image update can change
 pixels without any change to GPUI. The `visual-report` artifact holds `report.json` and the
-baseline, current and difference images behind every failure.
+baseline, current and difference images behind each comparison failure. Invariant failures
+have a separate `visual-invariants-<os>` artifact with the expected and actual images and,
+when their dimensions match, the difference image.
 
 The baseline changes only when someone promotes a run's images. After checking a run's
 differences, start the Visual workflow by hand with `promote_run` set to that run's ID, which
@@ -47,7 +49,8 @@ the run's summary names. Every run uploads the baseline it compared against as i
 `visual-baseline` artifact, kept for a week, so the baseline lives on as long as the daily run
 keeps running. If every copy has expired, the images of the newest run that passed become the
 baseline, since they matched the baseline of their day; those are kept for 30 days. Before the
-first baseline exists, a run in which every platform rendered becomes the baseline.
+first baseline exists, the workflow saves the images only if every platform passes its tests
+and renders. The job summary and `report.md` say whether the upload succeeded.
 
 To compare two sets of images locally, put each platform's directory under one directory per
 set and run:
