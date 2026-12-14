@@ -318,7 +318,7 @@ pub(crate) struct X11WindowState {
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
     hovered: bool,
-    force_render_after_recovery: bool,
+    redraw_requested: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
@@ -878,7 +878,7 @@ impl X11WindowState {
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
-                force_render_after_recovery: false,
+                redraw_requested: false,
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1209,13 +1209,17 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub(super) fn request_redraw(&self) {
+        self.state.borrow_mut().redraw_requested = true;
+    }
+
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
             // so every frame request must rebuild stale atlas references after recovery.
             request_frame_options.force_render |=
-                std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
+                std::mem::take(&mut self.state.borrow_mut().redraw_requested);
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
@@ -1808,14 +1812,14 @@ impl PlatformWindow for X11Window {
                 }
             }
 
-            inner.force_render_after_recovery = true;
+            inner.redraw_requested = true;
             return;
         }
 
         renderer.draw(scene);
 
         if renderer.needs_redraw() {
-            inner.force_render_after_recovery = true;
+            inner.redraw_requested = true;
         }
     }
 

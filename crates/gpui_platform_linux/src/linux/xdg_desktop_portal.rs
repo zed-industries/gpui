@@ -8,7 +8,7 @@ use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 
-use gpui::{BackgroundExecutor, Task, WindowAppearance};
+use gpui::{BackgroundExecutor, Task, TextRenderingMode, WindowAppearance};
 
 pub(super) enum Event {
     WindowAppearance(WindowAppearance),
@@ -19,6 +19,7 @@ pub(super) enum Event {
     ButtonLayout(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
+    TextRenderingMode(TextRenderingMode),
 }
 
 /// Forwards desktop settings from the portal to the event loop.
@@ -84,9 +85,32 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }
     }
 
+    let font_antialiasing_changed = settings
+        .receive_setting_changed_with_args::<String>(
+            "org.gnome.desktop.interface",
+            "font-antialiasing",
+        )
+        .await;
+    if let Ok(value) = settings
+        .read::<String>("org.gnome.desktop.interface", "font-antialiasing")
+        .await
+    {
+        sender.send(Event::TextRenderingMode(text_rendering_mode(&value)))?;
+    }
+
     // Each listener runs until its stream or the channel closes. They're joined rather than
     // spawned, so that cancelling this future cancels them all.
     let mut listeners: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
+
+    if let Ok(mut changes) = font_antialiasing_changed {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(value) = changes.next().await {
+                sender.send(Event::TextRenderingMode(text_rendering_mode(&value?)))?;
+            }
+            anyhow::Ok(())
+        }));
+    }
 
     if let Ok(mut cursor_theme_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.interface", "cursor-theme")
@@ -220,6 +244,15 @@ fn text_scale_factor(value: f64) -> Option<f32> {
         return None;
     }
     Some((value as f32).clamp(MIN_TEXT_SCALE_FACTOR, MAX_TEXT_SCALE_FACTOR))
+}
+
+fn text_rendering_mode(antialiasing: &str) -> TextRenderingMode {
+    match antialiasing {
+        // GPUI has no unantialiased mode. Avoid color fringing for "none" too.
+        "grayscale" | "none" => TextRenderingMode::Grayscale,
+        "rgba" => TextRenderingMode::Subpixel,
+        _ => TextRenderingMode::PlatformDefault,
+    }
 }
 
 fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {

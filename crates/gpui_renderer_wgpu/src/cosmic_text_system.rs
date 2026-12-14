@@ -55,6 +55,7 @@ struct LoadedFontKey {
 }
 
 struct CosmicTextSystemState {
+    rendering_mode: TextRenderingMode,
     font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
@@ -219,6 +220,7 @@ impl CosmicTextSystem {
         let font_system = FontSystem::new();
 
         Self(RwLock::new(CosmicTextSystemState {
+            rendering_mode: TextRenderingMode::Subpixel,
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
@@ -239,6 +241,7 @@ impl CosmicTextSystem {
         );
 
         Self(RwLock::new(CosmicTextSystemState {
+            rendering_mode: TextRenderingMode::Subpixel,
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
@@ -250,6 +253,18 @@ impl CosmicTextSystem {
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
+    }
+
+    /// Updates the platform preference and returns whether existing text needs repainting.
+    pub fn set_rendering_mode(&self, mode: TextRenderingMode) -> bool {
+        let mode = match mode {
+            TextRenderingMode::PlatformDefault | TextRenderingMode::Subpixel => {
+                TextRenderingMode::Subpixel
+            }
+            TextRenderingMode::Grayscale => TextRenderingMode::Grayscale,
+        };
+        let mut state = self.0.write();
+        std::mem::replace(&mut state.rendering_mode, mode) != mode
     }
 }
 
@@ -425,7 +440,7 @@ impl PlatformTextSystem for CosmicTextSystem {
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        self.0.read().rendering_mode
     }
 }
 

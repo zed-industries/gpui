@@ -79,7 +79,10 @@ pub(crate) enum SystemPowerEvent {
 
 pub(crate) struct LinuxCommon {
     pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) text_system: Arc<crate::linux::CosmicTextSystem>,
+    #[cfg(not(any(feature = "wayland", feature = "x11")))]
+    pub(crate) text_system: Arc<gpui::NoopTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
