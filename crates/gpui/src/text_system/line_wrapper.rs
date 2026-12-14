@@ -916,7 +916,7 @@ mod tests {
                         assert_eq!(result.as_ref(), text, "{case}");
                     } else {
                         assert!(result.ends_with('…'), "{case}");
-                        assert!(rows(result.clone(), &styles) <= limit, "{case}");
+                        assert!(rows(result, &styles) <= limit, "{case}");
                     }
                 }
             }

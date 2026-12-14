@@ -5,7 +5,7 @@ use gpui::{
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
 
-#[gpui::bench(inputs = vec!["plain", "wrapped"], input_name = "hits", group = "LineLayout")]
+#[gpui::bench(inputs = ["plain", "wrapped"], input_name = "hits", group = "LineLayout")]
 fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
     let text = SharedString::new("Repeated label");
@@ -45,7 +45,7 @@ fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-#[gpui::bench(inputs = vec!["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label"], input_name = "reflow", group = "LineLayout")]
+#[gpui::bench(inputs = ["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label"], input_name = "reflow", group = "LineLayout")]
 fn reflow(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
     let cold = case.starts_with("cold-");

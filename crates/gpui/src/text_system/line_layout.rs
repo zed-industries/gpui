@@ -1600,7 +1600,8 @@ mod tests {
                     .unwrap().remove(0).layout
             };
             let mut held = vec![None; requests.len()];
-            let mut identities = vec![std::sync::Weak::new(); requests.len()];
+            let mut identities = Vec::with_capacity(requests.len());
+            identities.resize_with(requests.len(), std::sync::Weak::new);
             let mut previous = vec![None; requests.len()];
             for frame in frames {
                 let mut current = vec![None; requests.len()];
