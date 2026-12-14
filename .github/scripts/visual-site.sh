@@ -11,12 +11,15 @@
 #   data/runs/RUN/    each run's `visual-report` artifact, newest first. Once the site holds
 #                     IMAGE_BUDGET_MB of images, older runs keep only their report.json.
 #   data/index.json   what the site holds, and a summary of each run
+#   data/comparisons.json  per-file pixel delta histograms for latest and baseline images
 #
-# Needs GH_TOKEN with `actions: read`, GITHUB_REPOSITORY and jq.
+# Needs GH_TOKEN with `actions: read`, GITHUB_REPOSITORY, jq and Python with Pillow
+# (see visual-site-requirements.txt).
 set -euo pipefail
 
+scripts=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=SCRIPTDIR/visual-artifacts.sh
-source "$(dirname "${BASH_SOURCE[0]}")/visual-artifacts.sh"
+source "$scripts/visual-artifacts.sh"
 
 # GitHub Pages sites may be up to 1 GB.
 budget=$((${IMAGE_BUDGET_MB:-600} * 1024 * 1024))
@@ -98,5 +101,7 @@ printf '%s\n' "${entries[@]}" | jq -s \
   --argjson baseline "$baseline" \
   '{generated_at: $generated_at, repository: $repository, latest: $latest, baseline: $baseline, runs: .}' \
   > "$dir/data/index.json"
+
+python3 "$scripts/visual-comparisons.py" "$dir"
 
 echo "The site holds $((used / 1024 / 1024)) MB of images from $(jq length <<< "$runs") runs."

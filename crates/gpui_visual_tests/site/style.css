@@ -343,20 +343,22 @@ button[aria-pressed="true"] {
   max-width: 900px;
 }
 
-.variants {
+.variant {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+  margin-bottom: 20px;
 }
 
 .variant .platforms {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
   gap: 8px;
-  overflow-x: auto;
 }
 
 .variant figure {
   margin: 0;
+  min-width: 0;
 }
 
 .variant figcaption,
@@ -365,12 +367,86 @@ button[aria-pressed="true"] {
   color: var(--text-secondary);
 }
 
-.thumb {
+.thumb,
+.tile-image {
   display: block;
-  max-width: 420px;
+  width: 100%;
   height: auto;
   border: 1px solid var(--border);
   background: repeating-conic-gradient(var(--checker) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+}
+
+.tile-image {
+  position: relative;
+}
+
+.tile-image img,
+.tile-image canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.tile-image.diff img {
+  visibility: hidden;
+}
+
+.tile-image.swipe img:last-child {
+  clip-path: inset(0 0 0 var(--split, 50%));
+}
+
+.tile-image.swipe::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 var(--split, 50%);
+  border-left: 2px solid var(--series-1);
+}
+
+.tile-image.swipe img:first-child {
+  clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0);
+}
+
+.blink-a .tile-image.blink img:last-child,
+main:not(.blink-a) .tile-image.blink img:first-child {
+  visibility: hidden;
+}
+
+.blink-a .blink-label span:first-child,
+main:not(.blink-a) .blink-label span:last-child {
+  color: var(--link);
+  text-decoration: underline;
+}
+
+.catalog-controls {
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+
+.catalog-controls .segmented {
+  flex-wrap: wrap;
+}
+
+.filters select {
+  max-width: 60vw;
+}
+
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+
+dialog.focus {
+  width: 98vw;
+  max-width: none;
+  max-height: 96vh;
+  color: inherit;
+  background: var(--surface-0);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+dialog.focus::backdrop {
+  background: rgb(0 0 0 / 55%);
 }
 
 .viewer {
@@ -394,11 +470,11 @@ button[aria-pressed="true"] {
   background: repeating-conic-gradient(var(--checker) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
 }
 
-.viewer .panes {
+.viewer .stage.side-by-side {
   display: flex;
   gap: 8px;
-  align-items: flex-start;
-  width: max-content;
+  overflow: hidden;
+  max-height: none;
 }
 
 .viewer .pane {
@@ -407,9 +483,28 @@ button[aria-pressed="true"] {
   gap: 4px;
 }
 
+.viewer .side-by-side .pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.viewer .pane-scroll {
+  overflow: auto;
+  scrollbar-gutter: stable;
+  max-height: 75vh;
+}
+
 .viewer .pane span {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.viewer .side-by-side .pane > span {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .viewer img,
@@ -418,21 +513,35 @@ button[aria-pressed="true"] {
   image-rendering: pixelated;
 }
 
+.viewer .sized {
+  width: calc(var(--natural-width) * var(--zoom, 1));
+}
+
+.viewer .fit .sized {
+  width: min(var(--natural-width), var(--fit-width));
+}
+
 .viewer .swipe {
   position: relative;
-  width: max-content;
+  --position: 50%;
+}
+
+.viewer .swipe > img {
+  width: 100%;
 }
 
 .viewer .swipe .over {
   position: absolute;
   inset: 0;
   overflow: hidden;
+  clip-path: inset(0 calc(100% - var(--position)) 0 0);
 }
 
 .viewer .swipe .handle {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: clamp(0px, var(--position), calc(100% - 2px));
   width: 2px;
   background: var(--series-2);
   pointer-events: none;

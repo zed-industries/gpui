@@ -1,6 +1,8 @@
 // The GPUI visual test site. `.github/scripts/visual-site.sh` writes `data/index.json` and the
 // images and reports it points to; everything here is drawn from those in the browser.
 
+import { comparisons, query } from "./suite.js";
+
 const main = document.getElementById("main");
 const tooltip = document.getElementById("tooltip");
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)"];
@@ -557,7 +559,7 @@ function pairTable(run, pair) {
       ...rows.slice(0, limit).map(([file, shares]) => {
         const change = shares.current - shares.baseline;
         const link = isLatest
-          ? h("a", { href: compareHash({ file, a: `latest:${pair.platforms[0]}`, b: `latest:${pair.platforms[1]}`, mode: "diff", tolerance: 32 }), text: file })
+          ? h("a", { href: imagesHash("", { source: "custom", file, a: `latest:${pair.platforms[0]}`, b: `latest:${pair.platforms[1]}`, mode: "diff", view: "diff" }), text: file })
           : file;
         return h(
           "tr",
@@ -599,160 +601,242 @@ function sources() {
   return result;
 }
 
-function sourceLabel(source) {
-  return `${source.os} (${source.kind === "latest" ? `run ${index.latest.run}` : "baseline"})`;
+function platformLabel(os) {
+  return { linux: "Linux", macos: "macOS", windows: "Windows" }[os] ?? os;
 }
+
+function sourceLabel(source) {
+  return `${platformLabel(source.os)} (${source.kind})`;
+}
+
+function imagesHash(params, changes) {
+  const next = new URLSearchParams(params);
+  for (const [key, value] of Object.entries(changes)) {
+    next.delete(key);
+    for (const item of [value].flat()) if (item != null && item !== "") next.append(key, item);
+  }
+  return `#/images?${next}`;
+}
+
+function dropdown(label, value, options, change) {
+  return h("label", {}, label, h("select", { onchange: (event) => change(event.target.value) },
+    options.map(([key, text]) => h("option", { value: key, selected: key === value, text })),
+  ));
+}
+
+function channelTolerance(value, fallback) {
+  return value !== null && Number.isInteger(Number(value)) && value >= 0 && value <= 255 ? Number(value) : fallback;
+}
+
+const views = [["side", "Original"], ["diff", "Difference"], ["both", "Both"], ["swipe", "Swipe"], ["blink", "Blink"]];
+const orders = [["scene", "Scene order"], ["share", "Differing %"], ["count", "Differing pixels"], ["max", "Max channel difference"]];
+let comparisonData;
+let gallery;
 
 async function imagesView(params) {
-  const kind = params.get("source") === "baseline" ? "baseline" : "latest";
-  const entry = index[kind];
-  const heading = h("h1", { text: kind === "latest" ? "Newest images" : "Baseline images" });
-  if (!entry) return [heading, h("p", { class: "empty", text: "There are no images yet." })];
-  const platforms = Object.keys(entry.sets).sort();
-  const loaded = await Promise.all(platforms.map((os) => manifest(entry.sets[os])));
+  const all = sources();
+  const heading = h("h1", { text: "Images" });
+  if (!all.length) return { content: [heading, h("p", { class: "empty", text: "There are no images yet." })] };
+  const { kinds, kind, platforms, selected, groups, pairs } = comparisons(all, params);
+  const active = groups.flat().filter(Boolean);
+  const loaded = await Promise.all(active.map((source) => manifest(source.directory)));
   const scenes = new Map();
-  const images = new Map();
-  loaded.forEach((manifest) => {
-    for (const scene of manifest.scenes) if (!scenes.has(scene.name)) scenes.set(scene.name, scene);
-    for (const image of manifest.images) if (!images.has(image.file)) images.set(image.file, image);
+  const catalog = new Map();
+  loaded.forEach((manifest, i) => {
+    active[i].files = new Set(manifest.images.map((image) => image.file));
+    for (const scene of manifest.scenes) scenes.set(scene.name, scene.description);
+    for (const image of manifest.images) catalog.set(image.file, image);
   });
-  const scales = [...new Set([...images.values()].map((image) => image.scale))].sort((a, b) => a - b);
-  const backdrops = [...new Set([...images.values()].map((image) => image.backdrop))].sort();
-  const scene = params.get("scene") ?? "";
-  const scale = params.get("scale") ?? String(scales[0] ?? "");
-  const backdrop = params.get("backdrop") ?? "";
-
-  const update = (key, value) => {
-    const next = new URLSearchParams(params);
-    if (value === "") next.delete(key);
-    else next.set(key, value);
-    location.hash = `#/images?${next}`;
+  const images = [...catalog.values()];
+  const scales = [...new Set(images.map((image) => image.scale))].sort((a, b) => a - b);
+  const backdrops = [...new Set(images.map((image) => image.backdrop))].sort();
+  const scene = scenes.has(params.get("scene")) ? params.get("scene") : "";
+  const scale = scales.map(String).includes(params.get("scale")) ? params.get("scale") : "";
+  const backdrop = backdrops.includes(params.get("backdrop")) ? params.get("backdrop") : "";
+  const view = pairs.length && views.some(([key]) => key === params.get("view")) ? params.get("view") : "side";
+  const sort = pairs.length && orders.some(([key]) => key === params.get("sort")) ? params.get("sort") : "scene";
+  const filter = pairs.length ? params.get("filter") ?? "" : "";
+  const samePlatform = kind === "against" || pairs.every(([a, b]) => a.os === b.os);
+  const tolerance = channelTolerance(params.get("tolerance"), samePlatform ? 2 : 32);
+  const needStats = view !== "side" || sort !== "scene" || filter;
+  const data = needStats ? await (comparisonData ??= fetchJson("data/comparisons.json")) : {};
+  const rows = query(images, data, needStats ? pairs : [], { scene, scale, backdrop, tolerance, sort, filter });
+  const update = (changes) => { location.hash = imagesHash(params, changes); };
+  const select = (label, key, value, options) => dropdown(label, value, options, (next) => update({ [key]: next }));
+  const names = {
+    latest: `Across platforms · latest (${index.latest?.run})`,
+    baseline: `Across platforms · baseline (${index.baseline?.run})`,
+    against: "Against baseline",
+    custom: "Custom pair",
   };
-  const select = (key, value, options) =>
-    h(
-      "select",
-      { onchange: (event) => update(key, event.target.value) },
-      options.map(([optionValue, label]) => h("option", { value: optionValue, selected: optionValue === value, text: label })),
-    );
-  const filters = h(
-    "div",
-    { class: "filters" },
-    h("label", {}, "Images", select("source", kind, [["latest", `Newest (run ${index.latest?.run ?? "–"})`], ["baseline", `Baseline (run ${index.baseline?.run ?? "–"})`]])),
-    h("label", {}, "Scene", select("scene", scene, [["", "All"], ...[...scenes.keys()].map((name) => [name, name])])),
-    h("label", {}, "Scale", select("scale", scale, [["", "All"], ...scales.map((value) => [String(value), `${value}x`])])),
-    h("label", {}, "Backdrop", select("backdrop", backdrop, [["", "All"], ...backdrops.map((value) => [value, value])])),
+  const sourcesFilter = kind === "custom"
+    ? active.map((source, i) => dropdown(i ? "B" : "A", source.id, all.map((s) => [s.id, sourceLabel(s)]), (id) => {
+        const other = active[1 - i];
+        update({ [i ? "b" : "a"]: id, [i ? "a" : "b"]: id === other.id ? source.id : other.id, tolerance: null });
+      }))
+    : platforms.map((os) => h("label", {}, h("input", {
+        type: "checkbox", checked: selected.includes(os), disabled: selected.length === 1 && selected.includes(os),
+        onchange: (event) => {
+          const hidden = platforms.filter((name) => name === os ? !event.target.checked : !selected.includes(name));
+          update({ hide: hidden });
+        },
+      }), platformLabel(os)));
+  const controls = h("div", { class: "catalog-controls" },
+    h("div", { class: "filters" },
+      dropdown("Compare", kind, kinds.map((key) => [key, names[key]]), (source) =>
+        update({ source, a: null, b: null, tolerance: null, hide: null })),
+      sourcesFilter,
+    ),
+    h("div", { class: "filters" },
+      h("span", { class: "segmented" }, views.map(([key, text]) => h("button", {
+        text, "aria-pressed": String(view === key), disabled: !pairs.length && key !== "side", onclick: () => update({ view: key }),
+      }))),
+      pairs.length > 0 && h("label", {}, "Tolerance", h("input", {
+        type: "number", min: 0, max: 255, value: tolerance,
+        onchange: (event) => update({ tolerance: channelTolerance(event.target.value, tolerance) }),
+      })),
+      pairs.length > 0 && select("Show", "filter", filter, [["", "All"], ["different", "Only differences"], ["identical", "Only identical"]]),
+      pairs.length > 0 && select("Sort", "sort", sort, orders),
+    ),
+    h("div", { class: "filters" },
+      select("Scene", "scene", scene, [["", "All"], ...[...scenes.keys()].map((name) => [name, name])]),
+      select("Scale", "scale", scale, [["", "All"], ...scales.map((value) => [String(value), `${value}x`])]),
+      select("Backdrop", "backdrop", backdrop, [["", "All"], ...backdrops.map((value) => [value, value])]),
+      h("span", { class: "muted", text: `${rows.length} of ${images.length} images` }),
+      h("a", { href: "#/images", text: "Reset" }),
+    ),
   );
+  const browser = imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind });
+  const sections = [];
+  let previous;
+  for (const row of rows) {
+    const name = row.image.scene;
+    if (previous !== name) {
+      sections.push(h("section", { class: "scene" }, h("h2", { text: name }), sort === "scene" && h("p", { text: scenes.get(name) })));
+      previous = name;
+    }
+    sections.at(-1).append(browser.variant(row));
+  }
+  if (!rows.length) sections.push(h("p", { class: "empty", text: "No images match." }));
+  return { content: [heading, controls, ...sections, browser.dialog], browser };
+}
 
-  const groups = [];
-  for (const [name, info] of scenes) {
-    if (scene && name !== scene) continue;
-    const files = [...images.values()].filter(
-      (image) => image.scene === name && (!scale || String(image.scale) === scale) && (!backdrop || image.backdrop === backdrop),
-    );
-    if (files.length === 0) continue;
-    groups.push(
-      h(
-        "section",
-        { class: "scene" },
-        h("h2", { text: name }),
-        h("p", { text: info.description }),
-        h(
-          "div",
-          { class: "variants" },
-          files.map((image) =>
-            h(
-              "div",
-              { class: "variant" },
-              h("div", { class: "variant-label", text: `${image.frame} · ${image.scale}x · ${image.backdrop}` }),
-              h(
-                "div",
-                { class: "platforms" },
-                platforms.map((os, i) => {
-                  const other = platforms[(i + 1) % platforms.length];
-                  const hash = compareHash({ file: image.file, a: `${kind}:${os}`, b: platforms.length > 1 ? `${kind}:${other}` : `${kind}:${os}`, mode: "side" });
-                  return h(
-                    "figure",
-                    {},
-                    h("a", { href: hash }, h("img", { class: "thumb", loading: "lazy", src: `${entry.sets[os]}/${image.file}`, alt: `${image.file} on ${os}` })),
-                    h("figcaption", { text: os }),
-                  );
-                }),
-              ),
-            ),
-          ),
-        ),
+function imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind }) {
+  const dialog = h("dialog", { class: "focus" });
+  const observer = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting) target.mount();
+      else target.replaceChildren();
+    }
+  }, { rootMargin: "500px" });
+  const base = imagesHash(params, {});
+  const close = () => {
+    dialog.close();
+    dialog.replaceChildren();
+    history.replaceState(null, "", base);
+  };
+  dialog.addEventListener("cancel", close);
+  function focus(state) {
+    if (!state.has("file")) {
+      dialog.close();
+      dialog.replaceChildren();
+      return;
+    }
+    const file = state.get("file");
+    const position = rows.findIndex((row) => row.image.file === file);
+    const available = groups.flat().filter((source) => source?.files.has(file));
+    const a = available.find((source) => source.id === state.get("left")) ?? available[0];
+    const b = available.find((source) => source.id === state.get("right") && source !== a) ?? available.find((source) => source !== a);
+    const change = (changes) => {
+      for (const [key, value] of Object.entries(changes)) state.set(key, value);
+      history.replaceState(null, "", imagesHash(state, {}));
+      focus(state);
+    };
+    const choices = available.map((source) => [source.id, sourceLabel(source)]);
+    dialog.replaceChildren(
+      h("div", { class: "filters" },
+        h("button", { text: "Close", onclick: close }),
+        h("button", { text: "←", disabled: position <= 0, onclick: () => change({ file: rows[position - 1].image.file }) }),
+        h("button", { text: "→", disabled: position < 0 || position >= rows.length - 1, onclick: () => change({ file: rows[position + 1].image.file }) }),
+        h("strong", { text: file }),
+        b && dropdown("A", a.id, choices, (left) => change({ left, right: left === b.id ? a.id : b.id })),
+        b && dropdown("B", b.id, choices, (right) => change({ right, left: right === a.id ? b.id : a.id })),
       ),
     );
+    if (!dialog.open) dialog.showModal();
+    const entry = (source) => ({ label: sourceLabel(source), src: `${source.directory}/${file}` });
+    if (!a || position === -1) dialog.append(h("p", { text: "This image is not in the current results." }));
+    else if (!b) dialog.append(h("img", { src: entry(a).src, alt: sourceLabel(a) }));
+    else dialog.append(viewer({
+      a: entry(a), b: entry(b), extras: [],
+      mode: state.get("mode") ?? "side", tolerance: channelTolerance(state.get("threshold"), tolerance),
+      onChange: ({ mode, tolerance }) => {
+        if (mode) state.set("mode", mode);
+        if (tolerance != null) state.set("threshold", tolerance);
+        history.replaceState(null, "", imagesHash(state, {}));
+      },
+    }));
   }
-  return [heading, filters, ...(groups.length ? groups : [h("p", { class: "empty", text: "No images match." })])];
-}
+  const timer = view === "blink" ? setInterval(() => main.classList.toggle("blink-a"), 700) : null;
+  function dispose() {
+    clearInterval(timer);
+    observer.disconnect();
+  }
 
-function compareHash({ file, a, b, mode, tolerance }) {
-  const params = new URLSearchParams({ file, a, b });
-  if (mode) params.set("mode", mode);
-  if (tolerance != null) params.set("tolerance", tolerance);
-  return `#/compare?${params}`;
-}
-
-async function compareView(params) {
-  const all = sources();
-  const heading = h("h1", { text: "Compare images" });
-  if (all.length === 0) return [heading, h("p", { class: "empty", text: "There are no images yet." })];
-  const loaded = await Promise.all(all.map((source) => manifest(source.directory)));
-  const files = [...new Set(loaded.flatMap((manifest) => manifest.images.map((image) => image.file)))].sort();
-  const file = params.get("file") ?? files[0];
-  const a = all.find((source) => source.id === params.get("a")) ?? all[0];
-  const b =
-    all.find((source) => source.id === params.get("b")) ??
-    all.find((source) => source.kind === "baseline" && source.os === a.os) ??
-    all.find((source) => source !== a) ??
-    a;
-  const sameOs = a.os === b.os;
-  const tolerance = Number(params.get("tolerance") ?? (sameOs ? 2 : 32));
-  const mode = params.get("mode") ?? "side";
-
-  const go = (changes) => {
-    location.hash = compareHash({ file, a: a.id, b: b.id, mode, tolerance, ...changes });
-  };
-  const sourceSelect = (current, key) =>
-    h(
-      "select",
-      { onchange: (event) => go({ [key]: event.target.value }) },
-      all.map((source) => h("option", { value: source.id, selected: source === current, text: sourceLabel(source) })),
+  const labelFor = kind === "latest" || kind === "baseline" ? (source) => platformLabel(source.os) : sourceLabel;
+  function variant({ image, stats }) {
+    const { file, frame, scale, backdrop, width, height } = image;
+    const grid = (cards) => h("div", { class: "platforms", style: `--columns:${cards.length}` }, cards);
+    const link = (a, b, mode) => imagesHash(params, { file, left: a.id, right: b?.id, mode });
+    const originals = (group) => grid(group.map((source, i) => {
+      const pair = pairs.find(([a, b]) => source && (a === source || b === source));
+      const other = pair?.find((item) => item !== source);
+      return h("figure", {}, h("figcaption", { text: source ? labelFor(source) : platformLabel(selected[i]) }),
+        source?.files.has(file)
+          ? h("a", { href: link(source, other, "side") }, h("img", { class: "thumb", loading: "lazy", src: `${source.directory}/${file}`, alt: `${file} on ${source.os}`, width, height }))
+          : h("span", { class: "muted", text: "Missing image" }),
+      );
+    }));
+    const mode = view === "both" ? "diff" : view;
+    const comparison = ([a, b], i) => {
+      const stat = stats[i];
+      const label = a && b ? `${labelFor(a)} ↔ ${labelFor(b)}` : platformLabel(selected[i]);
+      const caption = mode === "blink" && !stat.error
+        ? h("figcaption", { class: "blink-label" }, h("span", { text: labelFor(a) }), " ↔ ", h("span", { text: labelFor(b) }))
+        : h("figcaption", { text: label });
+      const figure = h("figure", {}, caption);
+      if (stat.error) {
+        figure.append(a?.files.has(file) && b?.files.has(file)
+          ? h("a", { href: link(a, b, "side"), text: stat.error }) : stat.error);
+        return figure;
+      }
+      const tile = h("a", { href: link(a, b, mode), class: `tile-image ${mode}`, style: `aspect-ratio:${width}/${height}`, "aria-label": `${file}: ${label}` });
+      tile.mount = async () => {
+        const images = [a, b].map((source) => h("img", { src: `${source.directory}/${file}`, alt: sourceLabel(source) }));
+        tile.replaceChildren(...images);
+        if (mode !== "diff") return;
+        try {
+          await Promise.all(images.map((image) => image.decode()));
+          if (tile.isConnected && tile.firstChild === images[0]) tile.replaceChildren(difference(...images, tolerance).canvas);
+        } catch {
+          if (tile.firstChild === images[0]) tile.textContent = "Could not load comparison";
+        }
+      };
+      if (mode === "swipe") tile.onpointermove = (event) => {
+        const rect = tile.getBoundingClientRect();
+        tile.style.setProperty("--split", `${100 * (event.clientX - rect.left) / rect.width}%`);
+      };
+      observer.observe(tile);
+      figure.append(tile, h("figcaption", { text: `${plural(stat.count, "pixel")} · ${percent(stat.share, 3)} · max ${stat.max}` }));
+      return figure;
+    };
+    return h("div", { class: "variant" },
+      h("div", { class: "variant-label", text: `${frame} · ${scale}x · ${backdrop}` }),
+      (view === "side" || view === "both") && groups.map(originals),
+      view !== "side" && grid(pairs.map(comparison)),
     );
-  const position = files.indexOf(file);
-  const controls = h(
-    "div",
-    { class: "filters" },
-    h(
-      "label",
-      {},
-      "Image",
-      h("select", { onchange: (event) => go({ file: event.target.value }) }, files.map((name) => h("option", { value: name, selected: name === file, text: name }))),
-    ),
-    h("button", { disabled: position <= 0, onclick: () => go({ file: files[position - 1] }), text: "←" }),
-    h("button", { disabled: position >= files.length - 1, onclick: () => go({ file: files[position + 1] }), text: "→" }),
-    h("label", {}, "A", sourceSelect(a, "a")),
-    h("label", {}, "B", sourceSelect(b, "b")),
-    h("button", { onclick: () => go({ a: b.id, b: a.id }), text: "Swap" }),
-  );
-  const present = (source) => loaded[all.indexOf(source)].images.some((image) => image.file === file);
-  const missing = [a, b].filter((source) => !present(source));
-  if (missing.length) {
-    return [heading, controls, h("p", { class: "empty", text: `${missing.map(sourceLabel).join(" and ")} ${missing.length === 1 ? "has" : "have"} no ${file}.` })];
   }
-  return [
-    heading,
-    controls,
-    viewer({
-      a: { label: sourceLabel(a), src: `${a.directory}/${file}` },
-      b: { label: sourceLabel(b), src: `${b.directory}/${file}` },
-      extras: [],
-      mode,
-      tolerance,
-      onChange: (changes) => go(changes),
-    }),
-  ];
+  return { base, dialog, variant, focus, dispose };
 }
 
 // The image viewer: side by side, a swipe between two images, blinking between them, or the
@@ -771,8 +855,20 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
   let zoom = "fit";
   let currentMode = mode;
   let currentTolerance = tolerance;
-  const stage = h("div", { class: "stage" });
+  const stage = h("div", { class: "stage fit" });
   const stats = h("div", { class: "stats" });
+  let scrollPanes = [];
+  let panLeft = 0;
+  let panTop = 0;
+  const syncPan = () => {
+    for (const pane of scrollPanes) {
+      pane.viewport.scrollLeft = panLeft;
+      pane.viewport.scrollTop = panTop;
+      // Remember the clamped offsets so a smaller pane cannot echo them back.
+      pane.left = pane.viewport.scrollLeft;
+      pane.top = pane.viewport.scrollTop;
+    }
+  };
   const modeButtons = MODES.map(([value, label]) =>
     h("button", {
       "aria-pressed": String(value === currentMode),
@@ -789,9 +885,19 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
     h("button", {
       "aria-pressed": String(value === zoom),
       onclick: () => {
+        if (value === zoom) return;
+        const image = scrollPanes[0]?.viewport.firstElementChild;
+        const oldWidth = image?.getBoundingClientRect().width;
         zoom = value;
+        stage.classList.toggle("fit", zoom === "fit");
+        stage.style.setProperty("--zoom", zoom === "fit" ? 1 : zoom);
+        if (oldWidth) {
+          const ratio = image.getBoundingClientRect().width / oldWidth;
+          panLeft *= ratio;
+          panTop *= ratio;
+          syncPan();
+        }
         zoomButtons.forEach((button, i) => button.setAttribute("aria-pressed", String(ZOOMS[i] === value)));
-        draw();
       },
       text: value === "fit" ? "Fit" : `${value}×`,
     }),
@@ -822,16 +928,11 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
     stats,
   );
 
-  let factor = 1;
-  const fit = (naturalWidth) => {
-    if (zoom !== "fit") return zoom;
-    const available = stage.clientWidth - 2;
-    return available > 0 ? Math.min(1, available / naturalWidth) : 1;
-  };
-  const sized = (image) => {
-    image.style.width = `${image.naturalWidth * factor}px`;
-    image.style.height = `${image.naturalHeight * factor}px`;
-    return image;
+  const sized = (content, naturalWidth, fitWidth = naturalWidth) => {
+    content.classList.add("sized");
+    content.style.setProperty("--natural-width", `${naturalWidth}px`);
+    content.style.setProperty("--fit-width", `${100 * naturalWidth / fitWidth}%`);
+    return content;
   };
   const load = (src) =>
     new Promise((resolve, reject) => {
@@ -840,7 +941,7 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
       image.onerror = () => reject(new Error(`Could not load ${src}`));
       image.src = src;
     });
-  const pane = (label, child) => h("div", { class: "pane" }, h("span", { text: label }), child);
+  const pane = (label, child) => h("div", { class: "pane" }, h("span", { text: label, title: label }), child);
 
   let generation = 0;
   async function draw() {
@@ -850,41 +951,65 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
     try {
       images = await Promise.all([a, b, ...extras].map((entry) => load(entry.src)));
     } catch (error) {
+      if (current !== generation) return;
+      scrollPanes = [];
+      stage.classList.remove("side-by-side");
       stage.replaceChildren(h("p", { class: "empty", text: error.message }));
       return;
     }
     if (current !== generation) return;
     const [imageA, imageB] = images;
-    factor =
-      currentMode === "side"
-        ? fit(images.reduce((total, image) => total + image.naturalWidth, 0) + 8 * (images.length - 1))
-        : fit(imageA.naturalWidth);
+    scrollPanes = [];
+    panLeft = 0;
+    panTop = 0;
+    stage.classList.toggle("side-by-side", currentMode === "side");
     const sameSize = imageA.naturalWidth === imageB.naturalWidth && imageA.naturalHeight === imageB.naturalHeight;
     if (currentMode === "side") {
-      stage.replaceChildren(h("div", { class: "panes" }, [a, b, ...extras].map((entry, i) => pane(entry.label, sized(images[i].cloneNode())))));
+      // Equal-width viewports fit against the widest image to keep a shared scale.
+      const widest = Math.max(...images.map((image) => image.naturalWidth));
+      const panes = [a, b, ...extras].map(({ label }, i) => {
+        const image = images[i];
+        const viewport = h(
+          "div",
+          { class: "pane-scroll", tabindex: 0, role: "region", "aria-label": label },
+          sized(image, image.naturalWidth, widest),
+        );
+        const position = { viewport, left: 0, top: 0 };
+        scrollPanes.push(position);
+        viewport.addEventListener("scroll", () => {
+          if (!stage.contains(viewport)) return;
+          const { scrollLeft, scrollTop } = viewport;
+          if (scrollLeft === position.left && scrollTop === position.top) return;
+          if (scrollLeft !== position.left) panLeft = scrollLeft;
+          if (scrollTop !== position.top) panTop = scrollTop;
+          syncPan();
+        });
+        return pane(label, viewport);
+      });
+      stage.replaceChildren(...panes);
     } else if (currentMode === "swipe") {
-      const under = sized(imageB.cloneNode());
-      const overImage = sized(imageA.cloneNode());
-      const over = h("div", { class: "over" }, overImage);
+      imageA.style.width = `${100 * imageA.naturalWidth / imageB.naturalWidth}%`;
+      const over = h("div", { class: "over" }, imageA);
       const handle = h("div", { class: "handle" });
-      const swipe = h("div", { class: "swipe" }, under, over, handle);
-      const at = (fraction) => {
-        const width = under.getBoundingClientRect().width || imageB.naturalWidth * factor;
-        over.style.width = `${fraction * width}px`;
-        handle.style.left = `${fraction * width}px`;
-      };
+      const swipe = sized(
+        h("div", { class: "swipe" }, imageB, over, handle),
+        imageB.naturalWidth,
+        Math.max(imageA.naturalWidth, imageB.naturalWidth),
+      );
       swipe.addEventListener("mousemove", (event) => {
         const rect = swipe.getBoundingClientRect();
-        at(Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)));
+        const fraction = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+        swipe.style.setProperty("--position", `${fraction * 100}%`);
       });
       stage.replaceChildren(pane(`${a.label} on the left, ${b.label} on the right. Move the pointer to swipe.`, swipe));
-      requestAnimationFrame(() => at(0.5));
     } else if (currentMode === "blink") {
       const showing = h("span");
       const frame = h("div");
+      const widest = Math.max(imageA.naturalWidth, imageB.naturalWidth);
+      const frames = [imageA, imageB].map((image) => sized(image, image.naturalWidth, widest));
       let which = 0;
       const show = () => {
-        frame.replaceChildren(sized((which === 0 ? imageA : imageB).cloneNode()));
+        frame.replaceChildren(frames[which]);
         showing.textContent = `Showing ${which === 0 ? a.label : b.label}`;
       };
       show();
@@ -903,9 +1028,7 @@ function viewer({ a, b, extras, mode, tolerance, onChange }) {
       );
     } else {
       const result = difference(imageA, imageB, currentTolerance);
-      result.canvas.style.width = `${imageA.naturalWidth * factor}px`;
-      result.canvas.style.height = `${imageA.naturalHeight * factor}px`;
-      stage.replaceChildren(pane(`Pixels that differ by more than ${currentTolerance} in magenta, over a dimmed ${a.label}`, result.canvas));
+      stage.replaceChildren(pane(`Pixels that differ by more than ${currentTolerance} in magenta, over a dimmed ${a.label}`, sized(result.canvas, imageA.naturalWidth)));
       stats.textContent = `${plural(result.differing, "pixel")} of ${result.total} differ (${percent(result.differing / result.total, 3)}), by up to ${result.max}.`;
     }
     if (currentMode !== "diff" && !sameSize) {
@@ -955,23 +1078,44 @@ function difference(imageA, imageB, tolerance) {
 
 // Routing
 
+let navigation = 0;
 async function render() {
+  const current = ++navigation;
   hideTooltip();
   const [path, query] = location.hash.replace(/^#/, "").split("?");
   const segments = path.split("/").filter(Boolean);
   const params = new URLSearchParams(query ?? "");
+  if (segments[0] === "compare") {
+    location.replace(imagesHash(params, { source: "custom", view: params.get("mode") }));
+    return;
+  }
   const route = segments[0] ?? "overview";
   for (const link of document.querySelectorAll("nav a")) {
     link.classList.toggle("active", link.dataset.route === (route === "run" ? "overview" : route));
   }
   try {
-    let content;
+    const filters = new URLSearchParams(params);
+    for (const key of ["file", "left", "right", "mode", "threshold"]) filters.delete(key);
+    if (route === "images" && gallery?.base === imagesHash(filters, {})) {
+      gallery.focus(params);
+      return;
+    }
+    let content, browser;
     if (route === "run" && segments[1]) content = await runView(segments[1]);
-    else if (route === "images") content = await imagesView(params);
-    else if (route === "compare") content = await compareView(params);
+    else if (route === "images") ({ content, browser } = await imagesView(filters));
     else content = overview();
+    if (current !== navigation) {
+      browser?.dispose();
+      return;
+    }
+    gallery?.dispose();
     main.replaceChildren(...content.flat().filter(Boolean));
+    gallery = browser;
+    gallery?.focus(params);
   } catch (error) {
+    if (current !== navigation) return;
+    gallery?.dispose();
+    gallery = null;
     main.replaceChildren(h("p", { class: "empty", text: `Could not show this page: ${error.message}` }));
     console.error(error);
   }
