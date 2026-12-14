@@ -92,8 +92,8 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use crate::{
-        AvailableSpace, Bounds, ContentMask, Context, Entity, Modifiers, MouseButton,
-        StyleRefinement, TestAppContext, Window, anchored, canvas, deferred, div, point,
+        AvailableSpace, Bounds, ContentMask, Context, Entity, Modifiers, MouseButton, Pixels,
+        StyleRefinement, TestAppContext, TextStyle, Window, anchored, canvas, deferred, div, point,
         prelude::*, px, size,
     };
 
@@ -350,5 +350,62 @@ mod tests {
 
         cx.simulate_click(point(px(150.), px(50.)), Modifiers::none());
         assert_eq!(clicks.get(), 1, "the clipped area should not block clicks");
+    }
+
+    #[derive(Clone, Default)]
+    struct LineHeights {
+        outside: Rc<Cell<Option<Pixels>>>,
+        deferred_prepaint: Rc<Cell<Option<Pixels>>>,
+        deferred_paint: Rc<Cell<Option<Pixels>>>,
+    }
+
+    struct InheritedTextStyleView(LineHeights);
+
+    impl Render for InheritedTextStyleView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let LineHeights {
+                outside,
+                deferred_prepaint,
+                deferred_paint,
+            } = self.0.clone();
+            div()
+                .size_full()
+                .child(
+                    canvas(
+                        move |_, window, _| outside.set(Some(window.line_height())),
+                        |_, _, _, _| {},
+                    )
+                    .size(px(50.)),
+                )
+                .child(
+                    div().size_full().line_height(px(30.)).child(deferred(
+                        canvas(
+                            move |_, window, _| deferred_prepaint.set(Some(window.line_height())),
+                            move |_, _, window, _| deferred_paint.set(Some(window.line_height())),
+                        )
+                        .size(px(50.)),
+                    )),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_deferred_draw_inherits_text_style_in_paint(cx: &mut TestAppContext) {
+        let line_heights = LineHeights::default();
+        let (_, cx) = cx.add_window_view({
+            let line_heights = line_heights.clone();
+            |_, _| InheritedTextStyleView(line_heights)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(line_heights.deferred_prepaint.get(), Some(px(30.)));
+        assert_eq!(line_heights.deferred_paint.get(), Some(px(30.)));
+
+        // The deferred draw's text style must not leak into the next frame.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let default_line_height =
+            cx.update(|window, _| TextStyle::default().line_height_in_pixels(window.rem_size()));
+        assert_eq!(line_heights.outside.get(), Some(default_line_height));
     }
 }
