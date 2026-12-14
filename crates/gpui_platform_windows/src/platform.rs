@@ -81,7 +81,7 @@ pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     shutting_down: Cell<bool>,
-    pending_window_destructions: Cell<usize>,
+    closing_windows: RefCell<Vec<Task<()>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -606,36 +606,14 @@ impl Platform for WindowsPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        self.inner.shutting_down.set(false);
         if !self.headless {
             self.connect_initially();
         }
         on_finish_launching();
 
-        let mut msg = MSG::default();
-        while !self.inner.shutting_down.get() || self.inner.pending_window_destructions.get() != 0 {
-            // SAFETY: msg is writable and we retrieve messages for the calling thread.
-            if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-                // Shutdown drops the windows, but their HWNDs are destroyed by foreground
-                // tasks. Keep pumping messages until those tasks finish: an active native
-                // dialog can synchronously message its owner while it cancels.
-                if !self.inner.shutting_down.replace(true) {
-                    self.inner.with_callback(
-                        |callbacks| &callbacks.quit,
-                        |callback| {
-                            callback();
-                        },
-                    );
-                }
-                continue;
-            }
-            // SAFETY: GetMessageW initialized msg on this thread.
-            unsafe {
-                if !self.inner.translate_accelerator(&msg) {
-                    _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
+        while self.inner.dispatch_next_message() {}
+        self.inner.shutdown();
     }
 
     fn quit(&self) {
@@ -1197,7 +1175,7 @@ impl WindowsPlatformInner {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
             shutting_down: Cell::new(false),
-            pending_window_destructions: Cell::new(0),
+            closing_windows: RefCell::default(),
             foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
             dispatcher,
             validation_number: context.validation_number,
@@ -1320,18 +1298,48 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    /// A window leaves the registry before its HWND is destroyed, so track the
-    /// task separately, even when the close starts before WM_QUIT.
-    pub(crate) fn track_window_destruction(self: &Rc<Self>) -> impl Drop + use<> {
-        self.pending_window_destructions.update(|count| count + 1);
-        let platform = Rc::downgrade(self);
-        gpui_util::defer(move || {
-            if let Some(platform) = platform.upgrade() {
-                platform
-                    .pending_window_destructions
-                    .update(|count| count - 1);
+    fn dispatch_next_message(&self) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: msg is writable and messages are dispatched on the receiving thread.
+        unsafe {
+            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                return false;
             }
-        })
+            if !self.translate_accelerator(&msg) {
+                _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        true
+    }
+
+    fn shutdown(&self) {
+        self.shutting_down.set(true);
+        self.with_callback(
+            |callbacks| &callbacks.quit,
+            |callback| {
+                callback();
+            },
+        );
+
+        // A native dialog can synchronously message its owner while cancelling.
+        // Keep servicing those messages until the foreground tasks destroy their HWNDs.
+        loop {
+            let Some(task) = self.closing_windows.borrow_mut().pop() else {
+                return;
+            };
+            while !task.is_ready() {
+                self.dispatch_next_message();
+            }
+        }
+    }
+
+    pub(crate) fn track_window_destruction(&self, destruction: Task<()>) {
+        let mut closing = self.closing_windows.borrow_mut();
+        if !self.shutting_down.get() {
+            closing.retain(|task| !task.is_ready());
+        }
+        closing.push(destruction);
     }
 
     pub(crate) fn unregister_window(&self, hwnd: HWND) {
@@ -1965,38 +1973,114 @@ mod tests {
 
         use anyhow::Context as _;
         use gpui::{AppContext, Application, Empty, WindowOptions};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
         use super::{WindowsPlatform, window_from_hwnd};
 
-        let platform = Rc::new(WindowsPlatform::new(false)?);
-        let weak_platform = Rc::downgrade(&platform);
-        let outcome = Rc::new(RefCell::new(None));
-        Application::with_platform(platform.clone()).run({
-            let outcome = outcome.clone();
-            move |cx| {
-                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-                cx.spawn(async move |cx| {
-                    let result = window.await.and_then(|_| {
-                        let windows = platform.raw_window_handles.read();
-                        let hwnd = windows.first().context("no registered window")?.as_raw();
-                        let inner = window_from_hwnd(hwnd).context("missing native window")?;
-                        Ok(Rc::downgrade(&inner))
-                    });
-                    *outcome.borrow_mut() = Some(result);
-                    // Leave the window open so shutdown, not a close event, drops it.
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
-            }
-        });
+        enum QuitScenario {
+            OpenWindow,
+            ClosingWindowWithDialog,
+        }
 
-        let window = outcome.take().context("launch task did not run")??;
-        assert!(
-            weak_platform.upgrade().is_none(),
-            "platform retained after quit"
-        );
-        assert!(window.upgrade().is_none(), "window retained after quit");
+        for scenario in [
+            QuitScenario::OpenWindow,
+            QuitScenario::ClosingWindowWithDialog,
+        ] {
+            let platform = Rc::new(WindowsPlatform::new(false)?);
+            let weak_platform = Rc::downgrade(&platform);
+            let outcome = Rc::new(RefCell::new(None));
+            Application::with_platform(platform.clone()).run({
+                let outcome = outcome.clone();
+                move |cx| {
+                    if cx.graphical_environment().is_none() {
+                        *outcome.borrow_mut() = Some(Ok(None));
+                        cx.quit();
+                        return;
+                    }
+                    let options = WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    };
+                    let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                    cx.spawn(async move |cx| {
+                        let result: anyhow::Result<_> = async {
+                            let handle = window.await?;
+                            let hwnd = platform
+                                .raw_window_handles
+                                .read()
+                                .first()
+                                .context("no registered window")?
+                                .as_raw();
+                            let inner = window_from_hwnd(hwnd).context("missing native window")?;
+                            let dialog = match scenario {
+                                QuitScenario::OpenWindow => None,
+                                QuitScenario::ClosingWindowWithDialog => {
+                                    let dialog =
+                                        hold_dialog_until_quit(inner.dialog_owner.clone(), cx)
+                                            .await?;
+                                    handle.update(cx, |_, window, _| window.remove_window())?;
+                                    Some(dialog)
+                                }
+                            };
+                            Ok(Some((hwnd, Rc::downgrade(&inner), dialog)))
+                        }
+                        .await;
+                        *outcome.borrow_mut() = Some(result);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+
+            let Some((hwnd, window, dialog)) =
+                outcome.take().context("launch task did not run")??
+            else {
+                return Ok(());
+            };
+            assert!(
+                weak_platform.upgrade().is_none(),
+                "platform retained after quit"
+            );
+            assert!(window.upgrade().is_none(), "window retained after quit");
+            // SAFETY: IsWindow checks the handle without dereferencing it.
+            assert!(
+                !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                "native window retained after quit"
+            );
+            if let Some(mut dialog) = dialog {
+                assert!(dialog.try_recv()?.is_some(), "dialog did not finish");
+            }
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    async fn hold_dialog_until_quit(
+        owner: std::rc::Rc<crate::dialog::DialogOwner>,
+        cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<futures::channel::oneshot::Receiver<anyhow::Result<()>>> {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NULL};
+
+        let (started, active) = futures::channel::oneshot::channel();
+        let (finish, quitting) = std::sync::mpsc::channel();
+        let dialog =
+            crate::dialog::show_dialog(Some(owner), cx.foreground_executor(), move |hwnd| {
+                started.send(()).unwrap();
+                quitting.recv()?;
+                // SAFETY: the dialog holds its owner alive. Like a modal loop, it needs
+                // the foreground thread to service a synchronous message before returning.
+                unsafe { SendMessageW(hwnd, WM_NULL, None, None) };
+                Ok(())
+            });
+        active.await?;
+        cx.update(|cx| {
+            cx.on_app_quit(move |_| {
+                finish.send(()).unwrap();
+                async {}
+            })
+            .detach();
+        });
+        Ok(dialog)
     }
 
     #[cfg(not(feature = "d3d11"))]
