@@ -3,6 +3,7 @@
 #
 # Reads NUL-separated changed paths on stdin and prints `job=true|false` lines
 # for run_tests.yml. Pass `--all` to request every job without reading paths.
+# With `--merge-group`, only documentation-only diffs can skip the full suite.
 #
 # A path that no rule recognizes requests every job, so new files and
 # directories are checked in full until they are classified here.
@@ -122,6 +123,15 @@ if [[ "${1:-}" == --all ]]; then
     all
 else
     while IFS= read -r -d '' path; do
+        if [[ "${1:-}" == --merge-group ]]; then
+            # Crate Markdown can be included in rustdoc. Keep reading the
+            # entire diff even after requesting all jobs so git can finish.
+            case "$path" in
+                crates/*) all; continue ;;
+                docs/* | .agents/* | .claude/* | *.md) ;;
+                *) all; continue ;;
+            esac
+        fi
         classify "$path"
     done
 fi
