@@ -12,7 +12,7 @@ pub(crate) const ARROW_SVG: &[u8] = include_bytes!("../../../gpui/examples/image
 pub(crate) const COLOR_SVG: &[u8] = include_bytes!("../../../gpui/examples/image/color.svg");
 /// The bottom-right pair draws U+2502 by fallback and by explicit font selection.
 pub(crate) const TEXT_SVG: &[u8] = r#"<svg xmlns="http://www.w3.org/2000/svg" width="344" height="40"
-    font-family="IBM Plex Sans" font-size="16" text-anchor="middle">
+    font-family="IBM Plex Sans, Lilex" font-size="16" text-anchor="middle">
     <text x="40" y="13">WiMi 012</text>
     <text x="128" y="13" font-weight="600">WiMi 012</text>
     <text x="216" y="13" font-style="italic">WiMi 012</text>

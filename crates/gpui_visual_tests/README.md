@@ -116,9 +116,9 @@ text falls back through the Noto fonts to `GpuiVisualTofu`, which draws every ch
 as a crossed box. A character no bundled font covers therefore shows as that box instead of in
 whatever font the machine has. `fonts/make_tofu_font.py` generates the tofu font.
 
-SVG text uses a separate font database, populated only with the embedded fonts in `FONTS`
-in `src/render.rs`. Order matters: the `sprites` scene relies on Lilex being the first
-font after IBM Plex Sans that covers `│` (U+2502). Its two `Å│Å` samples should be identical.
+SVG text uses the same registered fonts as native text. The `sprites` scene lists Lilex
+after IBM Plex Sans in `font-family` so `│` (U+2502) falls back to Lilex rather than a
+system font. Its two `Å│Å` samples should be identical.
 
 The CJK font is 16 MB, so it isn't in the repository. Download it once before rendering or
 running the tests:
