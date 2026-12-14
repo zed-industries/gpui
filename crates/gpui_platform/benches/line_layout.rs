@@ -1,9 +1,97 @@
-//! Warm text frames and coordinate queries on already shaped lines.
+//! Text layout cache hits, paragraph reflow, warm text frames and coordinate queries.
 use gpui::{
-    BenchAppContext, Context, IntoElement, Render, Styled, TextAlign, TextRun, UnderlineStyle,
-    Window, WrappedLine, canvas, font, point, px, rgb, size,
+    BenchAppContext, Context, IntoElement, Render, SharedString, Styled, TextAlign, TextRun,
+    UnderlineStyle, Window, WindowTextSystem, WrappedLine, canvas, font, point, px, rgb, size,
 };
-use std::{fmt, hint::black_box, rc::Rc};
+use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
+
+#[gpui::bench(inputs = vec!["plain", "wrapped"], input_name = "hits", group = "LineLayout")]
+fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
+    let system = cx.read(|app| app.text_system().clone());
+    let text = SharedString::new("Repeated label");
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let wrapped = *case == "wrapped";
+    let batch = || {
+        // Bound the lifetime of the per-frame use lists, including their teardown.
+        let window = WindowTextSystem::new(system.clone());
+        let line = window.layout_line(&text, px(12.), &runs, None);
+        if wrapped {
+            let shape = || {
+                window
+                    .shape_text(text.clone(), px(12.), &runs, Some(px(60.)), None)
+                    .unwrap()
+            };
+            let first = shape();
+            for _ in 0..1024 {
+                black_box(shape());
+            }
+            assert!(!first[0].wrap_boundaries().is_empty());
+            assert!(Arc::ptr_eq(&line, &first[0].unwrapped_layout));
+        } else {
+            for _ in 0..1024 {
+                black_box(window.layout_line(&text, px(12.), &runs, None));
+            }
+            assert!(Arc::ptr_eq(
+                &line,
+                &window.layout_line(&text, px(12.), &runs, None)
+            ));
+        }
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
+
+#[gpui::bench(inputs = vec!["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label"], input_name = "reflow", group = "LineLayout")]
+fn reflow(case: &&str, cx: &mut BenchAppContext) {
+    let system = cx.read(|app| app.text_system().clone());
+    let cold = case.starts_with("cold-");
+    let word = match case.trim_start_matches("cold-") {
+        "label" => "Repeated label",
+        "ascii" => "cafe au lait ",
+        "accented" => "café au lait ",
+        "combining" => "cafe\u{301} au lait ",
+        "cjk" => "春眠不覺曉處處聞啼鳥夜來風",
+        _ => unreachable!(),
+    };
+    let text = SharedString::from(word.repeat(if *case == "cold-label" { 1 } else { 256 }));
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let batch = || {
+        let window = WindowTextSystem::new(system.clone());
+        if cold {
+            let lines = window
+                .shape_text(text.clone(), px(12.), &runs, Some(px(320.)), None)
+                .unwrap();
+            assert_eq!(lines[0].len(), text.len());
+            assert_eq!(lines[0].wrap_boundaries().is_empty(), *case == "cold-label");
+            black_box(lines);
+            return;
+        }
+        let line = window.layout_line(&text, px(12.), &runs, None);
+        let mut previous = usize::MAX;
+        for i in 0..32 {
+            let width = px(320. + i as f32 * 16.);
+            let lines = window
+                .shape_text(text.clone(), px(12.), &runs, Some(width), None)
+                .unwrap();
+            assert_eq!(lines.len(), 1);
+            assert!(Arc::ptr_eq(&line, &lines[0].unwrapped_layout));
+            let breaks = lines[0].wrap_boundaries().len();
+            assert!(breaks > 0 && breaks <= previous);
+            previous = breaks;
+            black_box(lines);
+        }
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
 
 fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
     let text = "abcdefgh".repeat(len / 8);
@@ -196,5 +284,5 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
-gpui::bench_group!(benches, paint, query);
+gpui::bench_group!(benches, cache_hits, reflow, paint, query);
 gpui::bench_main!(benches);
