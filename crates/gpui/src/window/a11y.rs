@@ -157,6 +157,8 @@ pub(crate) struct A11y {
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
+    /// Whether to capture each frame's accessibility tree for debug dumps.
+    debug_capture: bool,
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
@@ -181,6 +183,7 @@ impl A11y {
             action_listeners: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
+            debug_capture: cfg!(debug_assertions),
             debug: debug::A11yDebug::default(),
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
@@ -281,18 +284,28 @@ impl A11y {
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
+    pub(crate) fn debug_capture_enabled(&self) -> bool {
+        self.debug_capture
+    }
+
+    pub(crate) fn set_debug_capture(&mut self, enabled: bool) {
+        self.debug_capture = enabled;
+    }
+
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
         let update = self.nodes.finalize();
-        self.debug.capture(
-            &update,
-            self.nodes.focus,
-            self.nodes.active_descendant,
-            self.window_title.as_ref(),
-            frame,
-        );
-        #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
+        if self.debug_capture {
+            self.debug.capture(
+                &update,
+                self.nodes.focus,
+                self.nodes.active_descendant,
+                self.window_title.as_ref(),
+                frame,
+            );
+            #[cfg(debug_assertions)]
+            self.debug.capture_node_info(&self.nodes.node_info);
+        }
         update
     }
 
@@ -903,5 +916,23 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn debug_capture_respects_flag_and_formats_timestamp_lazily() {
+        let mut a11y = new_a11y();
+        assert_eq!(a11y.debug_capture_enabled(), cfg!(debug_assertions));
+
+        a11y.set_debug_capture(false);
+        let _ = a11y.end_frame(Default::default());
+        assert!(a11y.debug_tree_json().is_none());
+
+        a11y.begin_frame();
+        a11y.set_debug_capture(true);
+        let _ = a11y.end_frame(Default::default());
+        let json = a11y
+            .debug_tree_json()
+            .expect("debug_tree_json should return Some once a frame is captured");
+        assert!(json.contains("\"rendered_at\""));
     }
 }

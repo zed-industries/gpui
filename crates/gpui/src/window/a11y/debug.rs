@@ -18,7 +18,7 @@ pub(in crate::window) struct FrameDebugInfo {
 }
 
 struct CapturedFrame {
-    rendered_at: String,
+    rendered_at: gpui_scheduler::SystemTime,
     frame_number: u64,
     window_title: Option<SharedString>,
     node_count: usize,
@@ -81,9 +81,7 @@ impl A11yDebug {
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
         self.last_frame = Some(CapturedFrame {
-            rendered_at: jiff::ZonedDateTime::now()
-                .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-                .to_string(),
+            rendered_at: gpui_scheduler::SystemTime::now(),
             frame_number: self.frame_number,
             window_title: window_title.cloned(),
             node_count: update.nodes.len(),
@@ -135,7 +133,7 @@ impl A11yDebug {
 
         let frame = self.last_frame.as_ref().map(|frame| {
             serde_json::json!({
-                "rendered_at": frame.rendered_at,
+                "rendered_at": format_rendered_at(frame.rendered_at),
                 "frame_number": frame.frame_number,
                 "window_title": frame.window_title.as_ref().map(|title| title.to_string()),
                 "node_count": frame.node_count,
@@ -329,4 +327,21 @@ fn ephemeral_id(mut index: usize) -> String {
     }
     bytes.reverse();
     String::from_utf8(bytes).unwrap_or_default()
+}
+
+fn format_rendered_at(rendered_at: gpui_scheduler::SystemTime) -> String {
+    let timestamp = match rendered_at.duration_since(gpui_scheduler::SystemTime::UNIX_EPOCH) {
+        Ok(d) => jiff::Timestamp::new(d.as_secs() as i64, d.subsec_nanos() as i32),
+        Err(err) => {
+            let d = err.duration();
+            jiff::Timestamp::new(-(d.as_secs() as i64), -(d.subsec_nanos() as i32))
+        }
+    };
+    match timestamp {
+        Ok(ts) => ts
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string(),
+        Err(_) => String::new(),
+    }
 }
