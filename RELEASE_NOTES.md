@@ -39,6 +39,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: `Svg::data` now accepts `impl Into<SvgData>`. Pass a slice explicitly for byte buffers that relied on deref coercion. Exhaustive matches on `AtlasKey` must handle `SvgData(..)` alongside `Svg(_)`. ([#426](https://github.com/zed-industries/gpui/pull/426))
 - gpui: The `windows-manifest` feature moved to `gpui_platform_windows`. Remove it from your `gpui` dependency. `gpui_platform` still embeds the manifest by default. If you use `gpui_platform_windows` without default features, enable `windows-manifest` there to embed it. ([#496](https://github.com/zed-industries/gpui/pull/496))
 - gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
@@ -55,6 +56,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Reuse embedded or shared SVG bytes without copying them into each element with `SvgData::from_static` or `SvgData::from_shared`. ([#426](https://github.com/zed-industries/gpui/pull/426))
 - gpui: `BackgroundExecutor::dedicated_executor()` starts a persistent session for running multiple tasks on the same dedicated thread. ([#480](https://github.com/zed-industries/gpui/pull/480))
 - gpui: `BackgroundExecutor::dedicated()` configures dedicated work directly. GPUI re-exports `DedicatedBuilder`. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui_scheduler: `BackgroundExecutor::utc_now()` returns wall-clock time from the same clock as `now()`, including in deterministic tests. Also available on `gpui::BackgroundExecutor`. ([#475](https://github.com/zed-industries/gpui/pull/475))
