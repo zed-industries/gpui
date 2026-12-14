@@ -390,8 +390,9 @@ impl TestWindow {
         !result.propagate
     }
 
-    #[cfg(test)]
-    pub(crate) fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
+    /// Returns the window control under the pointer using the platform hit-test callback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
         let area = callback();
         self.0.lock().hit_test_window_control_callback = Some(callback);
