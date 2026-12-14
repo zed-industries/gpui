@@ -1,6 +1,10 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  readRelease,
+  renderRelease,
+} from "../../../script/lib/release-notes.mjs";
 import { formatExampleGallery } from "./example-gallery.mjs";
 
 export const chaptersDirectory = new URL("../../../docs/src/", import.meta.url);
@@ -11,14 +15,13 @@ const chaptersRoot = fileURLToPath(chaptersDirectory);
 export const releaseNotesId = "reference/release-notes";
 
 export function releaseEntries() {
-  const source = readFileSync(
-    new URL("../../RELEASE_NOTES.md", chaptersDirectory),
-    "utf8",
+  const { notes, guide } = renderRelease(
+    readRelease(resolve(chaptersRoot, "../..")),
   );
-  const start = source.search(/^## Unreleased\r?$/m);
-  if (start === -1)
-    throw new Error("Missing ## Unreleased in RELEASE_NOTES.md");
-  return source.slice(start);
+  return {
+    notes: notes.slice(notes.search(/^## Unreleased$/m)),
+    guide: guide.replace(/^---\n[\s\S]*?\n---\n/, ""),
+  };
 }
 
 const communityPage = fileURLToPath(
@@ -160,9 +163,14 @@ export function remarkGpuiDocs() {
         "",
       );
       if (file.path === resolve(chaptersRoot, `${releaseNotesId}.md`)) {
-        const entries = releaseEntries();
+        const entries = releaseEntries().notes;
         tree.children.push(...this.parse(entries).children);
         body += `\n${entries}`;
+      } else if (
+        file.path === resolve(chaptersRoot, "reference/migrations.md")
+      ) {
+        body = releaseEntries().guide;
+        tree.children = this.parse(body).children;
       }
       file.data.astro ??= {};
       file.data.astro.frontmatter ??= {};

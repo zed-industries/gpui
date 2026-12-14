@@ -11,7 +11,8 @@ pnpm dev
 ```
 
 Open `/docs/` at the URL Astro prints. If you edit a Rust example or
-`RELEASE_NOTES.md`, restart the dev server to refresh the included content.
+`RELEASE_NOTES.md` or a fragment in `release_notes/`, restart the dev server
+to refresh the included content.
 
 ## Check a chapter
 

@@ -53,8 +53,8 @@ When preparing your PR:
 
 - **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md) for testing details and the self-review checklist.
 - **For visual changes, attach screenshots or a video.** For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Add a release notes entry** to [`RELEASE_NOTES.md`](./RELEASE_NOTES.md) for any change an application using GPUI could notice: public API changes, behavior changes, observable bug fixes, and platform support. CI, tests, benchmarks, benchmark and test tooling (including `bench-support` and `test-support` APIs), examples, internal refactoring, and docs don't need one.
-- **Document nontrivial migrations** in the same PR. Follow [Documenting migrations](./RELEASE_NOTES.md#documenting-migrations) and link the guide from the release notes.
+- **Add a [release note fragment](./release_notes/README.md)** for any change an application using GPUI could notice: public API changes, behavior changes, observable bug fixes, and platform support. CI, tests, benchmarks, benchmark and test tooling (including `bench-support` and `test-support` APIs), examples, internal refactoring, and docs don't need one.
+- **[Document nontrivial migrations](./release_notes/README.md#documenting-migrations)** in the same fragment. Run `./script/release-notes check` to validate it.
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
 
@@ -63,7 +63,7 @@ When preparing your PR:
 We squash-merge pull requests, so the PR title becomes the commit subject on `main`.
 
 - **When the change has a clear focus, prefix the title with the crate or directory it centers on**, spelled exactly like its directory: `gpui_platform_windows:`, `gpui_macros:`, `sum_tree:` for `crates/`, and `docs:` or `website:` for those directories.
-- **Use the primary crate even when supporting files change alongside it**, such as another crate it calls into, `Cargo.lock`, tests, examples, or `RELEASE_NOTES.md`. For example, `gpui_macros: Route Criterion through gpui's private re-exports` also touched `gpui`.
+- **Use the primary crate even when supporting files change alongside it**, such as another crate it calls into, `Cargo.lock`, tests, examples, or release notes. For example, `gpui_macros: Route Criterion through gpui's private re-exports` also touched `gpui`.
 - **Use `ci:`** for changes to `.github/`, including workflows, actions, and their scripts.
 - **Leave out the prefix when the change is cross-cutting** and has no single focus, such as a rename across many crates, a dependency bump, or root-level tooling. For example: `` Rename `ZED_` environment variables to `GPUI_` ``, `Drop dependency patches and document them as optional`.
 - **After the prefix, write an imperative, sentence-case description with no trailing period.** Put identifiers, types, and commands in backticks: `` gpui: Count app-level action handlers in `Window::is_action_available` ``.

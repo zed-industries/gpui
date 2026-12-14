@@ -24,5 +24,5 @@ Leave an item unticked and say why rather than ticking it anyway.
 
 - [ ] I've reviewed my diff for quality, security, reliability, and performance.
 - [ ] Tests cover the new or changed behavior.
-- [ ] `RELEASE_NOTES.md` has an entry for changes applications could notice, or none is needed.
-- [ ] The release notes link to the Migration Guide for nontrivial upgrades, or no guide entry is needed.
+- [ ] I've added a fragment under `release_notes/` for changes applications could notice, or none is needed.
+- [ ] The fragment includes migration steps for nontrivial upgrades, or none are needed.

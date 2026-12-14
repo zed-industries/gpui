@@ -30,7 +30,8 @@ const gpuiDocs = defineCollection({
         const source = await readFile(join(examplesRoot, example), "utf8");
         hash.update(JSON.stringify([example, source]));
       }
-      hash.update(releaseEntries());
+      const { notes, guide } = releaseEntries();
+      hash.update(notes).update(guide);
       const inputsDigest = hash.digest("hex");
       await chapters.load({
         ...context,
