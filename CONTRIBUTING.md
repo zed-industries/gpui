@@ -33,11 +33,11 @@ There are few hard-and-fast rules, but we typically don't merge:
 
 We welcome the use of LLMs for coding, but we hold a high bar for all contributions, and **we expect a human in the loop who genuinely understands the work an LLM produces** on their behalf.
 
-**Agents may work on the code of your pull request.** An agent can open it as a draft and push fixes until CI passes. Mark it ready for review once you have read the result and can answer for it.
+**Agents may work on the code of your pull request.** An agent can write the PR description, open the pull request and push fixes until CI passes.
 
 **Agents may not hold the conversation.** Reviewers are not there to relay messages to your model: don't paste review comments into an LLM and post its answers back. Answer reviewers yourself, and expect to explain why the change looks the way it does. Pull requests whose discussion appears to come from an agent may be closed without notice.
 
-**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home). [Writing for maintainers](#writing-for-maintainers) lists the habits that make text read like a chat reply.
+**Don't rely on LLMs to write entire replies to maintainers.** The readers are humans, and we'd like to hear from you, not from a model (we have models at home). [Writing for maintainers](#writing-for-maintainers) lists the habits that make text read like a chat reply.
 
 If you're a non-native English speaker using an LLM to thoroughly edit or translate your messages to the maintainers, we'd encourage you to **put the machine translation in a quote block and include the original text in your native language after it**.
 
