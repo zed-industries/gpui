@@ -8,6 +8,19 @@ export const examplesRoot = fileURLToPath(
   new URL("../../../crates/gpui/examples/", import.meta.url),
 );
 const chaptersRoot = fileURLToPath(chaptersDirectory);
+export const releaseNotesId = "reference/release-notes";
+
+export function releaseEntries() {
+  const source = readFileSync(
+    new URL("../../RELEASE_NOTES.md", chaptersDirectory),
+    "utf8",
+  );
+  const start = source.search(/^## Unreleased\r?$/m);
+  if (start === -1)
+    throw new Error("Missing ## Unreleased in RELEASE_NOTES.md");
+  return source.slice(start);
+}
+
 const communityPage = fileURLToPath(
   new URL("../markdown/community.md", import.meta.url),
 );
@@ -142,12 +155,18 @@ export function remarkGpuiDocs() {
       return;
 
     if (inside(chaptersRoot, file.path)) {
+      let body = String(file.value).replace(
+        /^---\r?\n[\s\S]*?\r?\n---\r?\n/,
+        "",
+      );
+      if (file.path === resolve(chaptersRoot, `${releaseNotesId}.md`)) {
+        const entries = releaseEntries();
+        tree.children.push(...this.parse(entries).children);
+        body += `\n${entries}`;
+      }
       file.data.astro ??= {};
       file.data.astro.frontmatter ??= {};
-      file.data.astro.frontmatter.markdown = chapterMarkdown(
-        file.path,
-        String(file.value).replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ""),
-      );
+      file.data.astro.frontmatter.markdown = chapterMarkdown(file.path, body);
     }
 
     if (file.path === resolve(chaptersRoot, `${introductionChapter.id}.md`)) {
@@ -172,6 +191,8 @@ export function remarkGpuiDocs() {
           node.data.hProperties = { ...node.data.hProperties, id: anchor[1] };
         }
       } else if (node.type === "link" || node.type === "definition") {
+        // GitHub releases need absolute links; previews should stay on this build.
+        node.url = node.url.replace(/^https:\/\/gpui\.rs\/docs\//, "/docs/");
         const link = /^((?!\/|[\w+.-]+:)[^#]+\.md)(#.*)?$/.exec(node.url);
         if (link) {
           const target = resolve(dirname(file.path), link[1]);

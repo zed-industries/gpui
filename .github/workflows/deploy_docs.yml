@@ -3,6 +3,7 @@ name: Build and deploy GPUI website
 on:
   pull_request:
     paths:
+      - "RELEASE_NOTES.md"
       - "website/**"
       - "docs/**"
       - "crates/gpui/examples/**"
@@ -10,6 +11,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "RELEASE_NOTES.md"
       - "website/**"
       - "docs/**"
       - "crates/gpui/examples/**"

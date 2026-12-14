@@ -37,6 +37,8 @@
 # Reference
 
 - [Versioning and Releases](./reference/versioning.md)
+- [Release Notes](./reference/release-notes.md)
+- [Migration Guide](./reference/migrations.md)
 
 # Contributing
 

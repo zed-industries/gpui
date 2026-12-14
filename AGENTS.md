@@ -16,7 +16,8 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - Add an entry under **Unreleased** in `RELEASE_NOTES.md` for changes that
   applications using GPUI could notice: public API, behavior, observable bug
   fixes, platform support. See the top of that file for the format and what
-  doesn't need an entry.
+  doesn't need an entry. For nontrivial migrations, follow
+  [Documenting migrations](RELEASE_NOTES.md#documenting-migrations).
 
 ## Platform backends
 

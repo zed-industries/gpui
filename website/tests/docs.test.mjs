@@ -94,6 +94,32 @@ test("builds the GPUI book with working chapter links, anchors, snippets and ima
   }
 });
 
+test("publishes release entries without contributor instructions", async () => {
+  const source = await readFile(
+    new URL("../../RELEASE_NOTES.md", import.meta.url),
+    "utf8",
+  );
+  const base = new URL("../dist/docs/reference/", import.meta.url);
+  const markdown = await readFile(new URL("release-notes.md", base), "utf8");
+  const html = await readFile(
+    new URL("release-notes/index.html", base),
+    "utf8",
+  );
+  const entries = source.slice(source.indexOf("## Unreleased")).trim();
+  assert.ok(markdown.endsWith(entries + "\n"));
+  assert.doesNotMatch(markdown + html, /Adding an entry/);
+  assert.match(html, /id="unreleased"/);
+  assert.match(
+    html,
+    /href="https:\/\/github\.com\/zed-industries\/gpui\/blob\/main\/RELEASE_NOTES\.md"/,
+  );
+  for (const [, anchor] of entries.matchAll(
+    /https:\/\/gpui\.rs\/docs\/reference\/migrations\/#([\w-]+)/g,
+  )) {
+    assert.ok(html.includes(`href="/docs/reference/migrations/#${anchor}"`));
+  }
+});
+
 test("lists the introductory pages under Getting Started", async () => {
   const dist = new URL("../dist/", import.meta.url);
   const links = [

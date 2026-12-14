@@ -1,7 +1,9 @@
 # Release Notes
 
 This file records changes that affect applications using GPUI's published
-crates. Each release's notes are copied from here into the
+crates. The [website](https://gpui.rs/docs/reference/release-notes/) shows
+everything from the **Unreleased** heading onward. Each release's notes are
+copied from here into the
 [GitHub release](https://github.com/zed-industries/gpui/releases).
 
 ## Adding an entry
@@ -31,27 +33,51 @@ fits:
 - gpui_platform_windows: Apply mouse wheel setting changes without restarting the app. ([#123](https://github.com/zed-industries/gpui/pull/123))
 ```
 
-Link the pull request once it's open. When a release is cut, the maintainer
-renames **Unreleased** to the version and date, and starts a new empty
-**Unreleased** section above it.
+Link the pull request once it's open.
+
+### Documenting migrations
+
+Keep simple fixes such as renames in the release notes. If upgrading takes
+multiple steps or changes how an application must behave, add a subsection
+under **Unreleased** in the [Migration Guide](./docs/src/reference/migrations.md)
+in the same PR. Say who needs to act, show the code or configuration before
+and after, and explain any behavior differences that remain.
+
+Give the subsection a unique, stable ID like `{#scoped-background-tasks}`.
+Link to `https://gpui.rs/docs/reference/migrations/#scoped-background-tasks`
+with your ID from the breaking change entry so the link also works in GitHub
+releases.
+
+### Cutting a release
+
+Rename **Unreleased** to the version and date here and in the guide, then
+start a new empty **Unreleased** section above each. In the guide, give the
+released heading a version ID (for example, `{#v0-3-0}`), keep `{#unreleased}`
+on the new heading and leave subsection IDs unchanged. Skip the guide if
+there are no migrations for this release.
+
+The [website workflow](./.github/workflows/deploy_docs.yml) publishes the
+notes and guide from `main` when `GPUI_SITE_AUTO_DEPLOY` is `true`. Otherwise, run it
+manually on `main` with the `production` target. Check the migration links
+on gpui.rs, then copy the version's notes into the GitHub release.
 
 ## Unreleased
 
 ### Breaking changes
 
 - gpui: The `windows-manifest` feature moved to `gpui_platform_windows`. Remove it from your `gpui` dependency. `gpui_platform` still embeds the manifest by default. If you use `gpui_platform_windows` without default features, enable `windows-manifest` there to embed it. ([#496](https://github.com/zed-industries/gpui/pull/496))
-- gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. Forgetting the scope future could let tasks outlive borrowed data. Move owned inputs into `spawn` or `spawn_with_priority` and await the task handles with `futures::future::join_all`. Dropping those handles requests cancellation but does not wait for the tasks to stop. ([#482](https://github.com/zed-industries/gpui/pull/482))
+- gpui: Remove `BackgroundExecutor::scoped`, `BackgroundExecutor::scoped_priority` and `Scope`. [Move owned inputs into background tasks and await their handles](https://gpui.rs/docs/reference/migrations/#scoped-background-tasks). ([#482](https://github.com/zed-industries/gpui/pull/482))
 - gpui: `BackgroundExecutor::timer` returns `gpui::Timer` instead of `Task<()>` and no longer queues a background task. `.await` is unchanged. Use `Timer` for stored delays or `executor.spawn(executor.timer(duration))` if you need a task handle. ([#475](https://github.com/zed-industries/gpui/pull/475))
 - gpui: `TouchEvent` has a new `timestamp: Option<Instant>` field, the time the platform sampled the touch, and `gpui` re-exports `Instant`. Fling velocity is estimated from it when set. Code that builds a `TouchEvent` should set `timestamp`, or `None` to keep using dispatch time. ([#366](https://github.com/zed-industries/gpui/pull/366))
 - gpui: `Underline` replaces its `pad` field with `wave_thickness`, the underline's thickness in device pixels before rounding, which sets the period and amplitude of a wavy underline. Code that builds `Underline` primitives directly should set it to the logical thickness times the scale factor. ([#435](https://github.com/zed-industries/gpui/pull/435))
-- gpui: `FontFeatures` holds parsed `FontFeatureTag`s instead of strings, and its field is private. Build it with `FontFeatures::new([(tag, value)])`, parsing each tag with `"calt".parse::<FontFeatureTag>()` or `FontFeatureTag::expect_valid(*b"calt")`. `tag_value_list` returns `&[(FontFeatureTag, u32)]`; `FontFeatureTag` implements `AsRef<str>` and `Display`. A tag other than four ASCII letters or digits used to fail font loading on Linux and the web and pass unchecked on macOS and Windows. ([#430](https://github.com/zed-industries/gpui/pull/430))
+- gpui: `FontFeatures` now stores `FontFeatureTag`s in a private field. [Parse tags before constructing `FontFeatures`](https://gpui.rs/docs/reference/migrations/#font-feature-tags) and read them with `tag_value_list()`. ([#430](https://github.com/zed-industries/gpui/pull/430))
 - gpui: Font families `.ZedSans`, `.ZedMono`, `Zed Plex Sans` and `Zed Plex Mono` no longer stand for IBM Plex Sans and Lilex; `font_name_with_fallbacks` now maps only `.SystemUIFont`. Request `IBM Plex Sans` or `Lilex` by name instead, after adding them with `add_fonts` if they aren't installed. GPUI's fallback fonts still try Lilex and IBM Plex Sans first. ([#386](https://github.com/zed-industries/gpui/pull/386))
-- gpui: Remove screen capture. The `screen-capture` feature of `gpui`, `gpui_platform`, `gpui_platform_macos`, `gpui_platform_windows` and `gpui_platform_linux` is gone, along with `App::screen_capture_sources`, `App::is_screen_capture_supported`, `ScreenCaptureSource`, `ScreenCaptureStream`, `ScreenCaptureFrame`, `SourceMetadata`, `TestScreenCaptureSource`, `TestScreenCaptureStream` and `TestAppContext::set_screen_capture_sources`. Nothing else in GPUI depended on it. Applications that share screens should capture with ScreenCaptureKit on macOS and a capture library such as `scap` or `windows-capture` elsewhere; [zed-industries/zed#68151](https://github.com/zed-industries/zed/pull/68151) moves GPUI's implementation into Zed as an example. `gpui::surface()` still draws a `CVPixelBuffer` on macOS. ([#401](https://github.com/zed-industries/gpui/pull/401))
+- gpui: Remove the `screen-capture` feature and APIs. [Move screen capture into your app](https://gpui.rs/docs/reference/migrations/#screen-capture) using a platform API or capture library. ([#401](https://github.com/zed-industries/gpui/pull/401))
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
 - gpui: Update the re-exported `accesskit` crate from 0.24 to 0.25. Applications that build `accesskit` values directly should follow the [accesskit 0.25 changelog](https://github.com/AccessKit/accesskit/blob/main/common/CHANGELOG.md); `accesskit::Tree` is now a deprecated alias for `accesskit::TreeInfo`. ([#336](https://github.com/zed-industries/gpui/pull/336))
 - gpui: `#[gpui::test]` and `#[gpui::property_test]` install `env_logger` before running the test, unless the process already has a logger, so a failing test's output includes what it logged. `RUST_LOG` sets the filter; without it only errors are logged. A test body that installs its own logger with a call that panics when one is already set, such as `env_logger::init()`, now panics: use `try_init()` or drop the call and set `RUST_LOG`. ([#340](https://github.com/zed-industries/gpui/pull/340))
 - gpui: Remove `guess_compositor` and `GraphicalEnvironment::guess_compositor` on Linux and FreeBSD. Use `App::compositor_name` for the compositor the platform connected to, or read the `GraphicalEnvironment` fields to see which display variables are set. ([#345](https://github.com/zed-industries/gpui/pull/345))
-- gpui: `WindowParams::bounds` is replaced by `window_bounds: WindowBounds`, so a platform backend knows when it creates a window whether it opens windowed, maximized or fullscreen. Backends now apply that state themselves; `Window::new` no longer calls `zoom` or `toggle_fullscreen` after `Platform::open_window`. A backend outside this repository should read the bounds with `window_bounds.get_bounds()` and call its own `zoom` or `toggle_fullscreen` when opening a maximized or fullscreen window. ([#350](https://github.com/zed-industries/gpui/pull/350))
+- gpui: Replace `WindowParams::bounds` with `window_bounds: WindowBounds`. Custom backends must [apply the initial window state in `Platform::open_window`](https://gpui.rs/docs/reference/migrations/#initial-window-state). ([#350](https://github.com/zed-industries/gpui/pull/350))
 
 ### Added
 
