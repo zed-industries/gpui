@@ -22,7 +22,7 @@ use core_text::{
     },
 };
 use font_kit::font::Font as FontKitFont;
-use gpui::{FontFallbacks, FontFeatures};
+use gpui::{FontFallbacks, FontFeatures, FontStyle, FontWeight};
 use objc2_core_text::{kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue};
 
 /// A face loaded from font data an app added.
@@ -59,10 +59,42 @@ fn normalized_weight(font: &CTFont) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Core Text's normalized weight for each CSS weight from 100 to 900, as font-kit maps them.
+const CORE_TEXT_WEIGHTS: [f64; 9] = [-0.7, -0.5, -0.23, 0.0, 0.2, 0.3, 0.4, 0.6, 0.8];
+
+/// The weight and slant that the faces of each fallback family are chosen for.
+#[derive(Clone, Copy)]
+pub(crate) struct FallbackTraits {
+    weight: f64,
+    italic: bool,
+}
+
+impl FallbackTraits {
+    /// The traits of `font`'s own face.
+    pub(crate) fn of_face(font: &CTFont) -> Self {
+        Self {
+            weight: normalized_weight(font),
+            italic: font.symbolic_traits() & kCTFontItalicTrait != 0,
+        }
+    }
+
+    /// The traits a caller asked for, which the matched face may lack.
+    pub(crate) fn requested(weight: FontWeight, style: FontStyle) -> Self {
+        let index = ((weight.0 as f64 - 100.0) / 100.0).clamp(0.0, 8.0);
+        let lower = CORE_TEXT_WEIGHTS[index.floor() as usize];
+        let upper = CORE_TEXT_WEIGHTS[index.ceil() as usize];
+        Self {
+            weight: lower + (upper - lower) * index.fract(),
+            italic: style != FontStyle::Normal,
+        }
+    }
+}
+
 pub(crate) fn apply_features_and_fallbacks(
     font: &mut FontKitFont,
     features: &FontFeatures,
     fallbacks: Option<&FontFallbacks>,
+    fallback_traits: FallbackTraits,
     added_faces: &[AddedFace],
 ) -> anyhow::Result<()> {
     unsafe {
@@ -72,7 +104,12 @@ pub(crate) fn apply_features_and_fallbacks(
             && !fallbacks.fallback_list().is_empty()
         {
             keys.push(kCTFontCascadeListAttribute);
-            values.push(generate_fallback_array(fallbacks, font, added_faces));
+            values.push(generate_fallback_array(
+                fallbacks,
+                fallback_traits,
+                font,
+                added_faces,
+            ));
         }
         let attrs = CFDictionaryCreate(
             kCFAllocatorDefault,
@@ -139,14 +176,11 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
 
 fn generate_fallback_array(
     fallbacks: &FontFallbacks,
+    FallbackTraits { weight, italic }: FallbackTraits,
     font: &mut FontKitFont,
     added_faces: &[AddedFace],
 ) -> CFMutableArrayRef {
     unsafe {
-        let symbolic_traits = font.native_font().symbolic_traits();
-        let weight = normalized_weight(&font.native_font());
-        let italic = symbolic_traits & kCTFontItalicTrait != 0;
-
         let fallback_array = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
         for user_fallback in fallbacks.fallback_list() {
             let mut family_faces: Vec<&AddedFace> = added_faces
@@ -171,11 +205,7 @@ fn generate_fallback_array(
 
             let traits_keys = [kCTFontWeightTrait, kCTFontSlantTrait];
             let weight_value = CFNumber::from(weight);
-            let slant_value = CFNumber::from(if (symbolic_traits & kCTFontItalicTrait) != 0 {
-                1.0
-            } else {
-                0.0
-            });
+            let slant_value = CFNumber::from(if italic { 1.0 } else { 0.0 });
             let traits_values = [weight_value.as_CFTypeRef(), slant_value.as_CFTypeRef()];
             let traits = CFDictionaryCreate(
                 kCFAllocatorDefault,

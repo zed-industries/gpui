@@ -1335,10 +1335,6 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
 }
 
 /// A font that lacks the requested weight falls back to the face of that weight.
-///
-/// CoreText picks fallback faces for the weight of the face that was matched instead, so this
-/// isn't checked on macOS until #418.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();

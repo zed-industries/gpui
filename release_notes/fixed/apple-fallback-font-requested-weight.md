@@ -1,0 +1,1 @@
+gpui_platform_apple: Draw fallback fonts at the requested weight and slant on macOS and iOS when the font lacks them. Text in a font with only a Regular face, requested Bold, used a fallback family's Regular face instead of its Bold face, because Core Text chose fallback faces for the weight of the face that was matched. Linux, the web and Windows already did this.
