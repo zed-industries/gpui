@@ -25,6 +25,8 @@ There is no GPUI SHA input or approval pause after planning.
 
 Start a branch from current GPUI `main` with a clean working tree. Set
 `VERSION` and `RELEASE_DATE` to the agreed values (examples below).
+Check that each `#[deprecated]` added since the last release has `since` set
+to `VERSION`. Keep the original `since` values for older deprecations.
 
 ```sh
 VERSION=0.4.0
