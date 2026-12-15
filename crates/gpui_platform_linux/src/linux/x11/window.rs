@@ -1216,8 +1216,9 @@ impl X11WindowStatePtr {
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
-            // Expose events can present a frame before the refresh timer runs,
-            // so every frame request must rebuild stale atlas references after recovery.
+            // Expose events can present a frame before the refresh timer runs, so every frame
+            // request must honor a pending redraw: after device recovery, when the renderer needs
+            // one, or after a setting that changes what text paints.
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().redraw_requested);
             fun(request_frame_options);

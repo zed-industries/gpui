@@ -1201,7 +1201,12 @@ impl WaylandConnection {
                     XDPEvent::TextRenderingMode(mode) => {
                         if let Some(client) = client.0.upgrade() {
                             let client = client.borrow();
-                            if client.common.borrow().text_system.set_rendering_mode(mode) {
+                            if client
+                                .common
+                                .borrow()
+                                .text_system
+                                .set_system_rendering_mode(mode)
+                            {
                                 for window in client.windows.values() {
                                     window.request_redraw();
                                 }
