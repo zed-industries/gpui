@@ -283,7 +283,7 @@ impl UniformListScrollHandle {
 
     /// Scroll to the bottom of the list.
     pub fn scroll_to_bottom(&self) {
-        self.scroll_to_item(SCROLL_TO_BOTTOM, ScrollStrategy::Bottom);
+        self.scroll_to_item_strict(SCROLL_TO_BOTTOM, ScrollStrategy::Bottom);
     }
 }
 
@@ -374,10 +374,11 @@ impl Element for UniformList {
         let style = self
             .interactivity
             .compute_style(global_id, None, window, cx);
-        let border = style.border_widths.to_pixels(window.rem_size());
+        let border = crate::elements::div::snap_border_widths(&style, window);
         let padding = style
             .padding
-            .to_pixels(bounds.size.into(), window.rem_size());
+            .to_pixels(bounds.size.into(), window.rem_size())
+            .map(|edge| window.pixel_snap(*edge));
 
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
@@ -436,7 +437,17 @@ impl Element for UniformList {
                     let content_height = item_height * self.item_count;
 
                     let is_scrolled_vertically = !scroll_offset.y.is_zero();
-                    let max_scroll_offset = padded_bounds.size.height - content_height;
+                    let max_scroll_y = self
+                        .scroll_handle
+                        .as_ref()
+                        .map(|handle| handle.0.borrow().base_handle.max_offset().y)
+                        .unwrap_or_else(|| {
+                            crate::elements::div::round_scroll_max(
+                                content_height - padded_bounds.size.height,
+                            )
+                            .max(Pixels::ZERO)
+                        });
+                    let max_scroll_offset = -max_scroll_y;
 
                     if is_scrolled_vertically && scroll_offset.y < max_scroll_offset {
                         shared_scroll_offset.borrow_mut().y = max_scroll_offset;
@@ -488,12 +499,10 @@ impl Element for UniformList {
                                 }
                             }
 
-                            let max_scroll_offset =
-                                (content_height - list_height).max(Pixels::ZERO);
                             match strategy {
                                 ScrollStrategy::Top => {
                                     updated_scroll_offset.y =
-                                        -(item_top - top).clamp(Pixels::ZERO, max_scroll_offset);
+                                        -(item_top - top).clamp(Pixels::ZERO, max_scroll_y);
                                 }
                                 ScrollStrategy::Center => {
                                     let item_center = item_top + item_height / 2.0;
@@ -501,11 +510,16 @@ impl Element for UniformList {
                                     let viewport_center = top + (bottom - top) / 2.0;
                                     let target_scroll_top = item_center - viewport_center;
                                     updated_scroll_offset.y =
-                                        -target_scroll_top.clamp(Pixels::ZERO, max_scroll_offset);
+                                        -target_scroll_top.clamp(Pixels::ZERO, max_scroll_y);
                                 }
                                 ScrollStrategy::Bottom => {
-                                    updated_scroll_offset.y = -(item_bottom - bottom)
-                                        .clamp(Pixels::ZERO, max_scroll_offset);
+                                    updated_scroll_offset.y = if item_index == self.item_count - 1
+                                        && offset == 0
+                                    {
+                                        -max_scroll_y
+                                    } else {
+                                        -(item_bottom - bottom).clamp(Pixels::ZERO, max_scroll_y)
+                                    };
                                 }
                                 ScrollStrategy::Nearest => {
                                     // Nearest, but the item is visible -> no scroll is required

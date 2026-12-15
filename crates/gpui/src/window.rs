@@ -1059,6 +1059,19 @@ pub(crate) struct DeferredDraw {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+struct PrepaintedRoots {
+    root: AnyElement,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector: Option<AnyElement>,
+    overlay: Option<AnyElement>,
+    deferred_native_views: Range<usize>,
+    prepainted_count: usize,
+    #[cfg(feature = "profiler")]
+    request_layout: Duration,
+    #[cfg(feature = "profiler")]
+    prepaint_start: Instant,
+}
+
 pub(crate) struct Frame {
     pub(crate) generation: u64,
     pub(crate) focus: Option<FocusId>,
@@ -1103,6 +1116,8 @@ pub(crate) struct PrepaintStateIndex {
 /// A retry also needs state that isn't part of a cached view's prepaint range.
 struct PrepaintCheckpoint {
     index: PrepaintStateIndex,
+    focus: Option<FocusId>,
+    tab_reveal: Option<crate::TabReveal>,
     a11y: Option<a11y::A11yCheckpoint>,
 }
 
@@ -1110,6 +1125,8 @@ impl PrepaintCheckpoint {
     fn begin(window: &mut Window) -> Self {
         Self {
             index: window.prepaint_index(),
+            focus: window.next_frame.focus,
+            tab_reveal: window.tab_reveal.clone(),
             a11y: window
                 .a11y
                 .is_active()
@@ -1118,7 +1135,12 @@ impl PrepaintCheckpoint {
     }
 
     fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
-        let Self { index, a11y } = self;
+        let Self {
+            index,
+            focus,
+            tab_reveal,
+            a11y,
+        } = self;
         if let Some(checkpoint) = a11y {
             if result.is_err() {
                 window.a11y.rollback(checkpoint);
@@ -1139,6 +1161,14 @@ impl PrepaintCheckpoint {
             line_layout_index,
         } = index;
         let frame = &mut window.next_frame;
+        // `next_frame_callbacks` are intentionally preserved across rollback so
+        // one-shot initializers (e.g. `use_keyed_state`) are not lost; note that
+        // unconditional prepaint registrations may run for both passes.
+        // A list may discard the item that registered focus and prepaint it again.
+        if window.tab_reveal.is_some() {
+            window.tab_reveal = tab_reveal;
+        }
+        frame.focus = focus;
         frame.hitboxes.truncate(hitboxes_index);
         frame
             .native_view_hitboxes
@@ -1703,6 +1733,7 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    pub(crate) tab_reveal: Option<crate::TabReveal>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -2912,6 +2943,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            tab_reveal: None,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -3228,6 +3260,7 @@ impl Window {
 
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
+        self.tab_reveal = None;
         if !self.focus_enabled || self.focus == Some(handle.id) {
             return;
         }
@@ -3243,6 +3276,7 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        self.tab_reveal = None;
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -3263,6 +3297,14 @@ impl Window {
         self.focus_enabled = false;
     }
 
+    fn focus_tab_stop(&mut self, handle: &FocusHandle, cx: &mut App) {
+        let previous = self.focus;
+        self.focus(handle, cx);
+        if self.focus != previous {
+            self.tab_reveal = Some(Default::default());
+        }
+    }
+
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
@@ -3270,7 +3312,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx);
         }
     }
 
@@ -3281,7 +3323,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx);
         }
     }
 
@@ -4507,6 +4549,7 @@ impl Window {
                 );
             }
         }
+        self.tab_reveal = None;
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
@@ -4732,14 +4775,8 @@ impl Window {
         self.refresh();
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
-        self.invalidator.set_phase(DrawPhase::Prepaint);
+    fn prepaint_roots(&mut self, cx: &mut App) -> PrepaintedRoots {
         self.tooltip_bounds.take();
-
-        self.a11y.sync_active_flag();
-        if self.a11y.is_active() {
-            self.a11y.begin_frame();
-        }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
         let root_size = {
@@ -4783,10 +4820,7 @@ impl Window {
         let deferred_native_views = native_start..self.next_frame.native_view_hitboxes.len();
         let prepainted_count = self.next_frame.deferred_draws.len();
 
-        let mut prompt_element = None;
-        let mut active_drag_element = None;
-        let mut tooltip_element = None;
-        if let Some(prompt) = self.prompt.take() {
+        let overlay = if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
@@ -4794,40 +4828,112 @@ impl Window {
                 .unwrap()
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
-            prompt_element = Some(element);
             self.prompt = Some(prompt);
+            Some(element)
         } else if let Some(active_drag) = cx.active_drag.take() {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
             element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
-            active_drag_element = Some(element);
             cx.active_drag = Some(active_drag);
+            Some(element)
         } else {
-            tooltip_element = self.prepaint_tooltip(cx);
+            self.prepaint_tooltip(cx)
+        };
+
+        PrepaintedRoots {
+            root: root_element,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector: inspector_element,
+            overlay,
+            deferred_native_views,
+            prepainted_count,
+            #[cfg(feature = "profiler")]
+            request_layout: prepaint_start.duration_since(request_layout_start),
+            #[cfg(feature = "profiler")]
+            prepaint_start,
+        }
+    }
+
+    fn draw_roots(&mut self, cx: &mut App) {
+        self.invalidator.set_phase(DrawPhase::Prepaint);
+        self.a11y.sync_active_flag();
+        if self.a11y.is_active() {
+            self.a11y.begin_frame();
         }
 
+        #[cfg(feature = "profiler")]
+        let mut retry_request_layout = Duration::ZERO;
+        #[cfg(feature = "profiler")]
+        let mut retry_prepaint = Duration::ZERO;
+        let mut roots = if self.tab_reveal.is_some() {
+            // Focus changes refresh cached views. Both passes need fresh elements:
+            // prepaint can consume children and one-shot callbacks.
+            self.refreshing = true;
+            self.transact(|window| {
+                let roots = window.prepaint_roots(cx);
+                if window
+                    .tab_reveal
+                    .take()
+                    .is_some_and(crate::TabReveal::apply)
+                {
+                    #[cfg(feature = "profiler")]
+                    {
+                        retry_request_layout = roots.request_layout;
+                        retry_prepaint = window
+                            .window_profiler
+                            .now()
+                            .duration_since(roots.prepaint_start);
+                    }
+                    Err(())
+                } else {
+                    Ok(roots)
+                }
+            })
+            .unwrap_or_else(|()| {
+                // Return pass-1 element states to `rendered_frame` so pass 2 picks up
+                // persistent scroll/view state it still renders, while anything omitted
+                // on retry (including discarded cached-view ranges) is dropped at finish.
+                self.rendered_frame
+                    .element_states
+                    .extend(self.next_frame.element_states.drain());
+                // Deferred draws can leave their parent active in the dispatch tree.
+                self.next_frame.dispatch_tree.clear();
+                self.next_frame.deferred_hitbox_range = 0..0;
+                #[cfg(any(feature = "inspector", debug_assertions))]
+                {
+                    self.next_frame.next_inspector_instance_ids.clear();
+                    self.next_frame.inspector_hitboxes.clear();
+                }
+                self.requested_autoscroll = None;
+                self.layout_engine.as_mut().unwrap().clear();
+                cx.entities.clear_accessed();
+                self.prepaint_roots(cx)
+            })
+        } else {
+            self.prepaint_roots(cx)
+        };
+
         let order = self.deferred_draw_traversal_order();
-        self.next_frame
-            .prepare_hitboxes(&order, prepainted_count, deferred_native_views);
+        self.next_frame.prepare_hitboxes(
+            &order,
+            roots.prepainted_count,
+            roots.deferred_native_views,
+        );
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
-        root_element.paint(self, cx);
+        roots.root.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        self.paint_inspector(inspector_element, cx);
+        self.paint_inspector(roots.inspector, cx);
 
         self.paint_deferred_draws(order, cx);
 
-        if let Some(mut prompt_element) = prompt_element {
-            prompt_element.paint(self, cx);
-        } else if let Some(mut drag_element) = active_drag_element {
-            drag_element.paint(self, cx);
-        } else if let Some(mut tooltip_element) = tooltip_element {
-            tooltip_element.paint(self, cx);
+        if let Some(mut overlay) = roots.overlay {
+            overlay.paint(self, cx);
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4836,8 +4942,8 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.window_profiler
             .record_draw_phases(profiler::DrawPhases {
-                request_layout: prepaint_start.duration_since(request_layout_start),
-                prepaint: paint_start.duration_since(prepaint_start),
+                request_layout: retry_request_layout + roots.request_layout,
+                prepaint: retry_prepaint + paint_start.duration_since(roots.prepaint_start),
                 paint: self.window_profiler.now().duration_since(paint_start),
             });
 
