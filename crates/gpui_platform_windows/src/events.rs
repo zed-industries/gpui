@@ -1333,30 +1333,26 @@ impl WindowsWindowInner {
     }
 
     fn handle_cursor_changed(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let had_cursor = self.state.current_cursor.get().is_some();
-
         self.state.current_cursor.set(if lparam.0 == 0 {
             None
         } else {
             Some(HCURSOR(lparam.0 as _))
         });
 
-        if self.state.hovered.get() {
-            let mut point = POINT::default();
-            // SAFETY: `point` outlives the call that writes it, and `handle` is this live window.
-            let hit_test = unsafe {
-                GetCursorPos(&mut point).map(|()| {
-                    let position = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
-                    SendMessageW(handle, WM_NCHITTEST, None, Some(LPARAM(position)))
-                })
-            };
-            if let Ok(hit_test) = hit_test {
-                self.handle_set_cursor(handle, LPARAM(hit_test.0));
-            }
-        } else if had_cursor != self.state.current_cursor.get().is_some() {
-            unsafe { SetCursor(self.state.current_cursor.get()) };
+        if !self.state.hovered.get() {
+            return Some(0);
         }
 
+        let mut point = POINT::default();
+        // SAFETY: `point` outlives the write and WindowFromPoint takes it by value.
+        if unsafe { GetCursorPos(&mut point).is_err() || WindowFromPoint(point) != handle } {
+            return Some(0);
+        }
+
+        let position = (point.x as u16 as isize) | ((point.y as u16 as isize) << 16);
+        // SAFETY: `handle` is this live window and the message carries only screen coordinates.
+        let hit_test = unsafe { SendMessageW(handle, WM_NCHITTEST, None, Some(LPARAM(position))) };
+        self.handle_set_cursor(handle, LPARAM(hit_test.0));
         Some(0)
     }
 
