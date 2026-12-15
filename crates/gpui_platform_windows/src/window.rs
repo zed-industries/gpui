@@ -669,6 +669,13 @@ impl WindowsWindow {
         } else if hide_title_bar && windows_build_number >= 22000 {
             this.reserve_visible_frame().log_err();
         }
+        // Apply the requested background appearance before the window is
+        // shown, so DWM never composites a visible frame without it (see
+        // `apply_background_appearance`).
+        this.state
+            .background_appearance
+            .set(params.window_background);
+        apply_background_appearance(hwnd, windows_build_number, params.window_background);
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
         let show = if params.show && !params.focus {
@@ -992,30 +999,11 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
-        let hwnd = self.inner.hwnd;
-        let build_number = self.inner.windows_build_number;
-
-        // using Dwm APIs for Mica and MicaAlt backdrops.
-        // others follow the set_window_composition_attribute approach
-        match background_appearance {
-            WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, build_number, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, build_number, None, 2);
-            }
-            WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
-            }
-            WindowBackgroundAppearance::MicaBackdrop => {
-                // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, build_number, 2);
-            }
-            WindowBackgroundAppearance::MicaAltBackdrop => {
-                // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, build_number, 4);
-            }
-        }
+        apply_background_appearance(
+            self.inner.hwnd,
+            self.inner.windows_build_number,
+            background_appearance,
+        );
     }
 
     fn minimize(&self) {
@@ -1872,6 +1860,42 @@ fn restore_bounds(display: WindowsDisplay, requested: Bounds<Pixels>) -> Bounds<
     // `bounds` is expressed in logical pixels for `display`, so it is converted
     // with that display's own scale factor, not the window's.
     bounds.to_device_pixels(display.scale_factor())
+}
+
+/// Applies the given background appearance to the given window.
+///
+/// Prefer calling this before the window is shown: DWM composites
+/// asynchronously, so a window that becomes visible before its accent/backdrop
+/// is applied can be composited without it, causing a visible flash (e.g.
+/// transparent -> blurred). This is also called from
+/// [`PlatformWindow::set_background_appearance`] when the appearance changes on
+/// an already visible window, where that flash cannot be avoided.
+fn apply_background_appearance(
+    hwnd: HWND,
+    windows_build_number: u32,
+    background_appearance: WindowBackgroundAppearance,
+) {
+    // using Dwm APIs for Mica and MicaAlt backdrops.
+    // others follow the set_window_composition_attribute approach
+    match background_appearance {
+        WindowBackgroundAppearance::Opaque => {
+            set_window_composition_attribute(hwnd, windows_build_number, None, 0);
+        }
+        WindowBackgroundAppearance::Transparent => {
+            set_window_composition_attribute(hwnd, windows_build_number, None, 2);
+        }
+        WindowBackgroundAppearance::Blurred => {
+            set_window_composition_attribute(hwnd, windows_build_number, Some((0, 0, 0, 0)), 4);
+        }
+        WindowBackgroundAppearance::MicaBackdrop => {
+            // DWMSBT_MAINWINDOW => MicaBase
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 2);
+        }
+        WindowBackgroundAppearance::MicaAltBackdrop => {
+            // DWMSBT_TABBEDWINDOW => MicaAlt
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 4);
+        }
+    }
 }
 
 fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
