@@ -2,7 +2,7 @@ gpui: `Application::with_image_decoder` lets applications replace the built-in r
 
 ## Configure image support
 
-With default features, ordinary `img(...)` calls need no changes. If you already disable defaults, enable `image` on `gpui_platform` to keep the built-in decoder and Windows clipboard PNG conversion. This also enables `gpui/image`. If you depend only on `gpui`, enable `image` there.
+With default features, ordinary `img(...)` calls need no changes. If you already disable defaults, enable `image` on `gpui_platform` to keep the built-in decoder. This also enables `gpui/image`. If you depend only on `gpui`, enable `image` there.
 
 To omit the built-in decoder, disable default features on both crates, retaining any other features your application needs. Without a decoder, GPUI still renders SVGs and predecoded frames. The `headless-renderer` feature still uses `image` for pixel readback but does not enable its codecs.
 
@@ -16,4 +16,4 @@ For BGRA bytes use `ImageFrame::from_bgra` and `RenderImage::from_frames`. Repla
 
 Match `ImageCacheError::Other` for raster decoder errors. Converting an `image::ImageError` now preserves the cause there instead of producing the deprecated `ImageCacheError::Image` variant. Use `error.downcast_ref::<image::ImageError>()` on the `Other` payload if you need the concrete error. The old variant remains available with `gpui/image` for one release.
 
-Raster content inside SVGs uses `resvg` rather than the application decoder and requires `gpui/image`. The Windows backend writes the original clipboard bytes even when its `image` feature is off, but omits the additional PNG conversion.
+Raster content inside SVGs uses `resvg` rather than the application decoder and requires `gpui/image`. Windows uses system codecs for clipboard PNG conversion independently of this feature.

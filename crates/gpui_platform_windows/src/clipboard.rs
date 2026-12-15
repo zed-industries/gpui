@@ -19,7 +19,7 @@ use windows::core::{Owned, PCWSTR};
 
 use gpui::{
     ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
-    Image, ImageFormat,
+    Image, ImageDecodeLimits, ImageFormat,
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
@@ -95,7 +95,33 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
     LockedGlobal::lock(global)
 }
 
+fn png_fallback(item: &ClipboardItem) -> Option<Vec<u8>> {
+    if item.entries().iter().any(
+        |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::PNG),
+    ) {
+        return None;
+    }
+
+    item.entries().iter().find_map(|entry| {
+        let ClipboardEntry::Image(image) = entry else {
+            return None;
+        };
+        if image.format == ImageFormat::SVG {
+            return None;
+        }
+        crate::wic::convert_to_png(image.bytes(), ImageDecodeLimits::default())
+            .map_err(|error| {
+                log::debug!(
+                    "No clipboard PNG fallback for {:?}: {error:#}",
+                    image.format
+                )
+            })
+            .ok()
+    })
+}
+
 pub(crate) fn write_to_clipboard(item: ClipboardItem) {
+    let png = png_fallback(&item);
     let Some(_clip) = ClipboardGuard::open() else {
         return;
     };
@@ -105,9 +131,14 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::String(string) => write_string(string)?,
-                ClipboardEntry::Image(image) => write_image(image)?,
+                ClipboardEntry::Image(image) => {
+                    set_clipboard_bytes(image.bytes(), image_format_id(&image.format)?)?;
+                }
                 ClipboardEntry::ExternalPaths(_) => {}
             }
+        }
+        if let Some(png) = png {
+            set_clipboard_bytes(&png, *CLIPBOARD_PNG_FORMAT)?;
         }
         Ok(())
     })();
@@ -242,33 +273,6 @@ fn write_string(item: &ClipboardString) -> Result<()> {
 
         let wide: Vec<u16> = metadata.encode_utf16().chain(Some(0)).collect_vec();
         set_clipboard_bytes(&wide, *CLIPBOARD_METADATA_FORMAT)?;
-    }
-    Ok(())
-}
-
-fn write_image(item: &Image) -> Result<()> {
-    set_clipboard_bytes(item.bytes(), image_format_id(&item.format)?)?;
-
-    // Also provide a PNG copy for broad compatibility.
-    #[cfg(feature = "image")]
-    {
-        let Some(
-            format @ (image::ImageFormat::Jpeg
-            | image::ImageFormat::WebP
-            | image::ImageFormat::Gif
-            | image::ImageFormat::Bmp
-            | image::ImageFormat::Tiff),
-        ) = image::ImageFormat::from_mime_type(item.format.mime_type())
-        else {
-            return Ok(());
-        };
-        let mut png = std::io::Cursor::new(Vec::new());
-        match image::load_from_memory_with_format(item.bytes(), format)
-            .and_then(|image| image.write_to(&mut png, image::ImageFormat::Png))
-        {
-            Ok(()) => set_clipboard_bytes(png.get_ref(), *CLIPBOARD_PNG_FORMAT)?,
-            Err(error) => log::warn!("Failed to convert clipboard image to PNG: {error}"),
-        }
     }
     Ok(())
 }
@@ -426,6 +430,75 @@ pub(crate) fn read_raw_clipboard_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ComApartment;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\
+        \x2c\x01\0\x01\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+
+    #[test]
+    fn clipboard_png_checks_the_logical_canvas_before_encoding() {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let mut limits = ImageDecodeLimits {
+            max_frame_bytes: 16,
+            ..ImageDecodeLimits::default()
+        };
+        crate::wic::convert_to_png(GIF, limits).unwrap();
+        limits.max_frame_bytes = 15;
+        let error = crate::wic::convert_to_png(GIF, limits).unwrap_err();
+        assert!(error.to_string().contains("canvas exceeds"), "{error}");
+    }
+
+    #[test]
+    fn clipboard_png_uses_the_bytes_and_skips_failed_conversions() {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let bad = Image::from_bytes(ImageFormat::JPEG, b"not an image".to_vec());
+        let mut item = ClipboardItem::from(bad.clone());
+        assert!(png_fallback(&item).is_none());
+        let mut dib = [0u8; 44];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1u32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib[40..43].copy_from_slice(&[30, 20, 10]);
+        let image = Image::from_bytes(
+            ImageFormat::from_mime_type("image/x-custom-bitmap").unwrap(),
+            convert_dib_to_bmp(&dib).unwrap(),
+        );
+        item.entries.push(image.into());
+        let png = png_fallback(&item).unwrap();
+        let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
+        assert_eq!(item.entries[0], ClipboardEntry::Image(bad));
+    }
+
+    #[test]
+    fn clipboard_png_preserves_gif_canvas_and_offset() {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let item = ClipboardItem::from(Image::from_bytes(ImageFormat::GIF, GIF.to_vec()));
+        let png = png_fallback(&item).expect("expected a PNG representation");
+        let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(pixels.dimensions(), (2, 2));
+        assert_eq!(pixels.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(pixels.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipboard_png_never_replaces_an_explicit_png() {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED).unwrap();
+        let item = ClipboardItem {
+            entries: vec![
+                Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]).into(),
+                Image::from_bytes(ImageFormat::GIF, GIF.to_vec()).into(),
+            ],
+        };
+        assert!(png_fallback(&item).is_none());
+    }
 
     #[test]
     fn custom_images_yield_to_native_order_unless_preferred() {
