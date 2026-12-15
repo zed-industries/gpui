@@ -1205,9 +1205,15 @@ pub enum TextInputStateChange {
 
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+    /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
+    /// cover on each platform.
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
     fn window_bounds(&self) -> WindowBounds;
+    /// Returns the size of the area GPUI lays out and draws into.
+    ///
+    /// This differs from the size of [`Self::bounds`] when the bounds include a
+    /// frame, such as an opaque native titlebar on macOS.
     fn content_size(&self) -> Size<Pixels>;
     /// Returns the visible viewport in logical pixels relative to the content origin.
     ///
@@ -1229,16 +1235,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn prepare_frame(&self) -> bool {
         false
     }
-    fn resize(&mut self, size: Size<Pixels>);
-    /// Sets the window's bounds (origin and size) on `display_id` (or the
-    /// window's current display when `None`).
+    /// Requests a new size for the content area without requesting a move.
     ///
-    /// Coordinates match [`Self::bounds`] and [`PlatformDisplay::bounds`] for
-    /// the target display: outer frame in display-local coordinates on macOS,
-    /// client area in display-scaled virtual-desktop coordinates on Windows,
-    /// and X screen coordinates including client-side decoration insets on X11
-    /// (`display_id` is ignored on X11 because an existing window cannot move
-    /// between X screens).
+    /// The size has the same meaning as [`Self::content_size`].
+    fn resize(&mut self, size: Size<Pixels>);
+    /// Requests new bounds (origin and size) in the same terms as
+    /// [`Self::bounds`]; see [`crate::Window::set_bounds`] for how each
+    /// platform uses `display_id`.
     ///
     /// Bounds updates are asynchronous on native desktop backends and subject
     /// to platform and window-manager constraints. On backends that honor
@@ -1246,13 +1249,22 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// explicit `Some(display_id)` is not currently connected. Ignored while
     /// the window is fullscreen (and while maximized or minimized on Windows,
     /// or maximized on X11). Platforms that cannot position top-level windows
-    /// (such as Wayland, web, and iOS) inherit the default implementation
-    /// delegating to [`Self::resize`] when not fullscreen, which may itself be
-    /// a no-op (for example on iOS).
+    /// (such as Wayland, web, and iOS) inherit the default implementation,
+    /// which ignores the origin and `display_id` and delegates to
+    /// [`Self::resize`] when not fullscreen. That may itself be a no-op (for
+    /// example on iOS).
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
-        if !self.is_fullscreen() {
-            self.resize(bounds.size);
+        if self.is_fullscreen() {
+            return;
         }
+        // `bounds` is in `Self::bounds` terms, which may include a window frame,
+        // while `resize` takes a content size, so remove the current frame insets.
+        let frame = self.bounds().size;
+        let content = self.content_size();
+        self.resize(size(
+            bounds.size.width - (frame.width - content.width),
+            bounds.size.height - (frame.height - content.height),
+        ));
     }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;

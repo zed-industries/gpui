@@ -503,7 +503,7 @@ impl X11WindowState {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
-        supports_net_moveresize_window: bool,
+        net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -865,8 +865,11 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-            let supports_net_moveresize_window =
-                params.kind != WindowKind::PopUp && supports_net_moveresize_window;
+            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
+                && net_moveresize_supported_by_screen
+                    .get(x_screen_index)
+                    .copied()
+                    .unwrap_or(false);
 
             Ok(Self {
                 parent,
@@ -968,7 +971,7 @@ impl X11Window {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
-        supports_net_moveresize_window: bool,
+        net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -988,7 +991,7 @@ impl X11Window {
                 params,
                 xcb,
                 client_side_decorations_supported,
-                supports_net_moveresize_window,
+                net_moveresize_supported_by_screen,
                 x_main_screen_index,
                 x_window,
                 atoms,

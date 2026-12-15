@@ -206,7 +206,9 @@ pub(crate) struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
-    supports_net_moveresize_window: bool,
+    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
+    /// indexed by screen. Each screen can have its own window manager.
+    net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -422,8 +424,21 @@ impl X11Connection {
         let compositor_present = check_compositor_present(&xcb_connection, root);
         let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
         let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
-        let supports_net_moveresize_window =
-            supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW);
+        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                // Screen 0's list was already read above; avoid a second round trip.
+                if index == 0 {
+                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
+                } else {
+                    read_net_supported(&xcb_connection, &atoms, screen.root)
+                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                }
+            })
+            .collect();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -530,7 +545,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
-                supports_net_moveresize_window,
+                net_moveresize_supported_by_screen,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -1706,7 +1721,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
-        let supports_net_moveresize_window = state.supports_net_moveresize_window;
+        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1726,7 +1741,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
-            supports_net_moveresize_window,
+            &net_moveresize_supported_by_screen,
             x_root_index,
             x_window,
             &atoms,

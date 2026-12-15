@@ -3583,10 +3583,23 @@ impl Window {
         }))
     }
 
-    /// Returns the bounds of the current window in the coordinate space of its
-    /// [`PlatformDisplay::bounds`] (display-local outer frame on macOS,
-    /// display-scaled virtual-desktop client bounds on Windows, X screen
-    /// coordinates including client-side decoration insets on X11).
+    /// Returns the window's bounds as the platform reports them.
+    ///
+    /// What they cover and which coordinate space they use depends on the
+    /// platform:
+    /// - macOS: the outer frame, including a native titlebar, relative to the
+    ///   window's display.
+    /// - Windows: the client area, in the scaled virtual-desktop coordinates
+    ///   that [`PlatformDisplay::bounds`] also uses.
+    /// - X11: the window including client-side decoration insets, in X screen
+    ///   coordinates.
+    /// - Wayland: the surface. Compositors don't report where they place a
+    ///   window, so the origin can be the one requested at creation rather than
+    ///   the actual position.
+    /// - Web: the canvas, with a zero origin.
+    ///
+    /// The size equals [`Self::viewport_size`] except on macOS when the
+    /// window has an opaque native titlebar.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()
     }
@@ -3627,19 +3640,27 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
-    /// Set the content size of the window.
+    /// Requests a new size for the window's content area without requesting a
+    /// move.
+    ///
+    /// The size has the same meaning as [`Self::viewport_size`]. The platform
+    /// or window manager may still move the window. To restore geometry read
+    /// from [`Self::bounds`], use [`Self::set_bounds`] instead.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
     }
 
-    /// Sets the window's bounds (origin and size) on `display_id` (or the
-    /// window's current display when `None`).
+    /// Requests new bounds (origin and size) for the window.
     ///
-    /// Coordinates match [`Self::bounds`] and [`PlatformDisplay::bounds`] for
-    /// the target display: outer frame in display-local coordinates on macOS,
-    /// client area in display-scaled virtual-desktop coordinates on Windows,
-    /// and X screen coordinates including client-side decoration insets on X11
-    /// (best-effort within the current X screen; `display_id` is ignored on X11).
+    /// `bounds` uses the same terms as [`Self::bounds`], so passing back saved
+    /// bounds restores them. The size can therefore differ from the one
+    /// [`Self::resize`] takes. How `display_id` is used depends on the platform:
+    /// - macOS: `bounds` is relative to that display (the window's current
+    ///   display when `None`), so it chooses where the window goes.
+    /// - Windows: `bounds` is in virtual-desktop coordinates, so its origin
+    ///   chooses where the window goes. `display_id` only selects the scale
+    ///   factor used to convert it (the window's current one when `None`).
+    /// - X11: ignored. The move is best-effort within the window's X screen.
     ///
     /// Bounds updates are asynchronous on native desktop backends and subject
     /// to platform and window-manager constraints. On backends that honor
