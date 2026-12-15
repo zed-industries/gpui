@@ -2263,7 +2263,6 @@ dependencies = [
  "gpui_platform_web",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
- "image",
 ]
 
 [[package]]
@@ -2283,7 +2282,6 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_util",
- "image",
  "libc",
  "log",
  "mach2",
@@ -2386,7 +2384,6 @@ dependencies = [
  "gpui_platform_apple",
  "gpui_scheduler",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "log",
  "objc2 0.6.5",
@@ -2479,7 +2476,6 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2497,7 +2493,6 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "js-sys",
  "log",

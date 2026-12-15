@@ -1,6 +1,6 @@
 use crate::{
-    DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat, ImageFrame,
-    RenderImage, size,
+    BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
+    ImageFrame, RenderImage, size,
 };
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
@@ -11,13 +11,23 @@ use std::io::Cursor;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-impl ImageFrame {
-    /// Converts an owned RGBA image to BGRA in place. Use `Duration::ZERO` for window icons.
-    pub fn from_rgba(buffer: RgbaImage, delay: Duration) -> Result<Self> {
+impl BgraImage {
+    /// Converts an owned RGBA image to BGRA in place.
+    pub fn from_rgba(buffer: RgbaImage) -> Result<Self> {
         let (width, height) = buffer.dimensions();
         let mut pixels = buffer.into_raw_bgra();
         pixels.truncate(width as usize * height as usize * 4);
-        Self::from_bgra(width, height, pixels, delay)
+        Self::from_bgra(width, height, pixels)
+    }
+}
+
+impl ImageFrame {
+    /// Converts an owned RGBA image to a frame in place.
+    pub fn from_rgba(buffer: RgbaImage, delay: Duration) -> Result<Self> {
+        Ok(Self {
+            image: BgraImage::from_rgba(buffer)?,
+            delay,
+        })
     }
 }
 
@@ -31,8 +41,10 @@ impl RenderImage {
             let mut pixels = buffer.into_raw();
             pixels.truncate(width as usize * height as usize * 4);
             ImageFrame {
-                size: size(width.into(), height.into()),
-                pixels,
+                image: BgraImage {
+                    size: size(width.into(), height.into()),
+                    pixels,
+                },
                 delay,
             }
         }))
