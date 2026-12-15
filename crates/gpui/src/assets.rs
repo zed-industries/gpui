@@ -38,9 +38,15 @@ pub trait ImageDecoder: Send + Sync + 'static {
     fn decode(
         &self,
         bytes: &[u8],
-        format: Option<ImageFormat>,
+        format: Option<&ImageFormat>,
         limits: ImageDecodeLimits,
     ) -> Result<Option<RenderImage>>;
+
+    /// Declared raster formats this decoder accepts, most preferred first.
+    /// This does not restrict which encoded images the clipboard can carry.
+    fn formats(&self) -> &[ImageFormat] {
+        &[]
+    }
 
     /// Raster extensions without leading dots, excluding SVG.
     fn extensions(&self) -> &'static [&'static str] {
@@ -56,7 +62,7 @@ impl ImageDecoder for DefaultImageDecoder {
     fn decode(
         &self,
         _: &[u8],
-        _: Option<ImageFormat>,
+        _: Option<&ImageFormat>,
         _: ImageDecodeLimits,
     ) -> Result<Option<RenderImage>> {
         Ok(None)

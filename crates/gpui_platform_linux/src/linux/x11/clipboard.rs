@@ -47,9 +47,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::FxHashMap;
-use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -81,15 +80,6 @@ x11rb::atom_manager! {
         // HTML: b"text/html",
         // URI_LIST: b"text/uri-list",
 
-        PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
-        JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
-        WEBP_MIME: ImageFormat::mime_type(ImageFormat::Webp).as_bytes(),
-        GIF__MIME: ImageFormat::mime_type(ImageFormat::Gif ).as_bytes(),
-        SVG__MIME: ImageFormat::mime_type(ImageFormat::Svg ).as_bytes(),
-        BMP__MIME: ImageFormat::mime_type(ImageFormat::Bmp ).as_bytes(),
-        TIFF_MIME: ImageFormat::mime_type(ImageFormat::Tiff).as_bytes(),
-        ICO__MIME: ImageFormat::mime_type(ImageFormat::Ico ).as_bytes(),
-        PNM__MIME: ImageFormat::mime_type(ImageFormat::Pnm ).as_bytes(),
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
         ARBOARD_CLIPBOARD,
@@ -283,64 +273,79 @@ impl Inner {
         Ok(())
     }
 
-    /// `formats` must be a slice of atoms, where each atom represents a target format.
-    /// The first format from `formats`, which the clipboard owner supports will be the
-    /// format of the return value.
-    fn read(&self, formats: &[Atom], selection: ClipboardKind) -> Result<ClipboardData> {
-        // if we are the current owner, we can get the current clipboard ourselves
+    fn read(
+        &self,
+        selection: ClipboardKind,
+        preferences: &ClipboardImagePreferences,
+        text_formats: &[Atom],
+    ) -> Result<ClipboardData> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                for data in data_list {
-                    for format in formats {
-                        if *format == data.format {
-                            return Ok(data.clone());
-                        }
-                    }
-                }
-            }
-            return Err(Error::ContentNotAvailable);
+            return data
+                .as_ref()
+                .and_then(|entries| entries.first())
+                .cloned()
+                .ok_or(Error::ContentNotAvailable);
         }
         let reader = XContext::new(&self.display)?;
 
-        let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
-                Err(err) => {
-                    log::trace!("Clipboard TARGETS query failed with {err:?}");
-                    None
+        if let Ok(ClipboardData { bytes, format }) =
+            self.read_single(&reader, selection, self.atoms.TARGETS)
+            && format == self.atoms.ATOM
+        {
+            let targets = Self::parse_formats(&bytes);
+            // Pipeline name requests and bound the work induced by a foreign TARGETS list.
+            let names = targets
+                .iter()
+                .copied()
+                .filter(|atom| {
+                    !text_formats.contains(atom)
+                        && *atom != self.atoms.TARGETS
+                        && *atom != self.atoms.SAVE_TARGETS
+                })
+                .take(256)
+                .filter_map(|atom| Some((atom, reader.conn.get_atom_name(atom).ok()?)))
+                .collect::<Vec<_>>();
+            let best_image = names
+                .into_iter()
+                .filter_map(|(atom, cookie)| {
+                    let name = cookie.reply().ok()?.name;
+                    let format = ImageFormat::from_mime_type(std::str::from_utf8(&name).ok()?)?;
+                    Some((atom, preferences.rank(&format)))
+                })
+                .min_by_key(|(_, rank)| *rank);
+            if let Some(target) = best_image.map(|(atom, _)| atom).or_else(|| {
+                text_formats
+                    .iter()
+                    .copied()
+                    .find(|atom| targets.contains(atom))
+            }) {
+                let data = self.read_single(&reader, selection, target)?;
+                if data.format != target && !text_formats.contains(&data.format) {
+                    return Err(Error::ConversionFailure);
                 }
-                Ok(ClipboardData { bytes, format }) => {
-                    if format == self.atoms.ATOM {
-                        let available_formats = Self::parse_formats(&bytes);
-                        formats
-                            .iter()
-                            .find(|format| available_formats.contains(format))
-                    } else {
-                        log::trace!(
-                            "Unexpected clipboard TARGETS format {}",
-                            self.atom_name(format)
-                        );
-                        None
-                    }
-                }
-            };
-
-        if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
-            if !formats.contains(&data.format) {
-                // This shouldn't happen since the format is from the TARGETS list.
-                log::trace!(
-                    "Conversion to {} responded with {} which is not supported",
-                    self.atom_name(format),
-                    self.atom_name(data.format),
-                );
-                return Err(Error::ConversionFailure);
+                return Ok(data);
             }
-            return Ok(data);
         }
 
         log::trace!("Falling back on attempting to convert clipboard to each format.");
-        for format in formats {
+        let requests = preferences
+            .formats()
+            .iter()
+            .filter_map(|format| {
+                reader
+                    .conn
+                    .intern_atom(true, format.mime_type().as_bytes())
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let mut formats = requests
+            .into_iter()
+            .filter_map(|request| request.reply().ok().map(|reply| reply.atom))
+            .filter(|atom| *atom != NONE)
+            .collect::<Vec<_>>();
+        formats.extend_from_slice(text_formats);
+        for format in &formats {
             match self.read_single(&reader, selection, *format) {
                 Ok(data) => {
                     if formats.contains(&data.format) {
@@ -995,20 +1000,6 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
-    fn image_format_atom(&self, format: ImageFormat) -> Atom {
-        match format {
-            ImageFormat::Png => self.inner.atoms.PNG__MIME,
-            ImageFormat::Jpeg => self.inner.atoms.JPEG_MIME,
-            ImageFormat::Webp => self.inner.atoms.WEBP_MIME,
-            ImageFormat::Gif => self.inner.atoms.GIF__MIME,
-            ImageFormat::Svg => self.inner.atoms.SVG__MIME,
-            ImageFormat::Bmp => self.inner.atoms.BMP__MIME,
-            ImageFormat::Tiff => self.inner.atoms.TIFF_MIME,
-            ImageFormat::Ico => self.inner.atoms.ICO__MIME,
-            ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
-        }
-    }
-
     #[allow(unused)]
     pub(crate) fn set_image(
         &self,
@@ -1016,19 +1007,27 @@ impl Clipboard {
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
+        let format = self
+            .inner
+            .server
+            .conn
+            .intern_atom(false, image.format.mime_type().as_bytes())
+            .map_err(into_unknown)?
+            .reply()
+            .map_err(into_unknown)?
+            .atom;
         let data = vec![ClipboardData {
             bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
+            format,
         }];
         self.inner.write(data, selection, wait)
     }
 
-    pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
-        let image_entries = ImageFormat::iter()
-            .map(|format| (self.image_format_atom(format), format))
-            .collect::<Vec<_>>();
-
+    pub(crate) fn get_any(
+        &self,
+        selection: ClipboardKind,
+        preferences: &ClipboardImagePreferences,
+    ) -> Result<ClipboardItem> {
         let text_format_atoms: &[Atom] = &[
             self.inner.atoms.UTF8_STRING,
             self.inner.atoms.UTF8_MIME_0,
@@ -1038,29 +1037,11 @@ impl Clipboard {
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
 
-        // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
-        format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
-
-        let result = self.inner.read(&format_atoms, selection)?;
-
-        log::trace!(
-            "read clipboard as format {:?}",
-            self.inner.atom_name(result.format)
-        );
-
-        for (format_atom, image_format) in image_entries {
-            if result.format == format_atom {
-                let bytes = result.bytes;
-                let id = hash(&bytes);
-                return Ok(ClipboardItem::new_image(&Image {
-                    id,
-                    format: image_format,
-                    bytes,
-                }));
-            }
+        let result = self.inner.read(selection, preferences, text_format_atoms)?;
+        if !text_format_atoms.contains(&result.format) {
+            let name = self.inner.query_atom_name(result.format)?;
+            let format = ImageFormat::from_mime_type(&name).ok_or(Error::ConversionFailure)?;
+            return Ok(Image::from_bytes(format, result.bytes).into());
         }
 
         let text = if result.format == self.inner.atoms.STRING {

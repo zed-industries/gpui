@@ -6,12 +6,11 @@ use std::{
 
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
-use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
-use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -20,6 +19,8 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+
+const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -77,14 +78,15 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        let pipe = Pipe::new().unwrap();
+        let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
+            // SAFETY: The write end stays open through the receive request.
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
         let fd = pipe.read;
         drop(pipe.write);
 
-        connection.flush().unwrap();
+        connection.flush().ok()?;
 
         match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
             Ok(bytes) => Some(bytes),
@@ -117,21 +119,24 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(ClipboardItem::new_string(result))
     }
 
-    fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
-        for format in ImageFormat::iter() {
-            let mime_type = format.mime_type();
-            if !self.has_mime_type(mime_type) {
-                continue;
-            }
-
-            if let Some(bytes) = self.read_bytes(connection, mime_type) {
-                let id = hash(&bytes);
-                return Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                });
-            }
-        }
-        None
+    fn read_image(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let mut candidates = self
+            .mime_types
+            .iter()
+            .filter_map(|mime| Some((ImageFormat::from_mime_type(mime)?, mime)))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(format, _)| preferences.rank(format));
+        candidates
+            .into_iter()
+            .take(MAX_IMAGE_READ_ATTEMPTS)
+            .find_map(|(format, mime)| {
+                let bytes = self.read_bytes(connection, mime)?;
+                Some(Image::from_bytes(format, bytes).into())
+            })
     }
 }
 
@@ -193,7 +198,15 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn read(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn invalidate_reads(&mut self) {
+        self.cached_read = None;
+        self.cached_primary_read = None;
+    }
+
+    pub(super) fn read(
+        &mut self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -205,13 +218,16 @@ impl Clipboard {
 
         let item = offer
             .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection))?;
+            .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());
         Some(item)
     }
 
-    pub(super) fn read_primary(&mut self) -> Option<ClipboardItem> {
+    pub(super) fn read_primary(
+        &mut self,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
@@ -223,7 +239,7 @@ impl Clipboard {
 
         let item = offer
             .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection))?;
+            .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)

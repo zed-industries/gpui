@@ -51,6 +51,36 @@ impl From<image::ImageError> for ImageCacheError {
 }
 
 impl ImageDecoder for DefaultImageDecoder {
+    fn formats(&self) -> &[ImageFormat] {
+        static FORMATS: LazyLock<Vec<ImageFormat>> = LazyLock::new(|| {
+            let mut formats = image::ImageFormat::all()
+                .filter(image::ImageFormat::reading_enabled)
+                .filter_map(|format| {
+                    let mime = if format == image::ImageFormat::Farbfeld {
+                        "image/x-farbfeld"
+                    } else {
+                        format.to_mime_type()
+                    };
+                    ImageFormat::from_mime_type(mime)
+                })
+                .collect::<Vec<_>>();
+            let preferred = [
+                ImageFormat::PNG,
+                ImageFormat::JPEG,
+                ImageFormat::WEBP,
+                ImageFormat::GIF,
+            ];
+            formats.sort_by_key(|format| {
+                preferred
+                    .iter()
+                    .position(|f| f == format)
+                    .unwrap_or(preferred.len())
+            });
+            formats
+        });
+        &FORMATS
+    }
+
     fn extensions(&self) -> &'static [&'static str] {
         static EXTENSIONS: LazyLock<Vec<&str>> = LazyLock::new(|| {
             image::ImageFormat::all()
@@ -66,25 +96,17 @@ impl ImageDecoder for DefaultImageDecoder {
     fn decode(
         &self,
         bytes: &[u8],
-        format: Option<ImageFormat>,
+        format: Option<&ImageFormat>,
         limits: ImageDecodeLimits,
     ) -> Result<Option<RenderImage>> {
-        let format = match format {
-            None => {
-                let Ok(format) = image::guess_format(bytes) else {
-                    return Ok(None);
-                };
-                format
-            }
-            Some(ImageFormat::Svg) => return Ok(None),
-            Some(ImageFormat::Gif) => image::ImageFormat::Gif,
-            Some(ImageFormat::Png) => image::ImageFormat::Png,
-            Some(ImageFormat::Jpeg) => image::ImageFormat::Jpeg,
-            Some(ImageFormat::Webp) => image::ImageFormat::WebP,
-            Some(ImageFormat::Bmp) => image::ImageFormat::Bmp,
-            Some(ImageFormat::Tiff) => image::ImageFormat::Tiff,
-            Some(ImageFormat::Ico) => image::ImageFormat::Ico,
-            Some(ImageFormat::Pnm) => image::ImageFormat::Pnm,
+        let format = match format.map(ImageFormat::mime_type) {
+            None => image::guess_format(bytes).ok(),
+            Some("image/ico") => Some(image::ImageFormat::Ico),
+            Some("image/x-farbfeld") => Some(image::ImageFormat::Farbfeld),
+            Some(mime) => image::ImageFormat::from_mime_type(mime),
+        };
+        let Some(format) = format.filter(image::ImageFormat::reading_enabled) else {
+            return Ok(None);
         };
         let ImageDecodeLimits {
             max_image_bytes,
@@ -195,6 +217,35 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_formats_include_codecs_beyond_the_builtin_constants() {
+        let decoder = DefaultImageDecoder;
+        let qoi = ImageFormat::from_mime_type("image/x-qoi").unwrap();
+        assert_eq!(decoder.formats().first(), Some(&ImageFormat::PNG));
+        assert!(decoder.formats().contains(&qoi));
+        assert!(!decoder.formats().contains(&ImageFormat::SVG));
+        let mut bytes = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Qoi)
+            .unwrap();
+        let decoded = decoder
+            .decode(bytes.get_ref(), Some(&qoi), ImageDecodeLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.as_bytes(0).unwrap(), [3, 2, 1, 255]);
+        let unknown = ImageFormat::from_mime_type("image/x-unknown").unwrap();
+        assert!(
+            decoder
+                .decode(
+                    bytes.get_ref(),
+                    Some(&unknown),
+                    ImageDecodeLimits::default()
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn resource_extensions_exclude_undetectable_formats() {

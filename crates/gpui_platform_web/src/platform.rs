@@ -9,11 +9,11 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardItem, ClipboardReadError,
-    ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning, Image, ImageFormat,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
+    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning, Image,
+    ImageFormat, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -43,6 +43,7 @@ pub struct WebPlatform {
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
     gestures: Rc<WebGestures>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
 }
 
@@ -201,6 +202,7 @@ impl WebPlatform {
             cursor_visible,
             last_cursor_css,
             gestures,
+            clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
         }
     }
@@ -573,6 +575,10 @@ impl Platform for WebPlatform {
         None
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        *self.clipboard_image_preferences.borrow_mut() = preferences;
+    }
+
     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
         let navigator = self.browser_window.navigator();
         // `navigator.clipboard` is undefined outside secure contexts; probing
@@ -587,6 +593,7 @@ impl Platform for WebPlatform {
         // user activation (e.g. the click on a context-menu item) that
         // triggered this read.
         let read = navigator.clipboard().read();
+        let preferences = self.clipboard_image_preferences.borrow().clone();
         self.foreground_executor.spawn(async move {
             let items = wasm_bindgen_futures::JsFuture::from(read)
                 .await
@@ -595,6 +602,7 @@ impl Platform for WebPlatform {
             let mut saw_unsupported_type = false;
             for item in js_sys::Array::from(&items).iter() {
                 let item: web_sys::ClipboardItem = item.unchecked_into();
+                let mut image_types = Vec::new();
                 for mime_type in item.types().iter() {
                     let Some(mime_type) = mime_type.as_string() else {
                         continue;
@@ -611,16 +619,26 @@ impl Platform for WebPlatform {
                             Ok(_) => {}
                             Err(error) => log_clipboard_entry_error(&mime_type, &error),
                         }
-                    } else if let Some(format) = ImageFormat::from_mime_type(&mime_type) {
-                        match read_clipboard_item_bytes(&item, &mime_type).await {
-                            Ok(bytes) => {
-                                entries
-                                    .push(ClipboardEntry::Image(Image::from_bytes(format, bytes)));
-                            }
-                            Err(error) => log_clipboard_entry_error(&mime_type, &error),
-                        }
-                    } else {
+                        continue;
+                    }
+                    let Some(format) = ImageFormat::from_mime_type(&mime_type) else {
                         saw_unsupported_type = true;
+                        continue;
+                    };
+                    image_types.push((format, mime_type, entries.len()));
+                }
+
+                image_types.sort_by_key(|(format, ..)| preferences.rank(format));
+                for (format, mime_type, entry_index) in image_types {
+                    match read_clipboard_item_bytes(&item, &mime_type).await {
+                        Ok(bytes) => {
+                            entries.insert(
+                                entry_index,
+                                ClipboardEntry::Image(Image::from_bytes(format, bytes)),
+                            );
+                            break;
+                        }
+                        Err(error) => log_clipboard_entry_error(&mime_type, &error),
                     }
                 }
             }
