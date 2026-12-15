@@ -1,0 +1,1 @@
+gpui_platform_apple: Fixed main-thread stalls in `CAMetalLayer::nextDrawable` during continuous animation or redraws on macOS by disabling `CAMetalLayer` `displaySyncEnabled` when `CADisplayLink` or `CVDisplayLink` already paces frame submission.

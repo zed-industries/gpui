@@ -197,6 +197,12 @@ impl MetalRenderer {
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
         layer.setMaximumDrawableCount(3);
+        // On macOS, CADisplayLink and CVDisplayLink already pace frame
+        // submissions to the display refresh. Leaving displaySyncEnabled true
+        // adds a second vsync lock that can stall nextDrawable() on the main
+        // thread when a commit lands near a compositor boundary.
+        #[cfg(target_os = "macos")]
+        layer.setDisplaySyncEnabled(false);
         layer.setNeedsDisplayOnBoundsChange(true);
         // UIKit sizes a view's backing layer itself; only AppKit-hosted
         // layers need to track their superlayer's bounds.
