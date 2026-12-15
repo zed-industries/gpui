@@ -6519,6 +6519,66 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a11y_nodes_clipped_by_a_scroll_container_are_hidden(cx: &mut TestAppContext) {
+        struct ScrollA11yView;
+
+        impl Render for ScrollA11yView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let button = |label: &'static str, height: Pixels| {
+                    div()
+                        .id(label)
+                        .w_full()
+                        .h(height)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                };
+
+                div()
+                    .id("scroller")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .child(button("visible", px(80.)))
+                    .child(button("partial", px(40.)))
+                    .child(button("clipped", px(40.)))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| ScrollA11yView);
+        cx.simulate_accessibility_activation();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let is_hidden = |label: &str| {
+                update
+                    .nodes
+                    .iter()
+                    .find_map(|(_, node)| (node.label() == Some(label)).then(|| node.is_hidden()))
+                    .unwrap_or_else(|| panic!("no accessibility node labelled {label:?}"))
+            };
+
+            assert!(
+                !is_hidden("visible"),
+                "a node inside the viewport is visible"
+            );
+            assert!(
+                !is_hidden("partial"),
+                "a node crossing the viewport edge is visible"
+            );
+            assert!(
+                is_hidden("clipped"),
+                "a node wholly outside the viewport is hidden"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn grid_cols_max_content_sizes_columns_to_their_content(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| ContentSizedGrid);
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
