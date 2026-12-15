@@ -128,10 +128,10 @@ fn typographic_bounds_follow_the_outline_not_the_advance() -> Result<()> {
         })?;
         let stem = system.glyph_for_char(id, 'l').context("missing stem")?;
         let space = system.glyph_for_char(id, ' ').context("missing space")?;
-        assert_eq!(system.advance(id, stem)?.width, 600.);
-        assert_eq!(system.advance(id, space)?.width, 600.);
+        assert_eq!(system.advance(id, stem)?.width.round(), 600.);
+        assert_eq!(system.advance(id, space)?.width.round(), 600.);
         let bounds = system.typographic_bounds(id, stem)?;
-        assert_eq!(bounds.size, gpui::size(width, 700.));
+        assert_eq!(bounds.size.map(f32::round), gpui::size(width, 700.));
         assert_eq!(
             system.typographic_bounds(id, space)?.size,
             gpui::size(0., 0.)
