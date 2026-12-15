@@ -404,17 +404,23 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
-        let lock = self.0.read();
-        let loaded = lock.loaded_font(font_id);
-        let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
-        let glyph_id = glyph_id.0 as u16;
-        Ok(Bounds {
-            origin: point(0.0, 0.0),
-            size: size(
-                glyph_metrics.advance_width(glyph_id),
-                glyph_metrics.advance_height(glyph_id),
-            ),
-        })
+        let state = &mut *self.0.write();
+        let loaded = &state.loaded_fonts[font_id.0];
+        let mut scaler = state
+            .swash_scale_context
+            .builder(loaded.font.as_swash())
+            .normalized_coords(&loaded.coords)
+            .build();
+        let glyph = u16::try_from(glyph_id.0)?;
+        let outline = scaler
+            .scale_color_outline(glyph)
+            .or_else(|| scaler.scale_outline(glyph))
+            .context("glyph has no scalable outline")?;
+        let bounds = outline.bounds();
+        Ok(Bounds::from_corners(
+            point(bounds.min.x, bounds.min.y),
+            point(bounds.max.x, bounds.max.y),
+        ))
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -1995,6 +2001,23 @@ mod tests {
                 assert_eq!(pair[0].tile, pair[1].tile);
             }
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn typographic_bounds_preserve_bearings_and_empty_outlines() -> Result<()> {
+        let system = text_system()?;
+        let id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let space = system.glyph_for_char(id, ' ').context("missing space")?;
+        assert!(system.advance(id, space)?.width > 0.);
+        assert_eq!(system.typographic_bounds(id, space)?, Bounds::default());
+
+        let glyph = system.glyph_for_char(id, 'p').context("missing p")?;
+        let bounds = system.typographic_bounds(id, glyph)?;
+        assert!(bounds.origin.x > 0.);
+        assert!(bounds.origin.y < 0.);
+        assert!(bounds.size.width > 0.);
+        assert!(bounds.size.width < system.advance(id, glyph)?.width);
         Ok(())
     }
 

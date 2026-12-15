@@ -705,6 +705,9 @@ fn has_background(decoration_runs: &[DecorationRun]) -> bool {
         .any(|run| run.background_color.is_some())
 }
 
+/// For zero-advance text, extend the decoration half an em to the left so it
+/// stays visible. This fallback scales with the font size without depending
+/// on how far unrelated glyphs in the font overhang.
 fn decoration_start(start: Pixels, end: Pixels, font_size: Pixels) -> Pixels {
     if start == end {
         start - font_size.half()
