@@ -23,6 +23,11 @@ pub trait Styled: Sized {
     /// Returns a reference to the style memory of this element.
     fn style(&mut self) -> &mut StyleRefinement;
 
+    /// Apply style settings to self.
+    fn styled(self, apply: impl FnOnce(Self) -> Self) -> Self {
+        apply(self)
+    }
+
     gpui_macros::style_helpers!();
     gpui_macros::visibility_style_methods!();
     gpui_macros::margin_style_methods!();
