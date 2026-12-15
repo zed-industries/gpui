@@ -8,6 +8,7 @@ on:
       windows: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
+      android: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
@@ -217,6 +218,30 @@ jobs:
             target/ci-web/
             crates/gpui_platform_web/examples/hello_web/target/*-test/*/chrome.log
             crates/gpui_platform_web/examples/hello_web/target/canvas-fallback-test/*/input.png
+
+  android:
+    if: inputs.android
+    name: Android backend and example compile
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+        with: *cache
+      # Checking needs no NDK: nothing is linked. gpui_platform's benchmark
+      # dependencies need a C compiler for the target, so only its library is
+      # checked. Clippy is left to the native jobs, since `--deny warnings` would also
+      # fail on existing warnings in shared crates that only fire for this target.
+      - name: Check the Android backend, its example and gpui_platform
+        run: |
+          rustup target add aarch64-linux-android
+          cargo check --locked -p gpui_platform_android --all-targets --target aarch64-linux-android
+          cargo check --locked -p gpui_platform --target aarch64-linux-android
+      # The runner image ships a JDK and the Android SDK (ANDROID_HOME); no NDK needed.
+      - name: Compile the Java host and match its JNI signatures with the Rust side
+        run: bash .github/scripts/android-jni-check.sh
 
   ios-simulator:
     if: inputs.ios

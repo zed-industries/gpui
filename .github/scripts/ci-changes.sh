@@ -18,6 +18,7 @@ scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # platform smokes and backend checks, one per backend
 windows=false
 web=false
+android=false   # compile check for the Android target
 
 # The crates whose tests the native jobs run, as their directories under
 # `crates/`, along with the crates that depend on them. A change outside crate
@@ -36,7 +37,7 @@ natives() {
 }
 
 platforms() {
-    linux=true windows=true web=true
+    linux=true windows=true web=true android=true
 }
 
 classify() {
@@ -69,6 +70,10 @@ classify() {
         crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true ;;
         crates/gpui_platform_macos/* | crates/gpui_platform_apple/*) native_macos=true ;;
 
+        # Only the pure-logic modules build on the native hosts, where their
+        # unit tests run; the rest is gated to Android and needs its check.
+        crates/gpui_platform_android/*) natives; android=true ;;
+
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/* | .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
 
@@ -78,7 +83,7 @@ classify() {
         .github/workflows/visual.yml | .github/scripts/visual-*.sh) ;;
 
         # These backends also compile on the native hosts.
-        crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
+        crates/gpui_renderer_wgpu/*) natives; linux=true web=true android=true ;;
         crates/gpui_platform_web/*) natives; web=true ;;
 
         # Examples, integration tests and benches only build on the native
@@ -101,6 +106,9 @@ classify() {
         script/setup-sccache | script/setup-sccache.ps1) all ;;
         script/sync-lockfile | .github/scripts/web-browser-smoke.sh) web=true ;;
         .github/scripts/linux-window-smoke.sh) linux=true ;;
+        # The Android build and emulator scripts are run by hand for now; CI
+        # checks that the backend compiles.
+        .github/scripts/android-*.sh) android=true ;;
         .github/actionlint.yaml | script/*) ;;
 
         # Markdown outside the crates is prose. Markdown inside a crate can be
@@ -142,7 +150,7 @@ if [[ "$native_linux$native_macos$native_windows" == *true* ]]; then
 fi
 
 platform=false
-if [[ "$linux$windows$web" == *true* ]]; then
+if [[ "$linux$windows$web$android" == *true* ]]; then
     platform=true
 fi
 
@@ -151,7 +159,7 @@ if [[ "$test_workspace" == false ]]; then
     test_scope=$(printf '%s\n' "${test_crates[@]}" | sort -u | paste -sd ' ' -)
 fi
 
-for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web; do
+for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web android; do
     echo "$job=${!job}"
 done
 echo "test_crates=$test_scope"

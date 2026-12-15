@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.zed.gpui.example"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+
+    <application
+        android:label="GPUI Example"
+        android:hasCode="true"
+        android:extractNativeLibs="false">
+        <activity
+            android:name="dev.zed.gpui.GpuiActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <meta-data
+                android:name="dev.zed.gpui.lib_name"
+                android:value="gpui_android_example" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
