@@ -151,9 +151,7 @@ pub(crate) fn read_from_clipboard(
         }
     }
 
-    if let Some(preferences) = preferences {
-        images.sort_by_key(|(_, format)| preferences.rank(format));
-    }
+    order_images(&mut images, preferences);
     if let Some(entry) = images
         .into_iter()
         .find_map(|(id, format)| read_image(id, format))
@@ -166,6 +164,19 @@ pub(crate) fn read_from_clipboard(
         return None;
     }
     Some(ClipboardItem { entries })
+}
+
+fn order_images(
+    images: &mut [(u32, ImageFormat)],
+    preferences: Option<&ClipboardImagePreferences>,
+) {
+    if let Some(preferences) = preferences {
+        images.sort_by_key(|(_, format)| preferences.rank(format));
+    } else {
+        static BUILT_INS: LazyLock<ClipboardImagePreferences> =
+            LazyLock::new(ClipboardImagePreferences::default);
+        images.sort_by_key(|(_, format)| !BUILT_INS.formats().contains(format));
+    }
 }
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
@@ -281,6 +292,9 @@ fn read_clipboard_metadata(text: &str) -> Option<String> {
 
 fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
     let locked = get_clipboard_data(id)?;
+    if locked.as_bytes().is_empty() {
+        return None;
+    }
     let bytes = if id == CF_DIB.0 as u32 {
         convert_dib_to_bmp(locked.as_bytes())?
     } else {
@@ -412,6 +426,21 @@ pub(crate) fn read_raw_clipboard_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_images_yield_to_native_order_unless_preferred() {
+        let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
+        let mut images = [
+            (1, jxl.clone()),
+            (2, ImageFormat::JPEG),
+            (3, ImageFormat::PNG),
+        ];
+        order_images(&mut images, None);
+        assert_eq!(images.each_ref().map(|(id, _)| *id), [2, 3, 1]);
+        let preferences = ClipboardImagePreferences::new(&[jxl]);
+        order_images(&mut images, Some(&preferences));
+        assert_eq!(images[0].0, 1);
+    }
 
     #[test]
     fn image_format_registration_round_trips_native_and_custom_types() {

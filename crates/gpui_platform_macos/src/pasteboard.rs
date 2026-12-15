@@ -120,7 +120,9 @@ impl Pasteboard {
             .collect::<Vec<_>>();
         candidates.sort_by_key(|(format, _kind)| preferences.rank(format));
         candidates.into_iter().find_map(|(format, kind)| {
-            let bytes = self.data_for_type(&kind)?;
+            let bytes = self
+                .data_for_type(&kind)
+                .filter(|bytes| !bytes.is_empty())?;
             Some(Image::from_bytes(format, bytes))
         })
     }
@@ -514,6 +516,15 @@ mod tests {
             pasteboard
                 .inner
                 .setData_forType(Some(&NSData::with_bytes(&fallback.bytes)), &fallback_type)
+        );
+        assert_eq!(
+            pasteboard.0.read(&preferences),
+            Some(fallback.clone().into())
+        );
+        assert!(
+            pasteboard
+                .inner
+                .setData_forType(Some(&NSData::with_bytes(&[])), &preferred_type)
         );
         assert_eq!(pasteboard.0.read(&preferences), Some(fallback.into()));
         assert!(

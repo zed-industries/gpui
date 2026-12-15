@@ -134,7 +134,9 @@ impl<T: ReceiveData> DataOffer<T> {
             .into_iter()
             .take(MAX_IMAGE_READ_ATTEMPTS)
             .find_map(|(format, mime)| {
-                let bytes = self.read_bytes(connection, mime)?;
+                let bytes = self
+                    .read_bytes(connection, mime)
+                    .filter(|bytes| !bytes.is_empty())?;
                 Some(Image::from_bytes(format, bytes).into())
             })
     }
@@ -272,5 +274,38 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn empty_image_transfer_falls_back_to_next_offer() {
+        struct Source;
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                if mime_type == "image/png" {
+                    File::from(fd.try_clone_to_owned().unwrap())
+                        .write_all(b"png")
+                        .unwrap();
+                }
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source);
+        offer.add_mime_type("image/png".into());
+        offer.add_mime_type("image/jxl".into());
+        let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
+        let preferences = ClipboardImagePreferences::new(&[jxl]);
+        assert_eq!(
+            offer.read_image(&connection, &preferences),
+            Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
+        );
     }
 }

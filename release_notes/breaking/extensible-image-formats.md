@@ -17,4 +17,6 @@ app.with_clipboard_image_preferences(decoder.formats())
     .with_image_decoder(decoder)
 ```
 
-Alternatively, pass your own list, such as `&[ImageFormat::TIFF, ImageFormat::PNG]`. Preferences rank representations of the same image, not separate files. Unlisted image formats remain eligible even if the decoder cannot display them. Clipboard reads choose among available bytes without trying to decode them.
+Alternatively, pass your own list, such as `&[ImageFormat::TIFF, ImageFormat::PNG]`. Preferences rank representations of the same image, not separate files. Unlisted image formats remain eligible even if the decoder cannot display them. Without explicit preferences, Windows preserves the source's order among built-in formats before trying custom formats. For browser custom formats such as `web image/jxl`, specify `image/jxl` in the preference list.
+
+Clipboard reads skip unavailable or empty image transfers. They do not try to decode the bytes, so a later decoding error does not select another representation.

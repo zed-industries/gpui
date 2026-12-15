@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+use image::error::UnsupportedErrorKind;
 use image::{DynamicImage, Frame, Rgba, RgbaImage};
 use smallvec::SmallVec;
 use std::io::Cursor;
@@ -50,11 +51,43 @@ impl From<image::ImageError> for ImageCacheError {
     }
 }
 
+/// Distinguishes a missing reader from an error inside a supported format.
+fn static_decoder(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Result<Option<impl image::ImageDecoder + '_>> {
+    match image::ImageReader::with_format(Cursor::new(bytes), format).into_decoder() {
+        Ok(decoder) => Ok(Some(decoder)),
+        Err(image::ImageError::Unsupported(error))
+            if matches!(error.kind(), UnsupportedErrorKind::Format(_)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("creating image decoder"),
+    }
+}
+
+/// `image` 0.25 misreports [DDS](https://github.com/image-rs/image/pull/2784)
+/// and [AVIF](https://github.com/image-rs/image/pull/2791). A linked reader
+/// rejects empty input as malformed rather than reporting a missing format.
+fn readable_formats() -> impl Iterator<Item = image::ImageFormat> {
+    static FORMATS: LazyLock<Vec<image::ImageFormat>> = LazyLock::new(|| {
+        image::ImageFormat::all()
+            .filter(|format| match format {
+                image::ImageFormat::Dds | image::ImageFormat::Avif => {
+                    !matches!(static_decoder(&[], *format), Ok(None))
+                }
+                other => other.reading_enabled(),
+            })
+            .collect()
+    });
+    FORMATS.iter().copied()
+}
+
 impl ImageDecoder for DefaultImageDecoder {
     fn formats(&self) -> &[ImageFormat] {
         static FORMATS: LazyLock<Vec<ImageFormat>> = LazyLock::new(|| {
-            let mut formats = image::ImageFormat::all()
-                .filter(image::ImageFormat::reading_enabled)
+            let mut formats = readable_formats()
                 .filter_map(|format| {
                     let mime = if format == image::ImageFormat::Farbfeld {
                         "image/x-farbfeld"
@@ -83,8 +116,7 @@ impl ImageDecoder for DefaultImageDecoder {
 
     fn extensions(&self) -> &'static [&'static str] {
         static EXTENSIONS: LazyLock<Vec<&str>> = LazyLock::new(|| {
-            image::ImageFormat::all()
-                .filter(image::ImageFormat::reading_enabled)
+            readable_formats()
                 .filter(|format| *format != image::ImageFormat::Tga)
                 .flat_map(image::ImageFormat::extensions_str)
                 .copied()
@@ -105,7 +137,7 @@ impl ImageDecoder for DefaultImageDecoder {
             Some("image/x-farbfeld") => Some(image::ImageFormat::Farbfeld),
             Some(mime) => image::ImageFormat::from_mime_type(mime),
         };
-        let Some(format) = format.filter(image::ImageFormat::reading_enabled) else {
+        let Some(format) = format else {
             return Ok(None);
         };
         let ImageDecodeLimits {
@@ -124,9 +156,9 @@ impl ImageDecoder for DefaultImageDecoder {
                 }
             }
             format => {
-                let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-                    .into_decoder()
-                    .context("creating image decoder")?;
+                let Some(decoder) = static_decoder(bytes, format)? else {
+                    return Ok(None);
+                };
                 decode_static_image(decoder, max_image_bytes)?
             }
         };
@@ -217,6 +249,52 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dds_decodes_with_and_without_a_declared_format() {
+        let mut dds = [0u8; 128 + 8];
+        dds[..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124_u32.to_le_bytes());
+        dds[8..12].copy_from_slice(&0x81007_u32.to_le_bytes());
+        dds[12..16].copy_from_slice(&4_u32.to_le_bytes());
+        dds[16..20].copy_from_slice(&4_u32.to_le_bytes());
+        dds[20..24].copy_from_slice(&8_u32.to_le_bytes());
+        dds[76..80].copy_from_slice(&32_u32.to_le_bytes());
+        dds[80..84].copy_from_slice(&4_u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT1");
+        dds[108..112].copy_from_slice(&0x1000_u32.to_le_bytes());
+        dds[128..130].copy_from_slice(&0xf800_u16.to_le_bytes());
+
+        let format = ImageFormat::from_mime_type("image/vnd-ms.dds").unwrap();
+        for declared in [None, Some(&format)] {
+            let image = DefaultImageDecoder
+                .decode(&dds, declared, ImageDecodeLimits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255].repeat(16));
+        }
+        assert!(DefaultImageDecoder.formats().contains(&format));
+        assert!(DefaultImageDecoder.extensions().contains(&"dds"));
+    }
+
+    #[test]
+    fn avif_support_matches_the_linked_decoder() {
+        let bytes = include_bytes!("red.avif");
+        let format = ImageFormat::from_mime_type("image/avif").unwrap();
+        let available =
+            image::load_from_memory_with_format(bytes, image::ImageFormat::Avif).is_ok();
+        assert_eq!(DefaultImageDecoder.formats().contains(&format), available);
+        assert_eq!(
+            DefaultImageDecoder.extensions().contains(&"avif"),
+            available
+        );
+        for declared in [None, Some(&format)] {
+            let image = DefaultImageDecoder
+                .decode(bytes, declared, ImageDecodeLimits::default())
+                .unwrap();
+            assert_eq!(image.is_some(), available);
+        }
+    }
 
     #[test]
     fn declared_formats_include_codecs_beyond_the_builtin_constants() {
