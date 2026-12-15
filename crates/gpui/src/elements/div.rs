@@ -16,8 +16,8 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    Action, Along as _, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds,
+    ClickEvent, DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
@@ -3493,19 +3493,28 @@ impl Interactivity {
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
 
-                    if restrict_scroll_to_axis
+                    let inherited_axis = window.scroll_event_axis;
+                    if let Some(axis) = inherited_axis {
+                        crate::gestures::lock_delta_to_axis(&mut delta, axis);
+                    } else if restrict_scroll_to_axis
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                        let mut ongoing_scroll = ongoing_scroll.borrow_mut();
+                        ongoing_scroll.filter(&mut delta, event.touch_phase);
+                        if let Some(axis) = ongoing_scroll.axis()
+                            && overflow.along(axis) == Overflow::Scroll
+                            && scroll_max.along(axis) > px(0.)
+                        {
+                            window.scroll_event_axis = Some(axis);
+                        }
                     }
 
+                    let allow_axis_remapping = !restrict_scroll_to_axis && inherited_axis.is_none();
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                            if allow_axis_remapping && overflow.y != Overflow::Scroll =>
                         {
                             delta.y
                         }
@@ -3517,7 +3526,7 @@ impl Interactivity {
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                            if allow_axis_remapping && overflow.x != Overflow::Scroll =>
                         {
                             delta.x
                         }

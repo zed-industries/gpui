@@ -1666,7 +1666,10 @@ impl Element for List {
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+            if phase == DispatchPhase::Bubble
+                && hitbox_id.should_handle_scroll(window)
+                && window.scroll_event_axis != Some(Axis::Horizontal)
+            {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
@@ -4318,6 +4321,117 @@ mod test {
             })
             .w_full()
             .h_full()
+        }
+    }
+
+    #[gpui::test]
+    fn test_nested_horizontal_scroll_keeps_parent_on_its_axis(cx: &mut TestAppContext) {
+        use crate::{
+            ScrollHandle, StatefulInteractiveElement, TouchPhase, UniformListScrollHandle,
+            uniform_list,
+        };
+
+        struct NestedScroll {
+            list_state: ListState,
+            uniform_handle: UniformListScrollHandle,
+            inner: ScrollHandle,
+            uniform: bool,
+        }
+
+        impl Render for NestedScroll {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let inner = self.inner.clone();
+                let row = move |index| {
+                    let row = div().w_full().h(px(50.));
+                    if index == 0 {
+                        row.id("horizontal-strip")
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&inner)
+                            .child(div().w(px(400.)).h_full().flex_shrink_0())
+                            .into_any_element()
+                    } else {
+                        row.into_any_element()
+                    }
+                };
+                if self.uniform {
+                    uniform_list("rows", 12, move |range, _, _| range.map(&row).collect())
+                        .track_scroll(&self.uniform_handle)
+                        .size_full()
+                        .into_any_element()
+                } else {
+                    list(self.list_state.clone(), move |index, _, _| row(index))
+                        .size_full()
+                        .into_any_element()
+                }
+            }
+        }
+
+        for uniform in [false, true] {
+            let cx = cx.add_empty_window();
+            let list_state = ListState::new(12, crate::ListAlignment::Top, px(0.)).measure_all();
+            let uniform_handle = UniformListScrollHandle::new();
+            let inner = ScrollHandle::new();
+            cx.draw(point(px(0.), px(0.)), size(px(160.), px(150.)), |_, cx| {
+                cx.new(|_| NestedScroll {
+                    list_state: list_state.clone(),
+                    uniform_handle: uniform_handle.clone(),
+                    inner: inner.clone(),
+                    uniform,
+                })
+                .into_any_element()
+            });
+            let parent_offset = || {
+                if uniform {
+                    -uniform_handle.0.borrow().base_handle.offset().y
+                } else {
+                    list_state.logical_scroll_top().offset_in_item
+                }
+            };
+            let send_scroll = |cx: &mut VisualTestContext, delta, touch_phase| {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(40.), px(20.)),
+                    delta,
+                    touch_phase,
+                    ..Default::default()
+                });
+            };
+            let scroll = |cx: &mut VisualTestContext, x, y, phase| {
+                send_scroll(cx, ScrollDelta::Pixels(point(px(x), px(y))), phase);
+            };
+
+            scroll(cx, -40., -3., TouchPhase::Started);
+            assert_eq!(inner.offset().x, px(-40.));
+            assert_eq!(
+                parent_offset(),
+                px(0.),
+                "horizontal swipe, uniform = {uniform}"
+            );
+
+            scroll(cx, 0., 0., TouchPhase::Ended);
+            // A parent with vertical overflow must not remap horizontal input to y.
+            scroll(cx, -10., 0., TouchPhase::Started);
+            assert_eq!(inner.offset().x, px(-50.));
+            assert_eq!(
+                parent_offset(),
+                px(0.),
+                "horizontal-only swipe, uniform = {uniform}"
+            );
+
+            scroll(cx, 0., 0., TouchPhase::Ended);
+            scroll(cx, 0., -10., TouchPhase::Started);
+            assert_eq!(inner.offset().x, px(-50.));
+            assert_eq!(
+                parent_offset(),
+                px(10.),
+                "vertical swipe, uniform = {uniform}"
+            );
+
+            send_scroll(cx, ScrollDelta::Lines(point(0., -1.)), TouchPhase::Moved);
+            assert!(
+                parent_offset() > px(10.),
+                "mouse wheel, uniform = {uniform}"
+            );
         }
     }
 }

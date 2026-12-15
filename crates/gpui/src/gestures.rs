@@ -29,7 +29,7 @@ fn dominant_axis(delta: Point<Pixels>) -> Axis {
     }
 }
 
-fn lock_delta_to_axis(delta: &mut Point<Pixels>, axis: Axis) {
+pub(crate) fn lock_delta_to_axis(delta: &mut Point<Pixels>, axis: Axis) {
     match axis {
         Axis::Vertical => delta.x = Pixels::ZERO,
         Axis::Horizontal => delta.y = Pixels::ZERO,
@@ -48,6 +48,10 @@ pub struct OngoingScroll {
 }
 
 impl OngoingScroll {
+    pub(crate) fn axis(&self) -> Option<Axis> {
+        self.axis
+    }
+
     /// Filters the given delta to the dominant axis of the current scroll gesture.
     ///
     /// Gestures are delimited by their touch phase when available, with a timeout

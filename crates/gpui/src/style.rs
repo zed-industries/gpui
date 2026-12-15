@@ -197,6 +197,8 @@ pub struct Style {
     /// Pixel-based scroll gestures are locked to their initially dominant axis. The lock may be
     /// released when the gesture changes direction strongly. Touch phases delimit gestures when
     /// available, with a timeout fallback for platforms that only emit moved events.
+    /// When this element has scrollable overflow along the locked axis, its enclosing containers
+    /// also honor the lock.
     ///
     /// This also prevents input from being remapped to another axis. For example, horizontal input
     /// will not scroll a container that only has vertical overflow enabled. Mouse wheel platforms
