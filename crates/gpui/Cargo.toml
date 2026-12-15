@@ -21,7 +21,13 @@ links = "gpui"
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11"]
+default = ["font-kit", "wayland", "x11", "image"]
+image = [
+    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
+    "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
+    "image/webp", "resvg/raster-images",
+]
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",
@@ -76,9 +82,8 @@ futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
-icu_properties.workspace = true
 icu_segmenter.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true
@@ -95,11 +100,11 @@ refineable.workspace = true
 gpui_scheduler.workspace = true
 resvg.workspace = true
 usvg.workspace = true
-ttf-parser = "0.25"
 schemars = { workspace = true, features = ["derive"] }
 seahash = "4.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 slotmap.workspace = true
 smallvec.workspace = true
 stacksafe = { workspace = true, optional = true }
