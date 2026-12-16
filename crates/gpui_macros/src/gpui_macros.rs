@@ -21,6 +21,7 @@ use syn::{DeriveInput, Ident};
 /// Registers a synchronous or async test with gpui_platform's native runner.
 /// The test may take a single `&mut AsyncApp` argument.
 /// `#[test(window_manager)]` opts into tests that manipulate the desktop.
+/// Return `libtest_mimic::Completion` to report an unsupported compositor at runtime.
 #[doc(hidden)]
 #[proc_macro_attribute]
 pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
@@ -30,13 +31,18 @@ pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
     let name = &function.sig.ident;
     let context = (!function.sig.inputs.is_empty()).then(|| quote!(cx));
     let wait = function.sig.asyncness.map(|_| quote!(.await));
+    let run = quote!(#name(#context)#wait);
+    let run = match function.sig.output {
+        syn::ReturnType::Default => quote! { #run; libtest_mimic::Completion::Completed },
+        syn::ReturnType::Type(..) => run,
+    };
     quote! {
         #function
         inventory::submit! {
             crate::NativeTest {
                 name: concat!(module_path!(), "::", stringify!(#name)),
                 window_manager: #managed,
-                run: |cx| Box::pin(async move { #name(#context)#wait }),
+                run: |cx| Box::pin(async move { #run }),
             }
         }
     }

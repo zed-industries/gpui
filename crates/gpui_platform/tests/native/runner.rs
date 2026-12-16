@@ -2,12 +2,12 @@ use std::{panic, sync::mpsc, time::Duration};
 
 use futures::{FutureExt, StreamExt, channel::mpsc::unbounded, future::LocalBoxFuture};
 use gpui::{AsyncApp, QuitMode};
-use libtest_mimic::{Arguments, Trial};
+use libtest_mimic::{Arguments, Completion, Trial};
 
 pub(crate) struct NativeTest {
     pub name: &'static str,
     pub window_manager: bool,
-    pub run: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>,
+    pub run: fn(&mut AsyncApp) -> LocalBoxFuture<'_, Completion>,
 }
 
 inventory::collect!(NativeTest);
@@ -22,11 +22,11 @@ pub(crate) fn run() {
         .into_iter()
         .map(|case| {
             let send = send.clone();
-            Trial::test(case.name, move || {
+            Trial::ignorable_test(case.name, move || {
                 let (reply, result) = mpsc::channel();
                 send.unbounded_send((case, reply)).unwrap();
                 match result.recv_timeout(Duration::from_secs(30)) {
-                    Ok(Ok(())) => Ok(()),
+                    Ok(Ok(completion)) => Ok(completion),
                     Ok(Err(payload)) => panic::resume_unwind(payload),
                     Err(error) => {
                         // The event loop may be wedged. Don't queue more cases behind this one.

@@ -14,6 +14,7 @@ cfg_select! {
         mod desktop;
         mod bounds;
         mod runner;
+        mod state;
         mod transition;
         mod window;
         #[cfg(target_os = "macos")]
