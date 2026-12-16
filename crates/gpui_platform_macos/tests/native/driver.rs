@@ -1,4 +1,4 @@
-use super::Probe;
+use crate::input::{Probe, Wheel};
 use crate::macos::native_view;
 use gpui::{AsyncApp, Pixels, Point, WindowHandle};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
@@ -72,7 +72,7 @@ pub(super) async fn drag<V: gpui::Render + 'static>(
 pub(super) async fn scroll(
     handle: WindowHandle<Probe>,
     position: Point<Pixels>,
-    direction: super::Wheel,
+    direction: Wheel,
     cx: &mut AsyncApp,
 ) {
     use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
@@ -80,10 +80,10 @@ pub(super) async fn scroll(
         .update(cx, |_, window, _| native_view(window))
         .unwrap();
     let (vertical, horizontal) = match direction {
-        super::Wheel::Up => (1, 0),
-        super::Wheel::Down => (-1, 0),
-        super::Wheel::Left => (0, 1),
-        super::Wheel::Right => (0, -1),
+        Wheel::Up => (1, 0),
+        Wheel::Down => (-1, 0),
+        Wheel::Left => (0, 1),
+        Wheel::Right => (0, -1),
     };
     let event =
         CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 2, vertical, horizontal, 0)

@@ -1,10 +1,10 @@
-use super::{driver, input_window, pointer_available, test};
+use super::{driver, input_window, test};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     AsyncApp, HitboxBehavior, HitboxId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Window, canvas, point, prelude::*, px,
 };
-use libtest_mimic::Completion;
+
 use std::{cell::Cell, rc::Rc};
 
 struct DragTarget {
@@ -61,10 +61,7 @@ impl Render for DragTarget {
 }
 
 #[test]
-async fn pointer_capture_lasts_until_release_outside_the_hitbox(cx: &mut AsyncApp) -> Completion {
-    if !pointer_available(cx) {
-        return Completion::ignored_with("requires the isolated Xvfb pointer");
-    }
+async fn pointer_capture_lasts_until_release_outside_the_hitbox(cx: &mut AsyncApp) {
     let (events, mut received) = mpsc::unbounded();
     let handle = input_window(cx, move |_| DragTarget {
         pressed: Rc::default(),
@@ -99,5 +96,4 @@ async fn pointer_capture_lasts_until_release_outside_the_hitbox(cx: &mut AsyncAp
             .update(cx, |_, window, _| window.captured_hitbox().is_none())
             .unwrap()
     );
-    Completion::Completed
 }

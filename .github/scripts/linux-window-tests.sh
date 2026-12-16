@@ -8,10 +8,13 @@ case "${1:-}" in
 esac
 
 platform=(--locked -p gpui_platform --no-default-features --features "$1")
+backend=(--locked -p gpui_platform_linux --no-default-features --features "$1" --lib)
 cargo test "${platform[@]}" --test native --test lifecycle --no-run
+cargo test "${backend[@]}" --no-run
 
 run_tests() {
     cargo test "${platform[@]}" --test native --test lifecycle
+    cargo test "${backend[@]}" isolated_display_input_and_clipboard -- --ignored
 }
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET

@@ -6,11 +6,11 @@ use gpui::{
     App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
     canvas, div, prelude::*,
 };
-use libtest_mimic::Completion;
+
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 #[derive(Debug, PartialEq)]
-enum Edit {
+pub(crate) enum Edit {
     Mark {
         replacement: Option<Range<usize>>,
         text: String,
@@ -106,7 +106,7 @@ impl InputHandler for Client {
     }
 }
 
-struct TextField {
+pub(crate) struct TextField {
     focus: FocusHandle,
     client: Client,
 }
@@ -127,7 +127,7 @@ impl Render for TextField {
     }
 }
 
-async fn field(
+pub(crate) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
@@ -143,15 +143,9 @@ async fn field(
 }
 
 #[test]
-async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) -> Completion {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if !crate::runner::isolated_display(cx) {
-        return Completion::ignored_with("requires the isolated Xvfb or Sway keyboard");
-    }
+async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
     driver::compose_acute_e(handle, cx).await;
-    // WM_IME_CHAR supplies the result of composition, not the IME's preedit.
-    #[cfg(not(target_os = "windows"))]
     {
         let edit = edits.next().await.unwrap();
         let Edit::Mark {
@@ -169,42 +163,5 @@ async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) -
         handle
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())
             .unwrap()
-    );
-    Completion::Completed
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-async fn appkit_preserves_utf16_ranges_and_unmarks_without_a_commit(cx: &mut AsyncApp) {
-    use objc2::msg_send;
-    use objc2_foundation::{NSRange, NSString};
-
-    let (handle, mut edits) = field(cx).await;
-    let view = handle
-        .update(cx, |_, window, _| crate::macos::native_view(window))
-        .unwrap();
-    let text = NSString::from_str("🦀あ");
-    // SAFETY: GPUI's retained view implements these NSTextInputClient methods.
-    // The NSString and NSRange values live through the synchronous calls.
-    unsafe {
-        let _: () = msg_send![&*view, setMarkedText: &*text, selectedRange: NSRange::new(2, 1), replacementRange: NSRange::new(0, 0)];
-        let marked: NSRange = msg_send![&*view, markedRange];
-        assert_eq!(marked, NSRange::new(0, 3));
-        let _: () = msg_send![&*view, unmarkText];
-        let marked: bool = msg_send![&*view, hasMarkedText];
-        assert!(!marked);
-    }
-    assert_eq!(
-        edits.next().await,
-        Some(Edit::Mark {
-            replacement: Some(0..0),
-            text: "🦀あ".into(),
-            selection: Some(2..3),
-        })
-    );
-    assert_eq!(edits.next().await, Some(Edit::Unmark));
-    assert!(
-        edits.try_recv().is_err(),
-        "unmark must not also commit text"
     );
 }
