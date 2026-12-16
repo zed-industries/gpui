@@ -3,7 +3,7 @@ use async_process::Command;
 use gpui::{AsyncApp, Pixels, Point, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-fn x11_window(handle: WindowHandle<Probe>, cx: &mut AsyncApp) -> String {
+fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> String {
     handle
         .update(cx, |_, window, _| {
             let RawWindowHandle::Xcb(raw) =
@@ -58,8 +58,31 @@ pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     assert!(status.unwrap().success());
 }
 
-pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, cx: &mut AsyncApp) {
-    click_button(handle, position, "1", cx).await;
+pub(super) async fn drag<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    cx: &mut AsyncApp,
+) {
+    assert!(crate::runner::isolated_display(cx));
+    let id = x11_window(handle, cx);
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let mut command = Command::new("xdotool");
+    for (position, action) in [(start, "mousedown"), (end, "mouseup")] {
+        let p = super::device_point(position, scale);
+        command.args([
+            "mousemove",
+            "--window",
+            &id,
+            &p.x.to_string(),
+            &p.y.to_string(),
+            action,
+            "1",
+        ]);
+    }
+    assert!(command.status().await.unwrap().success());
 }
 
 pub(super) async fn scroll(

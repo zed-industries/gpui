@@ -30,16 +30,26 @@ pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
         .unwrap();
 }
 
-pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, cx: &mut AsyncApp) {
+pub(super) async fn drag<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    cx: &mut AsyncApp,
+) {
     handle
         .update(cx, |_, window, _| {
             let hwnd = hwnd(window);
-            let p = super::device_point(position, window.scale_factor());
-            let coords = LPARAM((p.x | (p.y << 16)) as isize);
-            // SAFETY: Both messages use client coordinates and target only this live test HWND.
+            let coords = |position| {
+                let p = super::device_point(position, window.scale_factor());
+                LPARAM((p.x | (p.y << 16)) as isize)
+            };
+            // SAFETY: The messages use client coordinates and target only this live test HWND.
             unsafe {
-                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), coords).unwrap();
-                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), coords).unwrap();
+                PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), coords(start)).unwrap();
+                if start != end {
+                    PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(1), coords(end)).unwrap();
+                }
+                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), coords(end)).unwrap();
             }
         })
         .unwrap();

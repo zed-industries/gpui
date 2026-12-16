@@ -23,25 +23,30 @@ pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     }
 }
 
-pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, cx: &mut AsyncApp) {
+pub(super) async fn drag<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    cx: &mut AsyncApp,
+) {
     let view = handle
         .update(cx, |_, window, _| native_view(window))
         .unwrap();
     let number = view.window().unwrap().windowNumber();
-    let location = NSPoint::new(
-        position.x.as_f32().into(),
-        view.bounds().size.height - f64::from(position.y.as_f32()),
-    );
-    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+    let event = |kind, position: Point<Pixels>| {
+        let location = NSPoint::new(
+            position.x.as_f32().into(),
+            view.bounds().size.height - f64::from(position.y.as_f32()),
+        );
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             kind, location, NSEventModifierFlags::empty(), 0., number, None, 1, 1, 0.,
-        ).unwrap();
-        if kind == NSEventType::LeftMouseDown {
-            view.mouseDown(&event);
-        } else {
-            view.mouseUp(&event);
-        }
+        ).unwrap()
+    };
+    view.mouseDown(&event(NSEventType::LeftMouseDown, start));
+    if start != end {
+        view.mouseDragged(&event(NSEventType::LeftMouseDragged, end));
     }
+    view.mouseUp(&event(NSEventType::LeftMouseUp, end));
 }
 
 pub(super) async fn scroll(

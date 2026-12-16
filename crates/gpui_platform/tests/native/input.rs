@@ -7,6 +7,8 @@ use gpui::{
 };
 use libtest_mimic::Completion;
 
+mod capture;
+
 #[derive(Debug, PartialEq)]
 enum Event {
     KeyDown(String, bool),
@@ -64,8 +66,10 @@ impl Render for Probe {
     }
 }
 
-async fn probe(cx: &mut AsyncApp) -> (WindowHandle<Probe>, mpsc::UnboundedReceiver<Event>) {
-    let (events, receiver) = mpsc::unbounded();
+async fn input_window<V: Render + 'static>(
+    cx: &mut AsyncApp,
+    build: impl FnOnce(FocusHandle) -> V + 'static,
+) -> WindowHandle<V> {
     let options = WindowOptions {
         focus: cfg!(any(target_os = "linux", target_os = "freebsd")),
         ..window_options()
@@ -74,17 +78,24 @@ async fn probe(cx: &mut AsyncApp) -> (WindowHandle<Probe>, mpsc::UnboundedReceiv
         .open_window(options, move |window, cx| {
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            cx.new(|_| Probe {
-                focus,
-                events,
-                on_press: None,
-            })
+            cx.new(|_| build(focus))
         })
         .await
         .unwrap();
     wait_for_wayland_presentation(handle, cx).await;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     crate::transition::wait_for_visibility(handle, gpui::WindowVisibility::Visible, cx).await;
+    handle
+}
+
+async fn probe(cx: &mut AsyncApp) -> (WindowHandle<Probe>, mpsc::UnboundedReceiver<Event>) {
+    let (events, receiver) = mpsc::unbounded();
+    let handle = input_window(cx, move |focus| Probe {
+        focus,
+        events,
+        on_press: None,
+    })
+    .await;
     (handle, receiver)
 }
 
@@ -118,7 +129,7 @@ async fn native_click_preserves_window_coordinates(cx: &mut AsyncApp) -> Complet
     }
     let (handle, mut events) = probe(cx).await;
     let position = point(px(64.), px(80.));
-    driver::click(handle, position, cx).await;
+    driver::drag(handle, position, position, cx).await;
     for pressed in [true, false] {
         let position_received = match events.next().await {
             Some(Event::MouseDown(p)) if pressed => p,
