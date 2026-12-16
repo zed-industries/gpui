@@ -5,11 +5,7 @@
 //! in a left dock, two split panes with tab bars, breadcrumbs and syntax-highlighted
 //! editors, a chat panel with wrapped prose and code blocks in a right dock, and a
 //! status bar. Docks and panes are `.cached()` views, as in Zed. Text uses the fonts
-//! Zed ships and icons are Zed's SVGs loaded by path through an asset source.
-//!
-//! Expected failure in the standalone repository: the Zed icon fixtures are not
-//! distributed here. Keep this target buildable, but do not measure iconless
-//! frames. Restore it to `script/gpui-bench-compare` once fixtures are available.
+//! Zed ships, and inline SVG icons are loaded by path through an asset source.
 //!
 //! Shape targets, from Zed frames: most divs are plain layout wrappers, roughly one
 //! in six is interactive, most primitives are glyphs, icons are monochrome sprites,
@@ -29,7 +25,7 @@
 //! The randomized element tree benchmarks remain the place for adversarial shapes;
 //! this one trades coverage for fidelity.
 
-use std::{borrow::Cow, fmt, ops::Range, path::Path, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, fmt, ops::Range, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use gpui::{
@@ -55,7 +51,7 @@ const PROJECT_ENTRY_COUNT: usize = 600;
 const CHAT_MESSAGE_COUNT: usize = 24;
 const TABS_PER_PANE: usize = 7;
 
-const ICON_NAMES: &[(&str, &str)] = &[
+const ICON_PATHS: &[(&str, &str)] = &[
     ("file_rust", "M3 2h7l3 3v9H3V2zm6 1v3h3M5 9h6M5 11.5h4"),
     (
         "file_code",
@@ -112,15 +108,9 @@ fn inline_svg(path_data: &str) -> Vec<u8> {
 }
 
 static ICONS: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-    ICON_NAMES
+    ICON_PATHS
         .iter()
-        .map(|(name, fallback_path)| {
-            let path = format!("icons/{name}.svg");
-            let bytes =
-                std::fs::read(assets.join(&path)).unwrap_or_else(|_| inline_svg(fallback_path));
-            (path, bytes)
-        })
+        .map(|(name, path_data)| (format!("icons/{name}.svg"), inline_svg(path_data)))
         .collect()
 });
 
