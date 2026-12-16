@@ -676,12 +676,13 @@ mod tests {
     use std::sync::Arc;
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-        test_device_and_queue_with_limit(None)
+        let (_, _, device, queue) = test_device(None)?;
+        Ok((Arc::new(device), Arc::new(queue)))
     }
 
-    fn test_device_and_queue_with_limit(
+    fn test_device(
         max_texture_size: Option<u32>,
-    ) -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+    ) -> anyhow::Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
@@ -717,15 +718,25 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
-            Ok((Arc::new(device), Arc::new(queue)))
+            Ok((instance, adapter, device, queue))
         })
     }
 
     #[test]
     fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
-        let (large, _) = WgpuContext::new_headless()?;
-        let mut small = large.clone();
-        (small.device, small.queue) = test_device_and_queue_with_limit(Some(1024))?;
+        let context = |limit| -> anyhow::Result<_> {
+            let (instance, adapter, device, queue) = test_device(Some(limit))?;
+            Ok(WgpuContext::from_native_adapter_and_device(
+                instance,
+                adapter,
+                device,
+                queue,
+                false,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ))
+        };
+        let small = context(1024)?;
+        let large = context(2048)?;
         let atlas = WgpuAtlas::from_context(&small);
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
