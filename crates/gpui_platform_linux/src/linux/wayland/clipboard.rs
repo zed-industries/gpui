@@ -10,7 +10,7 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -184,8 +184,35 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+    /// The mime types to offer for `item`: its image's, then text.
+    pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
+        let image = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image.format.mime_type().to_string()),
+            _ => None,
+        });
+        let text = item.text().is_some();
+        image
+            .into_iter()
+            .chain(
+                TEXT_MIME_TYPES
+                    .iter()
+                    .filter(|_| text)
+                    .map(|mime| mime.to_string()),
+            )
+            .collect()
+    }
+
+    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = self.contents.as_ref() else {
+            return;
+        };
+        let image = contents.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => Some(image),
+            _ => None,
+        });
+        if let Some(image) = image {
+            self.send_bytes(fd, image.bytes.clone());
+        } else if let Some(text) = contents.text() {
             self.send_bytes(fd, text.as_bytes().to_owned());
         }
     }
@@ -281,6 +308,15 @@ impl Clipboard {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn an_image_is_offered_in_its_own_format_and_text_as_text() {
+        let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
+        let image = ClipboardItem::new_image(&png);
+        assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
+        let text = ClipboardItem::new_string("hello".into());
+        assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
 
     #[test]
     fn empty_image_transfer_falls_back_to_next_offer() {
