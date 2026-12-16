@@ -258,6 +258,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
+            textures.max_texture_size = textures.device.limits().max_texture_dimension_2d;
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -675,6 +676,12 @@ mod tests {
     use std::sync::Arc;
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+        test_device_and_queue_with_limit(None)
+    }
+
+    fn test_device_and_queue_with_limit(
+        max_texture_size: Option<u32>,
+    ) -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         block_on(async {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
@@ -692,13 +699,17 @@ mod tests {
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("failed to request adapter: {error}"))?;
+            let mut required_limits = wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits());
+            if let Some(limit) = max_texture_size {
+                required_limits.max_texture_dimension_2d = limit;
+            }
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("wgpu_atlas_test_device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults()
-                        .using_resolution(adapter.limits())
-                        .using_alignment(adapter.limits()),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::MemoryUsage,
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -708,6 +719,34 @@ mod tests {
                 .map_err(|error| anyhow::anyhow!("failed to request device: {error}"))?;
             Ok((Arc::new(device), Arc::new(queue)))
         })
+    }
+
+    #[test]
+    fn device_replacement_updates_texture_limit() -> anyhow::Result<()> {
+        let (large, _) = WgpuContext::new_headless()?;
+        let mut small = large.clone();
+        (small.device, small.queue) = test_device_and_queue_with_limit(Some(1024))?;
+        let atlas = WgpuAtlas::from_context(&small);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(1025),
+            height: DevicePixels(1),
+        };
+        let insert = || {
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 1025 * 4]))))
+            })
+        };
+
+        assert!(insert().is_err());
+        atlas.handle_device_lost(&large);
+        assert!(insert()?.is_some());
+        atlas.handle_device_lost(&small);
+        assert!(insert().is_err());
+        Ok(())
     }
 
     #[test]
