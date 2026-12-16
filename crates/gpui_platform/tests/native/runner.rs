@@ -61,11 +61,20 @@ pub(crate) fn run() {
         crate::desktop::check_compositor(cx);
         cx.spawn(async move |cx| {
             while let Some((case, reply)) = cases.next().await {
+                // Accessory applications can't enter native macOS fullscreen.
+                #[cfg(target_os = "macos")]
+                if case.window_manager {
+                    cx.update(|cx| cx.set_activation_policy(gpui::ActivationPolicy::Regular));
+                }
                 let result = panic::AssertUnwindSafe((case.run)(cx)).catch_unwind().await;
                 for handle in cx.update(|cx| cx.windows()) {
                     // A panic inside WindowHandle::update can leave the window
                     // unavailable. Don't mask the original assertion failure.
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                #[cfg(target_os = "macos")]
+                if case.window_manager {
+                    cx.update(|cx| cx.set_activation_policy(gpui::ActivationPolicy::Accessory));
                 }
                 let _ = reply.send(result);
             }
