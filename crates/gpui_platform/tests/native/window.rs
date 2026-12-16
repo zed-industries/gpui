@@ -7,8 +7,9 @@ use gpui::{
     Render, Size, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 
-fn window_options() -> WindowOptions {
+pub(crate) fn window_options() -> WindowOptions {
     WindowOptions {
+        app_id: Some("gpui-native-test".into()),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(40.), px(40.)),
             size(px(360.), px(240.)),
@@ -20,9 +21,33 @@ fn window_options() -> WindowOptions {
 }
 
 pub(crate) async fn open_window(cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
-    cx.open_window(window_options(), |_, cx| cx.new(|_| EmptyView))
+    open_with_options(window_options(), cx).await
+}
+
+pub(crate) async fn open_with_options(
+    options: WindowOptions,
+    cx: &mut AsyncApp,
+) -> WindowHandle<EmptyView> {
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| EmptyView))
         .await
-        .unwrap()
+        .unwrap();
+    // Wayland's first configure can overwrite an early resize. The first
+    // callback precedes presentation; the next one follows the initial map.
+    if cx.update(|cx| cx.compositor_name() == "Wayland") {
+        let (send, mapped) = oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = send.send(());
+                    });
+                });
+            })
+            .unwrap();
+        mapped.await.unwrap();
+    }
+    handle
 }
 
 #[test]
