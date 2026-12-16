@@ -19,7 +19,7 @@ enabled on Windows.
 
 Put this in `src/main.rs` and run `cargo run`:
 
-```rust
+```rust,no_run
 use gpui::{AppContext, Context, IntoElement, ParentElement, QuitMode, Render, TaskExt, Window, div};
 
 struct Greeting;
