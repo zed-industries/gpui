@@ -8,6 +8,7 @@ cfg_select! {
         use gpui_macros::platform_test as test;
         use runner::NativeTest;
 
+        mod bounds;
         mod runner;
         mod window;
         #[cfg(target_os = "macos")]

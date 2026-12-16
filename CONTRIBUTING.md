@@ -67,7 +67,7 @@ The inputs and the expected behavior are the same; the IDs don't have to be.
 | Application startup, frame presentation and process exit | Use the [platform smoke example](./crates/gpui_platform/examples/platform_smoke.rs). The native runner keeps the app alive between cases. |
 
 Split a regression into shared and backend-specific assertions when necessary.
-For example, [test resizing](./crates/gpui_platform/tests/native/window.rs) by
+For example, [test resizing](./crates/gpui_platform/tests/native/bounds.rs) by
 waiting for a bounds observer to see the requested viewport size. Don't assume
 every compositor sends the same sequence of callbacks. Keep the stronger Win32
 check that resizing leaves the native frame origin unchanged in the Windows

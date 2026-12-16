@@ -3,8 +3,8 @@ use std::{cell::Cell, rc::Rc};
 use crate::test;
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, Empty, EmptyView, IntoElement, Pixels,
-    Render, Size, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, Empty, EmptyView, IntoElement, Render,
+    Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 
 pub(crate) fn window_options() -> WindowOptions {
@@ -51,42 +51,55 @@ pub(crate) async fn open_with_options(
 }
 
 #[test]
-async fn explicit_size_applies_to_the_initial_frame(cx: &mut AsyncApp) {
-    let options = window_options();
-    let requested = options.window_bounds.unwrap().get_bounds().size;
-    let (send, initial) = oneshot::channel();
-    cx.open_window(options, move |window, cx| {
-        // Inspect the frame before a window manager can reconfigure it. A native
-        // title bar can make the viewport smaller than the requested frame.
-        let scale = window.scale_factor();
-        send.send((window.bounds().size, scale)).unwrap();
-        cx.new(|_| EmptyView)
-    })
-    .await
-    .unwrap();
-    let (actual, scale) = initial.await.unwrap();
-    assert_eq!(
-        actual.to_device_pixels(scale),
-        requested.to_device_pixels(scale)
-    );
+async fn live_windows_have_distinct_native_handles(cx: &mut AsyncApp) {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+    let first = open_window(cx).await;
+    let second = open_window(cx).await;
+    let handles = |handle: WindowHandle<EmptyView>, cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, _| {
+                Ok::<_, raw_window_handle::HandleError>((
+                    HasWindowHandle::window_handle(window)?.as_raw(),
+                    window.display_handle()?.as_raw(),
+                ))
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let (first_window, first_display) = handles(first, cx);
+    let (second_window, second_display) = handles(second, cx);
+    assert_ne!(first_window, second_window);
+    assert_eq!(first_display, second_display);
 }
 
 #[test]
-async fn windowed_bounds_describe_the_open_frame(cx: &mut AsyncApp) {
-    let handle = open_window(cx).await;
-    let (frame, restore, viewport) = handle
-        .update(cx, |_, window, _| {
-            (
-                window.bounds(),
-                window.window_bounds(),
-                window.viewport_size(),
-            )
+async fn closing_during_resize_does_not_target_a_replacement(cx: &mut AsyncApp) {
+    let old = open_window(cx).await;
+    let (send, resized) = oneshot::channel();
+    old.update(cx, |_, window, cx| {
+        let mut send = Some(send);
+        cx.observe_window_bounds(window, move |_, _, _| {
+            if let Some(send) = send.take() {
+                let _ = send.send(());
+            }
         })
+        .detach();
+        window.resize(size(px(520.), px(360.)));
+        window.remove_window();
+    })
+    .unwrap();
+    let replacement = open_window(cx).await;
+    assert!(resized.await.is_err(), "closed window received a resize");
+    assert!(
+        old.update(cx, |_, window, _| window.remove_window())
+            .is_err()
+    );
+    let id = replacement
+        .update(cx, |_, window, _| window.window_handle())
         .unwrap();
-    // The compositor controls placement, and the frame may include native decorations.
-    assert_eq!(restore, WindowBounds::Windowed(frame));
-    assert!(viewport.width > px(0.) && viewport.height > px(0.));
-    assert!(frame.size.width >= viewport.width && frame.size.height >= viewport.height);
+    assert_eq!(id, replacement.into());
+    assert_ne!(id, old.into());
 }
 
 #[test]
@@ -113,67 +126,6 @@ async fn closing_one_window_keeps_the_other_usable(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.viewport_size())
         .unwrap();
     assert!(viewport.width > px(0.) && viewport.height > px(0.));
-}
-
-async fn resize_and_wait(
-    handle: WindowHandle<EmptyView>,
-    sizes: &[Size<Pixels>],
-    cx: &mut AsyncApp,
-) {
-    let (send, resized) = oneshot::channel();
-    let requested = *sizes.last().unwrap();
-    let _subscription = handle
-        .update(cx, |_, window, cx| {
-            let mut send = Some(send);
-            let subscription = cx.observe_window_bounds(window, move |_, window, _| {
-                // A compositor can deliver an initial configure or move before our resize.
-                let scale = window.scale_factor();
-                if window.viewport_size().to_device_pixels(scale)
-                    == requested.to_device_pixels(scale)
-                    && let Some(send) = send.take()
-                {
-                    let _ = send.send((window.bounds(), window.window_bounds()));
-                }
-            });
-            for &size in sizes {
-                window.resize(size);
-            }
-            subscription
-        })
-        .unwrap();
-    let (frame, restore) = resized.await.unwrap();
-    assert_eq!(restore, WindowBounds::Windowed(frame));
-    // A later notification in the same dispatch must not restore a stale size.
-    let (actual, scale) = handle
-        .update(cx, |_, window, _| {
-            (window.viewport_size(), window.scale_factor())
-        })
-        .unwrap();
-    assert_eq!(
-        actual.to_device_pixels(scale),
-        requested.to_device_pixels(scale)
-    );
-}
-
-#[test]
-async fn resize_updates_viewport(cx: &mut AsyncApp) {
-    let handle = open_window(cx).await;
-    resize_and_wait(handle, &[size(px(480.), px(320.))], cx).await;
-}
-
-#[test]
-async fn successive_resize_bursts_apply_the_last_request(cx: &mut AsyncApp) {
-    let handle = open_window(cx).await;
-    // Backends can coalesce intermediate sizes. Wait for each burst to finish
-    // before reversing direction on the same window.
-    let mut sizes = [
-        size(px(400.), px(280.)),
-        size(px(480.), px(320.)),
-        size(px(560.), px(400.)),
-    ];
-    resize_and_wait(handle, &sizes, cx).await;
-    sizes.reverse();
-    resize_and_wait(handle, &sizes, cx).await;
 }
 
 #[test]

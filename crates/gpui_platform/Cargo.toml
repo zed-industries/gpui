@@ -96,6 +96,7 @@ futures.workspace = true
 gpui_macros.workspace = true
 inventory.workspace = true
 libtest-mimic = "0.8.2"
+raw-window-handle.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
