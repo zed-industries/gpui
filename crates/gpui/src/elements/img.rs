@@ -527,6 +527,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn svg_image_draws_fallback_then_adopts_the_latest_raster(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let original_size = image.size(0);
+        let original_bytes = image.as_bytes(0).unwrap().to_vec();
+        let (view, window) = cx.add_window_view(|_, _| SvgImageView {
+            image: image.clone(),
+            sizes: Vec::new(),
+        });
+        window.simulate_scale_factor_change(1.);
+        let mut draw_at = |width| {
+            window.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.sizes = vec![size(px(width), px(width))];
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size
+            })
+        };
+
+        assert_eq!(draw_at(40.), original_size);
+        assert_eq!(draw_at(60.), original_size);
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(60), DevicePixels(60))
+            );
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                sprite.tile.bounds.size,
+            );
+
+            // The next size is drawn with this raster until its own is ready.
+            view.update(cx, |view, cx| {
+                view.sizes = vec![size(px(50.), px(50.))];
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size,
+                size(DevicePixels(60), DevicePixels(60))
+            );
+        });
+        assert_eq!(image.size(0), original_size);
+        assert_eq!(image.as_bytes(0).unwrap(), original_bytes);
+    }
+
+    #[gpui::test]
     fn large_svg_raster_caps_pixels_without_changing_layout(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
         let window = cx.add_empty_window();

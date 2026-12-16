@@ -251,6 +251,7 @@ impl SvgRenderer {
     ///
     /// Vector-only SVGs are rasterized again at their painted size. SVGs containing
     /// raster images reuse the initial bitmap to avoid decoding them during paint.
+    /// Retain the returned image across renders to use the completed raster.
     pub fn render_single_frame(
         &self,
         bytes: &[u8],

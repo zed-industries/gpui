@@ -1,10 +1,18 @@
+use crate::window::Frame;
 use crate::{
-    AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
-    RenderImage, RenderImageParams, Size, Window,
+    App, AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, EntityId, ImageId, ParsedSvg,
+    PlatformAtlas, RenderImage, RenderImageParams, Size, Window,
 };
 use anyhow::Result;
-use gpui_util::{ResultExt, collections::FxHashMap};
-use std::{borrow::Cow, sync::Arc};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet},
+};
+use std::{
+    borrow::Cow,
+    mem,
+    sync::{Arc, Weak},
+};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -39,6 +47,82 @@ pub(super) struct SvgRasterKey {
     size: Size<DevicePixels>,
 }
 
+/// A painted SVG raster that isn't in the atlas yet.
+#[derive(Clone)]
+pub(super) struct MissingSvg {
+    key: SvgRasterKey,
+    /// Disconnected once the image is explicitly dropped, so that a cached view
+    /// replaying this record doesn't rasterize it again.
+    image: Weak<RenderImage>,
+    view: Option<EntityId>,
+}
+
+pub(super) enum ImageDraw {
+    Independent,
+    UploadOnly,
+}
+
+struct SvgRasterJob {
+    key: SvgRasterKey,
+    image: Weak<RenderImage>,
+    svg: Arc<ParsedSvg>,
+}
+
+#[derive(Default)]
+struct SvgRasterQueue {
+    in_flight: Option<FxHashSet<SvgRasterKey>>,
+    failed_rasters: FxHashSet<SvgRasterKey>,
+    retry_next_draw: FxHashSet<SvgRasterKey>,
+    admitted: FxHashSet<SvgRasterKey>,
+    resize_available: FxHashSet<ImageId>,
+    /// Invalidation count when an upload alone scheduled the next draw.
+    upload_redraw: Option<usize>,
+}
+
+impl SvgRasterQueue {
+    fn cancel(&mut self, image_id: ImageId) {
+        self.failed_rasters.retain(|key| key.image_id != image_id);
+        self.retry_next_draw.retain(|key| key.image_id != image_id);
+        self.admitted.retain(|key| key.image_id != image_id);
+        self.resize_available.remove(&image_id);
+        if let Some(in_flight) = &mut self.in_flight {
+            in_flight.retain(|key| key.image_id != image_id);
+        }
+    }
+
+    /// Upload-only draws drain admitted requests and can admit new sizes on one
+    /// draw per image seen on the independent draw that started the chain.
+    fn finish_draw(&mut self, draw: ImageDraw, frame: &Frame) {
+        self.retry_next_draw.clear();
+        let current = frame.missing_svgs.iter().map(|request| request.key);
+        if let ImageDraw::Independent = draw {
+            self.admitted.clear();
+            self.admitted.extend(current);
+            self.resize_available.clear();
+            if !self.admitted.is_empty() {
+                self.resize_available
+                    .extend(self.admitted.iter().map(|key| key.image_id));
+                self.resize_available
+                    .extend(frame.painted_images.iter().filter_map(|key| match key {
+                        ImageTileKey::Svg(key) => Some(key.image_id),
+                        ImageTileKey::Frame(_) => None,
+                    }));
+            }
+            return;
+        }
+
+        let previous = mem::take(&mut self.admitted);
+        self.admitted.extend(
+            current.filter(|key| {
+                previous.contains(key) || self.resize_available.contains(&key.image_id)
+            }),
+        );
+        for key in self.admitted.difference(&previous) {
+            self.resize_available.remove(&key.image_id);
+        }
+    }
+}
+
 struct ResidentImageTile {
     /// Where the tile is stored in the sprite atlas.
     params: RenderImageParams,
@@ -61,6 +145,9 @@ pub(super) struct WindowImageAtlasCache {
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    /// The latest raster of each SVG image, painted until one at the right size is ready.
+    last_svgs: FxHashMap<ImageId, SvgRasterKey>,
+    svg_queue: SvgRasterQueue,
 }
 
 impl WindowImageAtlasCache {
@@ -70,7 +157,31 @@ impl WindowImageAtlasCache {
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
+            last_svgs: FxHashMap::default(),
+            svg_queue: SvgRasterQueue::default(),
         }
+    }
+
+    pub(super) fn begin_draw(&mut self, update_count: usize) -> ImageDraw {
+        if self.svg_queue.upload_redraw.take() == Some(update_count) {
+            ImageDraw::UploadOnly
+        } else {
+            ImageDraw::Independent
+        }
+    }
+
+    pub(super) fn atlas_invalidated(&mut self) {
+        self.svg_queue.failed_rasters.clear();
+    }
+
+    pub(super) fn finish_draw(
+        &mut self,
+        draw: ImageDraw,
+        atlas: &dyn PlatformAtlas,
+        frame: &Frame,
+    ) {
+        self.svg_queue.finish_draw(draw, frame);
+        self.finish_frame(atlas, &frame.painted_images);
     }
 
     fn record_tile(
@@ -93,6 +204,9 @@ impl WindowImageAtlasCache {
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
+        if let ImageTileKey::Svg(key) = key {
+            self.last_svgs.insert(data.id, key);
+        }
         let frame_count = data.frame_count();
         let evict_when_inactive =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
@@ -148,6 +262,7 @@ impl WindowImageAtlasCache {
             }
         }
         if data.svg.is_some() {
+            self.svg_queue.cancel(data.id);
             self.resident_tiles.retain(|key, tile| {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
@@ -163,7 +278,7 @@ impl WindowImageAtlasCache {
         self.prune_dead_live_images();
     }
 
-    pub(super) fn finish_frame(
+    fn finish_frame(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
@@ -283,6 +398,9 @@ impl WindowImageAtlasCache {
         self.live_images.retain(|image_id, weak| {
             weak.strong_count() > 0 || resident_tiles.keys().any(|key| key.image_id() == *image_id)
         });
+        let live_images = &self.live_images;
+        self.last_svgs
+            .retain(|image_id, _| live_images.contains_key(image_id));
     }
 }
 
@@ -293,7 +411,7 @@ impl Window {
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
-        let raster = svg_size.and_then(|size| self.svg_raster(image, size));
+        let raster = svg_size.and_then(|size| self.svg_raster(image, frame_index, size));
         let (key, params, tile) = match raster {
             Some(raster) => raster,
             None => {
@@ -324,9 +442,12 @@ impl Window {
         Ok(Some(tile))
     }
 
+    /// Requests the raster at the painted size if missing. Returns `None` when
+    /// the caller should paint the original bitmap instead.
     fn svg_raster(
         &mut self,
         image: &Arc<RenderImage>,
+        frame_index: usize,
         size: Size<DevicePixels>,
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
         let sprite_atlas = self.sprite_atlas.as_ref();
@@ -338,23 +459,177 @@ impl Window {
         if let Some(raster) = cache.svg_tile(key, sprite_atlas) {
             return Some(raster);
         }
-        let svg = image.svg.as_ref()?;
-        let (size, bytes) = svg.rasterize_for_paint(key.size).log_err()?;
-        let params = RenderImageParams {
-            image_id: ImageId::next(),
-            frame_index: 0,
+        self.next_frame.missing_svgs.push(MissingSvg {
+            key,
+            image: Arc::downgrade(image),
+            view: self.rendered_entity_stack.last().copied(),
+        });
+        let previous = *cache.last_svgs.get(&image.id)?;
+        let scaling_cost = |raster: Size<DevicePixels>| {
+            let x = f64::from(size.width.0) / f64::from(raster.width.0);
+            let y = f64::from(size.height.0) / f64::from(raster.height.0);
+            let upscale = x.max(y);
+            if upscale > 1. {
+                (true, upscale)
+            } else {
+                (false, 1. / x.min(y))
+            }
         };
-        let tile = sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((size, Cow::Borrowed(&bytes))))
+        if scaling_cost(previous.size) > scaling_cost(image.size(frame_index)) {
+            return None;
+        }
+        cache.svg_tile(previous, sprite_atlas)
+    }
+}
+
+impl SvgRasterQueue {
+    /// Batch small icons, but rasterize larger images individually so a resize
+    /// can supersede the remaining requests before the next upload.
+    fn next_batch(
+        &mut self,
+        requests: &[MissingSvg],
+        resident: &FxHashMap<ImageTileKey, ResidentImageTile>,
+    ) -> Vec<SvgRasterJob> {
+        let missing: FxHashMap<SvgRasterKey, Arc<RenderImage>> = requests
+            .iter()
+            .filter_map(|missing| Some((missing.key, missing.image.upgrade()?)))
+            .collect();
+        self.failed_rasters.retain(|key| missing.contains_key(key));
+        if let Some(in_flight) = &mut self.in_flight {
+            in_flight.retain(|key| missing.contains_key(key));
+            return Vec::new();
+        }
+
+        const MAX_BATCH_UPLOADS: usize = 32;
+        const MAX_BATCH_PIXELS: i64 = 256 * 256;
+        let mut batch_pixels = 0;
+        let batch: Vec<_> = missing
+            .into_iter()
+            .filter(|(key, _)| {
+                self.admitted.contains(key)
+                    && !self.failed_rasters.contains(key)
+                    && !self.retry_next_draw.contains(key)
+                    && !resident.contains_key(&ImageTileKey::Svg(*key))
             })
-            .log_err()
-            .flatten()?;
-        Some((ImageTileKey::Svg(key), params, tile))
+            .filter_map(|(key, image)| {
+                Some(SvgRasterJob {
+                    key,
+                    image: Arc::downgrade(&image),
+                    svg: image.svg.clone()?,
+                })
+            })
+            .take(MAX_BATCH_UPLOADS)
+            .take_while(|job| {
+                let first = batch_pixels == 0;
+                batch_pixels += i64::from(job.key.size.width.0) * i64::from(job.key.size.height.0);
+                first || batch_pixels <= MAX_BATCH_PIXELS
+            })
+            .collect();
+        if !batch.is_empty() {
+            self.in_flight = Some(batch.iter().map(|job| job.key).collect());
+        }
+        batch
+    }
+}
+
+impl Window {
+    pub(super) fn prepare_svg_rasters(&mut self, cx: &App) {
+        let cache = &mut self.image_atlas_cache;
+        let batch = cache
+            .svg_queue
+            .next_batch(&self.rendered_frame.missing_svgs, &cache.resident_tiles);
+        if batch.is_empty() {
+            return;
+        }
+        let rasterized = cx.background_executor().spawn(async move {
+            batch
+                .into_iter()
+                .map(|SvgRasterJob { key, image, svg }| {
+                    (key, image, svg.rasterize_for_paint(key.size))
+                })
+                .collect::<Vec<_>>()
+        });
+        self.spawn(cx, async move |cx| {
+            let rasterized = rasterized.await;
+            cx.update(|window, cx| {
+                if window.removed {
+                    return;
+                }
+                let cache = &mut window.image_atlas_cache;
+                let sprite_atlas = window.sprite_atlas.as_ref();
+                let in_flight = cache.svg_queue.in_flight.take().unwrap_or_default();
+                let mut uploaded = FxHashSet::default();
+                for (key, image, raster) in rasterized {
+                    if !in_flight.contains(&key) {
+                        continue;
+                    }
+                    let Some(image) = image.upgrade() else {
+                        continue;
+                    };
+                    let Some((size, bytes)) = raster.log_err() else {
+                        cache.svg_queue.failed_rasters.insert(key);
+                        continue;
+                    };
+                    let params = RenderImageParams {
+                        image_id: ImageId::next(),
+                        frame_index: 0,
+                    };
+                    let tile = sprite_atlas
+                        .get_or_insert_with(AtlasKey::from(params), &mut || {
+                            Ok(Some((size, Cow::Borrowed(&bytes))))
+                        })
+                        .log_err()
+                        .flatten();
+                    if let Some(tile) = tile {
+                        let tile_key = ImageTileKey::Svg(key);
+                        cache.record_tile(&image, tile_key, params, sprite_atlas, tile);
+                        uploaded.insert(key);
+                    } else {
+                        cache.svg_queue.retry_next_draw.insert(key);
+                    }
+                }
+                if uploaded.is_empty() {
+                    window.prepare_svg_rasters(cx);
+                    return;
+                }
+                let views: FxHashSet<_> = window
+                    .rendered_frame
+                    .missing_svgs
+                    .iter()
+                    .filter(|missing| uploaded.contains(&missing.key))
+                    .map(|missing| missing.view)
+                    .collect();
+                let already_dirty = window.invalidator.is_dirty();
+                if views.contains(&None) {
+                    window.refresh();
+                } else {
+                    for view in views.into_iter().flatten() {
+                        window.mark_view_dirty(view);
+                    }
+                    window.mark_dirty();
+                }
+                if !already_dirty {
+                    window.image_atlas_cache.svg_queue.upload_redraw =
+                        Some(window.invalidator.update_count());
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        for missing in self
+            .rendered_frame
+            .missing_svgs
+            .iter_mut()
+            .chain(&mut self.next_frame.missing_svgs)
+        {
+            if missing.key.image_id == data.id {
+                missing.image = std::sync::Weak::new();
+            }
+        }
         self.image_atlas_cache.request_drop(
             &data,
             self.sprite_atlas.as_ref(),
@@ -732,6 +1007,274 @@ mod tests {
             .unwrap()
     }
 
+    #[gpui::test]
+    fn recreating_an_svg_during_render_stops_redrawing(cx: &mut TestAppContext) {
+        struct RecreatedSvg {
+            image: Option<Arc<RenderImage>>,
+            renders: usize,
+            recreate: bool,
+        }
+
+        impl Render for RecreatedSvg {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+                if self.recreate {
+                    self.image = Some(cx.svg_renderer().render_single_frame(svg, 1.).unwrap());
+                }
+                let image = self.image.clone().unwrap();
+                div().when(self.renders <= 6, |div| {
+                    div.child(crate::img(image).size(px(32.)))
+                })
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, _| RecreatedSvg {
+            image: None,
+            renders: 0,
+            recreate: true,
+        });
+        cx.update(|window, cx| {
+            let root = root.read(cx);
+            assert!(root.renders <= 3, "rendered {} times", root.renders);
+            let image = root.image.as_ref().unwrap();
+            assert_eq!(window.rendered_frame.painted_images[0].image_id(), image.id);
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(!window.invalidator.is_dirty());
+        });
+        root.update(cx, |root, cx| {
+            root.recreate = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let image = root.read(cx).image.as_ref().unwrap();
+            let frame = &window.rendered_frame;
+            assert_eq!(frame.painted_images[0].image_id(), image.id);
+            assert!(frame.missing_svgs.is_empty());
+            let sprite = frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn recreating_an_svg_and_notifying_during_render_stops_redrawing(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct NotifyingSvg {
+            image: Option<Arc<RenderImage>>,
+            renders: usize,
+        }
+
+        impl Render for NotifyingSvg {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+                let image = cx.svg_renderer().render_single_frame(svg, 1.).unwrap();
+                self.image = Some(image.clone());
+                cx.notify();
+                div().when(self.renders <= 6, |div| {
+                    div.child(crate::img(image).size(px(32.)))
+                })
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, _| NotifyingSvg::default());
+        cx.update(|window, cx| {
+            assert_eq!(root.read(cx).renders, 2);
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(!window.invalidator.is_dirty());
+        });
+    }
+
+    struct ResizingSvg {
+        image: Arc<RenderImage>,
+        sizes_by_render: &'static [&'static [u16]],
+        renders: usize,
+    }
+
+    impl Render for ResizingSvg {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let sizes = self.sizes_by_render[self.renders.min(self.sizes_by_render.len() - 1)];
+            self.renders += 1;
+            div().flex().children(
+                sizes
+                    .iter()
+                    .map(|&size| crate::img(self.image.clone()).size(px(f32::from(size)))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn retained_svg_resizes_on_upload_redraw(cx: &mut TestAppContext) {
+        const CASES: &[(&[&[u16]], &[u16])] = &[
+            (&[&[32], &[96]], &[96]),
+            (&[&[32], &[96, 300]], &[96, 300]),
+            (&[&[32], &[96], &[32], &[96]], &[32]),
+        ];
+        let image = test_svg_image(cx);
+        for &(sizes_by_render, expected) in CASES {
+            let window = cx.add_empty_window();
+            window.simulate_resize(size(px(640.), px(320.)));
+            window.simulate_scale_factor_change(1.);
+            let root = window.update(|window, cx| {
+                let root = window.replace_root(cx, |_, _| ResizingSvg {
+                    image: image.clone(),
+                    sizes_by_render,
+                    renders: 0,
+                });
+                window.draw(cx).clear(cx);
+                root
+            });
+            window.run_until_parked();
+            window.update(|window, cx| {
+                assert!(!window.invalidator.is_dirty());
+                assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+                let mut widths = Vec::new();
+                for sprite in &window.rendered_frame.scene.polychrome_sprites {
+                    let painted = sprite.bounds.size.map(DevicePixels::from);
+                    assert_eq!(sprite.tile.bounds.size, painted);
+                    widths.push(painted.width.0 as u16);
+                }
+                widths.sort_unstable();
+                assert_eq!(widths, expected);
+                assert!(root.read(cx).renders >= 3);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn retained_svg_cannot_keep_uploading_distinct_sizes(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let (root, cx) = cx.add_window_view(|_, _| ResizingSvg {
+            image,
+            sizes_by_render: &[&[32], &[96], &[33], &[95], &[34], &[94], &[35], &[]],
+            renders: 0,
+        });
+        cx.update(|window, cx| {
+            assert_eq!(root.read(cx).renders, 3);
+            assert_eq!(window.rendered_frame.missing_svgs.len(), 1);
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(!window.invalidator.is_dirty());
+        });
+        root.update(cx, |view, cx| {
+            view.sizes_by_render = &[&[33]];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert!(window.rendered_frame.missing_svgs.is_empty());
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn recreating_svgs_in_cached_siblings_stops_across_batches(cx: &mut TestAppContext) {
+        struct RecreatedSvg {
+            image: Option<Arc<RenderImage>>,
+            renders: usize,
+            recreate: bool,
+        }
+
+        impl Render for RecreatedSvg {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                if self.recreate {
+                    self.image = Some(
+                        cx.svg_renderer()
+                            .render_single_frame(
+                                br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+                                1.,
+                            )
+                            .unwrap(),
+                    );
+                }
+                div().child(crate::img(self.image.clone().unwrap()).size(px(300.)))
+            }
+        }
+
+        struct Siblings([Entity<RecreatedSvg>; 2]);
+
+        impl Render for Siblings {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().children(self.0.iter().map(|child| {
+                    child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(300.)))
+                }))
+            }
+        }
+
+        let executor = cx.background_executor.clone();
+        let window = cx.add_empty_window();
+        window.simulate_resize(size(px(640.), px(320.)));
+        window.simulate_scale_factor_change(1.);
+        let (root, children) = window.update(|window, cx| {
+            let children = std::array::from_fn(|_| {
+                cx.new(|_| RecreatedSvg {
+                    image: None,
+                    renders: 0,
+                    recreate: true,
+                })
+            });
+            let root = window.replace_root(cx, |_, _| Siblings(children.clone()));
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window
+                    .image_atlas_cache
+                    .svg_queue
+                    .in_flight
+                    .as_ref()
+                    .map(|keys| keys.len()),
+                Some(1)
+            );
+            (root, children)
+        });
+        for _ in 0..64 {
+            if !executor.tick() {
+                break;
+            }
+        }
+        window.update(|window, cx| {
+            assert_eq!(
+                children.each_ref().map(|child| child.read(cx).renders),
+                [2, 2]
+            );
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(!window.invalidator.is_dirty());
+            assert_eq!(window.rendered_frame.missing_svgs.len(), 2);
+
+            for child in &children {
+                child.update(cx, |child, _| child.recreate = false);
+            }
+            root.update(cx, |_, cx| cx.notify());
+        });
+        for _ in 0..64 {
+            if !executor.tick() {
+                break;
+            }
+        }
+        window.update(|window, cx| {
+            assert_eq!(
+                children.each_ref().map(|child| child.read(cx).renders),
+                [3, 3]
+            );
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(window.rendered_frame.missing_svgs.is_empty());
+            let sprites = &window.rendered_frame.scene.polychrome_sprites;
+            assert_eq!(sprites.len(), 2);
+            assert!(sprites.iter().all(|sprite| {
+                sprite.tile.bounds.size == size(DevicePixels(300), DevicePixels(300))
+            }));
+        });
+    }
+
     struct CroppedSvg {
         image: Arc<RenderImage>,
         clip: Bounds<Pixels>,
@@ -789,6 +1332,54 @@ mod tests {
                 crop.bounds.size.map(DevicePixels::from),
                 crop.tile.bounds.size
             );
+        });
+    }
+
+    #[gpui::test]
+    fn tiny_svg_fallback_crops_stay_inside_the_tile(cx: &mut TestAppContext) {
+        let image = cx
+            .read(crate::App::svg_renderer)
+            .render_single_frame(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                0.5,
+            )
+            .unwrap();
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let tiny = Bounds::new(Point::default(), size(px(1.), px(1.)));
+        let view = window.update(|window, cx| {
+            let view = window.replace_root(cx, |_, _| CroppedSvg {
+                image: image.clone(),
+                clip: tiny,
+                full: tiny,
+            });
+            window.draw(cx).clear(cx);
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(sprite.tile.bounds.size, image.size(0));
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_some());
+            view
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            let tiny = window.rendered_frame.scene.polychrome_sprites[0].tile;
+            assert_eq!(tiny.bounds.size, size(DevicePixels(1), DevicePixels(1)));
+            let clip = Bounds::new(Point::default(), size(px(100.), px(10.)));
+            let cover = crate::ObjectFit::Cover.get_bounds(clip, image.size(0));
+            let bottom = Bounds::new(point(px(0.), px(-90.)), cover.size);
+            for full in [cover, bottom] {
+                view.update(cx, |view, _| {
+                    view.clip = clip;
+                    view.full = full;
+                });
+                window.draw(cx).clear(cx);
+                assert!(window.image_atlas_cache.svg_queue.in_flight.is_some());
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                assert_eq!(sprite.tile, tiny);
+                assert_eq!(
+                    sprite.bounds.size.map(DevicePixels::from),
+                    size(DevicePixels(100), DevicePixels(10))
+                );
+            }
         });
     }
 
@@ -860,6 +1451,8 @@ mod tests {
                     size(DevicePixels(w2), DevicePixels(h2))
                 );
                 assert_eq!(sprite.tile, tile);
+                assert!(window.rendered_frame.missing_svgs.is_empty());
+                assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
             });
         }
     }
@@ -907,6 +1500,234 @@ mod tests {
     }
 
     #[gpui::test]
+    fn rejected_svg_upscale_keeps_the_higher_resolution_bitmap(cx: &mut TestAppContext) {
+        let image = cx.read(crate::App::svg_renderer).render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="128" height="256"/></svg>"#,
+            0.5,
+        ).unwrap();
+        assert_eq!(image.size(0), size(DevicePixels(256), DevicePixels(256)));
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let requested = size(DevicePixels(512), DevicePixels(512));
+        let atlas = Arc::new(ImageUploadAtlas {
+            reject: Some(requested),
+            ..Default::default()
+        });
+        let tiny = Bounds::new(Point::default(), size(px(1.), px(1.)));
+        let view = window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| CroppedSvg {
+                image: image.clone(),
+                clip: tiny,
+                full: tiny,
+            })
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .tile
+                    .bounds
+                    .size,
+                size(DevicePixels(1), DevicePixels(1))
+            );
+            view.update(cx, |view, _| {
+                view.full.size = requested.map(|dimension| px(dimension.0 as f32));
+                view.clip = view.full;
+            });
+            window.draw(cx).clear(cx);
+        });
+        window.run_until_parked();
+        window.update(|window, _| {
+            assert!(atlas.uploads.lock().contains(&(requested, true)));
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            assert!(!window.invalidator.is_dirty());
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(sprite.bounds.size.map(DevicePixels::from), requested);
+            assert_eq!(sprite.tile.bounds.size, image.size(0));
+        });
+
+        window.update(|window, cx| {
+            view.update(cx, |view, _| {
+                view.full.size = size(px(128.), px(128.));
+                view.clip = view.full;
+            });
+            window.draw(cx).clear(cx);
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            let previous = window.rendered_frame.scene.polychrome_sprites[0].tile;
+            assert_eq!(
+                previous.bounds.size,
+                size(DevicePixels(128), DevicePixels(128))
+            );
+            view.update(cx, |view, _| {
+                view.full.size = size(px(64.), px(64.));
+                view.clip = view.full;
+            });
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0].tile,
+                previous
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn persistent_svg_upload_failure_does_not_block_other_sizes_or_spin(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let failed = size(DevicePixels(32), DevicePixels(31));
+        let successful = size(DevicePixels(32), DevicePixels(32));
+        let atlas = Arc::new(ImageUploadAtlas {
+            reject: Some(failed),
+            ..Default::default()
+        });
+        window.update(|window, cx| {
+            window.sprite_atlas = atlas.clone();
+            window.replace_root(cx, |_, _| SvgSizesView(image, 31..=32));
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.missing_svgs.len(), 2);
+        });
+        for attempts in 2..=3 {
+            window.run_until_parked();
+            window.update(|window, cx| {
+                let count = |size| {
+                    atlas
+                        .uploads
+                        .lock()
+                        .iter()
+                        .filter(|(s, _)| *s == size)
+                        .count()
+                };
+                assert_eq!(count(successful), 1);
+                assert_eq!(count(failed), attempts);
+                assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+                assert!(!window.invalidator.is_dirty());
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), 2);
+                assert!(
+                    sprites
+                        .iter()
+                        .all(|sprite| sprite.tile.bounds.size == successful)
+                );
+                if attempts == 2 {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn svg_raster_batches_limit_icons_and_isolate_large_images(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        for (scale, heights, batch_len) in [(1., 1..=33, 32), (32., 31..=32, 1)] {
+            let window = cx.add_empty_window();
+            window.simulate_scale_factor_change(scale);
+            let count = heights.clone().count();
+            window.update(|window, cx| {
+                window.replace_root(cx, |_, _| SvgSizesView(image.clone(), heights));
+                window.draw(cx).clear(cx);
+                let in_flight = window.image_atlas_cache.svg_queue.in_flight.as_ref();
+                assert_eq!(in_flight.map(|keys| keys.len()), Some(batch_len));
+            });
+            window.run_until_parked();
+            window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), count);
+                for sprite in sprites {
+                    assert_eq!(
+                        sprite.tile.bounds.size,
+                        sprite.bounds.size.map(DevicePixels::from)
+                    );
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn dropping_an_svg_image_discards_its_in_flight_rasters(cx: &mut TestAppContext) {
+        use super::{ImageTileKey, SvgRasterKey};
+
+        let image = cx.read(crate::App::svg_renderer)
+            .render_single_frame(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+                1.0,
+            )
+            .unwrap();
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let resident = |window: &Window, height| {
+            window
+                .image_atlas_cache
+                .resident_tiles
+                .contains_key(&ImageTileKey::Svg(SvgRasterKey {
+                    image_id: image.id,
+                    size: size(DevicePixels(32), DevicePixels(height)),
+                }))
+        };
+        window.update(|window, cx| {
+            window.replace_root(cx, |_, _| SvgSizesView(image.clone(), 31..=32));
+            window.draw(cx).clear(cx);
+            let in_flight = window.image_atlas_cache.svg_queue.in_flight.as_ref();
+            assert_eq!(in_flight.map(|keys| keys.len()), Some(2));
+            window.drop_image(image.clone()).unwrap();
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(!resident(window, 32) && !resident(window, 31));
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(resident(window, 32) && resident(window, 31));
+            let rasters: Vec<AtlasKey> = window
+                .image_atlas_cache
+                .resident_tiles
+                .iter()
+                .filter(|(key, _)| matches!(key, ImageTileKey::Svg(_)))
+                .map(|(_, tile)| tile.params.into())
+                .collect();
+            window.replace_root(cx, |_, _| crate::Empty);
+            window.draw(cx).clear(cx);
+            assert!(rasters.iter().all(|key| window.has_atlas_key(key)));
+            window.drop_image(image.clone()).unwrap();
+            assert!(!rasters.iter().any(|key| window.has_atlas_key(key)));
+        });
+    }
+
+    struct SvgSizesView(Arc<RenderImage>, std::ops::RangeInclusive<i32>);
+
+    impl Render for SvgSizesView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let image = self.0.clone();
+            let heights = self.1.clone();
+            crate::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    for height in heights {
+                        let image_bounds =
+                            Bounds::new(bounds.origin, size(px(32.), px(height as f32)));
+                        window
+                            .paint_image(
+                                bounds,
+                                image_bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            )
+                            .unwrap();
+                    }
+                },
+            )
+            .size(px(64.))
+        }
+    }
+
+    #[gpui::test]
     fn fully_clipped_svg_skips_requests_and_releases_active_tiles(cx: &mut TestAppContext) {
         struct MaskedImage(Arc<RenderImage>, bool);
 
@@ -935,6 +1756,7 @@ mod tests {
         let (root, cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
         cx.update(|window, _| {
             window.set_max_inactive_image_atlas_bytes(0);
+            assert!(window.rendered_frame.missing_svgs.is_empty());
             assert!(!window.has_image_atlas_entry(&image));
         });
         for clipped in [false, true] {
@@ -948,6 +1770,254 @@ mod tests {
                 assert_eq!(window.rendered_frame.painted_images.is_empty(), clipped);
             });
         }
+    }
+
+    #[gpui::test]
+    fn svg_upload_only_repaints_the_requesting_window(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let renders = Rc::new(Cell::new(0));
+        let child = cx.new(|_| CachedImageChild {
+            image: Some(image),
+            render_count: renders.clone(),
+        });
+        let make_root = || AtlasTestView {
+            image: None,
+            frame_index: Rc::new(Cell::new(0)),
+            cached_child: Some(child.clone()),
+        };
+        let _first = cx.add_window_view(|_, _| make_root());
+        let notifications = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|cx| {
+            cx.observe(&child, {
+                let notifications = notifications.clone();
+                move |_, _| notifications.set(notifications.get() + 1)
+            })
+        });
+        let before = renders.get();
+        let (_, second) = cx.add_window_view(|_, _| make_root());
+        second.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+        assert_eq!(notifications.get(), 0);
+        assert_eq!(renders.get() - before, 2);
+    }
+
+    #[gpui::test]
+    fn svg_upload_retries_on_the_next_draw(cx: &mut TestAppContext) {
+        let image = test_svg_image(cx);
+        let window = cx.add_empty_window();
+        let atlas = window.update(|window, cx| {
+            window.replace_root(cx, |_, _| SvgSizesView(image, 32..=32));
+            window.draw(cx).clear(cx);
+            std::mem::replace(
+                &mut window.sprite_atlas,
+                Arc::new(FixedTextureBytesAtlas::new(0)),
+            )
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            assert!(window.image_atlas_cache.svg_queue.in_flight.is_none());
+            window.sprite_atlas = atlas;
+            window.draw(cx).clear(cx);
+        });
+        window.run_until_parked();
+        window.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn svg_raster_redraws_only_the_view_that_painted_it(cx: &mut TestAppContext) {
+        let image = cx.read(crate::App::svg_renderer).render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+            1.0,
+        ).unwrap();
+        let render_count = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| AtlasTestView {
+            image: Some(image),
+            frame_index: Rc::new(Cell::new(0)),
+            cached_child: Some(cx.new(|_| CachedImageChild {
+                image: None,
+                render_count: render_count.clone(),
+            })),
+        });
+        // Evict the raster so the next draw requests it again.
+        cx.update(|window, _| {
+            let (_, raster) = window
+                .image_atlas_cache
+                .resident_tiles
+                .iter()
+                .find(|(key, _)| matches!(key, super::ImageTileKey::Svg(_)))
+                .unwrap();
+            window.sprite_atlas.remove(&raster.params.into());
+        });
+        let rendered = render_count.get();
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+        assert_eq!(render_count.get(), rendered, "a cached sibling re-rendered");
+    }
+
+    #[gpui::test]
+    fn svg_upload_repaints_distinct_views_sharing_an_image(cx: &mut TestAppContext) {
+        struct ImageParent {
+            child: Entity<CachedImageChild>,
+            deferred: bool,
+        }
+
+        impl Render for ImageParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let Self { child, deferred } = self;
+                div().map(|div| {
+                    if *deferred {
+                        div.child(crate::deferred(child.clone()))
+                    } else {
+                        div.child(child.clone())
+                    }
+                })
+            }
+        }
+
+        struct Parents {
+            parents: [Entity<ImageParent>; 2],
+            sibling: Entity<CachedImageChild>,
+        }
+
+        impl Render for Parents {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let Self { parents, sibling } = self;
+                let style = crate::StyleRefinement::default().size(px(32.));
+                div()
+                    .flex()
+                    .children(
+                        parents
+                            .iter()
+                            .map(|parent| parent.clone().cached(style.clone())),
+                    )
+                    .child(sibling.clone().cached(style))
+            }
+        }
+
+        for deferred in [false, true] {
+            let image = test_svg_image(cx);
+            let window = cx.add_empty_window();
+            window.simulate_scale_factor_change(1.);
+            let renders = Rc::new(Cell::new(0));
+            let sibling_renders = Rc::new(Cell::new(0));
+            window.update(|window, cx| {
+                let root = window.replace_root(cx, |_, cx| Parents {
+                    parents: std::array::from_fn(|_| {
+                        cx.new(|cx| ImageParent {
+                            child: cx.new(|_| CachedImageChild {
+                                image: Some(image.clone()),
+                                render_count: renders.clone(),
+                            }),
+                            deferred,
+                        })
+                    }),
+                    sibling: cx.new(|_| CachedImageChild {
+                        image: None,
+                        render_count: sibling_renders.clone(),
+                    }),
+                });
+                window.draw(cx).clear(cx);
+                assert_eq!(window.rendered_frame.missing_svgs.len(), 2);
+                root.update(cx, |_, cx| cx.notify());
+                window.draw(cx).clear(cx);
+                assert_eq!(renders.get(), 2, "the parents must replay before upload");
+                assert_eq!(window.rendered_frame.missing_svgs.len(), 2);
+            });
+            window.run_until_parked();
+            window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), 2);
+                assert_eq!(sprites[0].tile, sprites[1].tile);
+                for sprite in sprites {
+                    assert_eq!(
+                        sprite.tile.bounds.size,
+                        sprite.bounds.size.map(DevicePixels::from),
+                        "one view stayed blurry (deferred: {deferred})"
+                    );
+                }
+                assert!(window.rendered_frame.missing_svgs.is_empty());
+            });
+            assert_eq!(renders.get(), 4);
+            assert_eq!(sibling_renders.get(), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn svg_rasters_survive_cached_paint_and_recover_from_an_atlas_miss(cx: &mut TestAppContext) {
+        use super::{ImageTileKey, SvgRasterKey};
+
+        let image = cx.read(crate::App::svg_renderer).render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+            1.0,
+        ).unwrap();
+        let image_id = image.id;
+        let key = ImageTileKey::Svg(SvgRasterKey {
+            image_id,
+            size: size(DevicePixels(32), DevicePixels(32)),
+        });
+        let render_count = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| AtlasTestView {
+            image: None,
+            frame_index: Rc::new(Cell::new(0)),
+            cached_child: Some(cx.new(|_| CachedImageChild {
+                image: Some(image.clone()),
+                render_count: render_count.clone(),
+            })),
+        });
+        cx.simulate_scale_factor_change(1.);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let params = window.image_atlas_cache.resident_tiles[&key].params;
+            assert!(window.has_atlas_key(&params.into()));
+            window.sprite_atlas.remove(&params.into());
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            // Replaying the cached view keeps its request for the missing raster.
+            let rendered = render_count.get();
+            root.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+            assert_eq!(render_count.get(), rendered);
+        });
+
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let params = window.image_atlas_cache.resident_tiles[&key].params;
+            assert!(window.has_atlas_key(&params.into()));
+            window.drop_image(image.clone()).unwrap();
+            let rendered = render_count.get();
+            root.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+            assert_eq!(render_count.get(), rendered);
+            assert!(window.has_atlas_key(&params.into()));
+            root.update(cx, |root, cx| {
+                root.cached_child = None;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(!window.has_atlas_key(&params.into()));
+        });
+        drop(image);
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
 
     #[gpui::test]

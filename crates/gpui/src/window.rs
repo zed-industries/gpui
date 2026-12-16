@@ -89,7 +89,9 @@ pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
-use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
+use image_atlas::{
+    ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, MissingSvg, WindowImageAtlasCache,
+};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
@@ -815,6 +817,7 @@ pub(crate) struct Frame {
     tooltip_requests: Vec<Option<TooltipRequest>>,
     cursor_styles: Vec<CursorStyleRequest>,
     painted_images: Vec<ImageTileKey>,
+    missing_svgs: Vec<MissingSvg>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -917,6 +920,7 @@ struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    missing_svgs_index: usize,
 }
 
 impl Frame {
@@ -946,6 +950,7 @@ impl Frame {
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
             painted_images: Vec::new(),
+            missing_svgs: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -971,6 +976,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.painted_images.clear();
+        self.missing_svgs.clear();
         self.hitboxes.clear();
         self.deferred_hitbox_range = 0..0;
         self.deferred_hitbox_order.clear();
@@ -2790,6 +2796,10 @@ impl Window {
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
         self.refreshing = true;
+        self.mark_dirty();
+    }
+
+    fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -3925,6 +3935,9 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        let image_draw = self
+            .image_atlas_cache
+            .begin_draw(self.invalidator.update_count());
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
         cx.clear_accessed_entities();
@@ -3966,11 +3979,14 @@ impl Window {
                     AtlasKey::Svg(_) => true,
                     AtlasKey::Image(_) => false,
                 });
-                self.sprite_atlas.take_glyphs_invalidated();
+                if self.sprite_atlas.take_glyphs_invalidated() {
+                    self.image_atlas_cache.atlas_invalidated();
+                }
                 self.glyph_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.image_atlas_cache.atlas_invalidated();
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -4051,9 +4067,10 @@ impl Window {
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
-        self.image_atlas_cache.finish_frame(
+        self.image_atlas_cache.finish_draw(
+            image_draw,
             self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
+            &self.rendered_frame,
         );
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
@@ -4071,6 +4088,7 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        self.prepare_svg_rasters(cx);
 
         #[cfg(feature = "profiler")]
         {
@@ -4588,6 +4606,7 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            missing_svgs_index: self.next_frame.missing_svgs.len(),
         }
     }
 
@@ -4642,6 +4661,10 @@ impl Window {
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
+        );
+        self.next_frame.missing_svgs.extend_from_slice(
+            &self.rendered_frame.missing_svgs
+                [range.start.missing_svgs_index..range.end.missing_svgs_index],
         );
     }
 
