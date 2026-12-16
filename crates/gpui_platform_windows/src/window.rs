@@ -2434,6 +2434,65 @@ mod tests {
     }
 
     #[test]
+    fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput, ScrollDelta};
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, RECT, WPARAM},
+            UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_MOUSEWHEEL},
+        };
+
+        let expected = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let mut client = RECT::default();
+            // SAFETY: The HWND is live on this UI thread and client is writable.
+            unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+            let scale = inner.state.scale_factor.get();
+            let page = (client.bottom - client.top) as f32 / scale;
+            let delta_x = Rc::new(Cell::new(None));
+            let delta_y = Rc::new(Cell::new(None));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let delta_x = delta_x.clone();
+                let delta_y = delta_y.clone();
+                move |event| {
+                    if let PlatformInput::Scroll(event) = event {
+                        let ScrollDelta::Pixels(delta) = event.delta else {
+                            panic!("expected pixel scroll delta, got {:?}", event.delta);
+                        };
+                        delta_x.set(Some(delta.x));
+                        delta_y.set(Some(delta.y));
+                    }
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: false,
+                    }
+                }
+            })));
+            inner
+                .system_settings
+                .mouse_wheel_settings
+                .wheel_scroll_lines
+                .set(u32::MAX);
+            let notch = |steps: i16| WPARAM((steps as u16 as usize) << 16);
+            // SAFETY: The messages carry no pointers and target this live HWND.
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(120)), Some(LPARAM(0)));
+            }
+            let up = (delta_x.take(), delta_y.take());
+            // SAFETY: Same as above.
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(-120)), Some(LPARAM(0)));
+            }
+            let down = (delta_x.take(), delta_y.take());
+            (up, down, page)
+        })?;
+        let page = px(expected.2);
+        assert_eq!(expected.0, (Some(px(0.0)), Some(page)));
+        assert_eq!(expected.1, (Some(px(0.0)), Some(-page)));
+        Ok(())
+    }
+
+    #[test]
     fn caption_capture_loss_balances_mouse_down() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput};
         use std::rc::Rc;
