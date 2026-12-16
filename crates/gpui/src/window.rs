@@ -2609,15 +2609,23 @@ impl Window {
     }
 
     fn mark_view_dirty(&mut self, view_id: EntityId) {
-        // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
-        for view_id in self
+        // Mark ancestor views as dirty along every path the view occurs on. A
+        // view can render more than once (for example, the same entity under
+        // separate cached parents), and each occurrence has its own ancestor
+        // path. Dirty state is per-path here: one occurrence's ancestors being
+        // dirty does not imply another occurrence's are, so each path is walked
+        // in full instead of stopping at an already-dirty view.
+        let occurrence_nodes = self
             .rendered_frame
             .dispatch_tree
-            .view_path_reversed(view_id)
-        {
-            if !self.dirty_views.insert(view_id) {
-                break;
+            .view_occurrence_nodes(view_id);
+        for node_id in occurrence_nodes {
+            for view_id in self
+                .rendered_frame
+                .dispatch_tree
+                .view_path_reversed_from(node_id)
+            {
+                self.dirty_views.insert(view_id);
             }
         }
     }
@@ -11758,6 +11766,117 @@ mod tests {
                 assert_eq!(window.rendered_frame.scene.quads.len(), 1);
                 assert_eq!(window.rendered_frame.window_control_hitboxes.len(), 1);
             }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn notifying_a_shared_view_refreshes_every_cached_copy(cx: &mut TestAppContext) {
+        struct SharedChild {
+            renders: usize,
+        }
+
+        impl Render for SharedChild {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0x00ff00))
+            }
+        }
+
+        struct SharedParent {
+            child: Entity<SharedChild>,
+        }
+
+        impl Render for SharedParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.child.clone())
+            }
+        }
+
+        struct IdleSibling {
+            renders: usize,
+        }
+
+        impl Render for IdleSibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(crate::rgb(0x0000ff))
+            }
+        }
+
+        struct SharedViewRoot {
+            first: Entity<SharedParent>,
+            second: Entity<SharedParent>,
+            sibling: Entity<IdleSibling>,
+        }
+
+        impl Render for SharedViewRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        self.first
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+                    .child(
+                        self.second
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+                    .child(
+                        self.sibling
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    )
+            }
+        }
+
+        let child = cx.new(|_| SharedChild { renders: 0 });
+        let sibling = cx.new(|_| IdleSibling { renders: 0 });
+        let window = cx.add_window(|_, cx| SharedViewRoot {
+            first: cx.new(|_| SharedParent {
+                child: child.clone(),
+            }),
+            second: cx.new(|_| SharedParent {
+                child: child.clone(),
+            }),
+            sibling: sibling.clone(),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(child.read(cx).renders, 2, "both copies render once");
+            assert_eq!(sibling.read(cx).renders, 1);
+        })
+        .unwrap();
+
+        // Notifying the root replays every cache without re-rendering any copy.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(child.read(cx).renders, 2, "root notify replays both caches");
+            assert_eq!(sibling.read(cx).renders, 1);
+        })
+        .unwrap();
+
+        // Notifying the shared child must refresh both copies while the
+        // unrelated sibling stays cached.
+        cx.update(|cx| child.update(cx, |_, cx| cx.notify()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                child.read(cx).renders,
+                4,
+                "notifying the shared view must refresh every copy"
+            );
+            assert_eq!(
+                sibling.read(cx).renders,
+                1,
+                "the unrelated sibling must stay cached"
+            );
         })
         .unwrap();
     }

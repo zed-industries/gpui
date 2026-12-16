@@ -74,7 +74,7 @@ pub(crate) struct DispatchTree {
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
     focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
 }
@@ -156,8 +156,10 @@ impl DispatchTree {
         for (&id, &node) in &self.focusable_node_ids {
             assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
         }
-        for (&id, &node) in &self.view_node_ids {
-            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        for (&id, nodes) in &self.view_node_ids {
+            for &node in nodes {
+                assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+            }
         }
         self.nodes
             .iter()
@@ -288,7 +290,7 @@ impl DispatchTree {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
-            self.view_node_ids.insert(view_id, node_id);
+            self.view_node_ids.entry(view_id).or_default().push(node_id);
             self.view_stack.push(view_id);
         }
     }
@@ -375,7 +377,14 @@ impl DispatchTree {
             }
 
             if let Some(view_id) = node.view_id {
-                self.view_node_ids.remove(&view_id);
+                // Only drop this occurrence; earlier occurrences of the same
+                // view still exist above the truncation point.
+                if let Some(occurrences) = self.view_node_ids.get_mut(&view_id) {
+                    occurrences.retain(|node_id| node_id.0 < index);
+                    if occurrences.is_empty() {
+                        self.view_node_ids.remove(&view_id);
+                    }
+                }
             }
         }
         self.nodes.truncate(index);
@@ -646,11 +655,34 @@ impl DispatchTree {
         focus_path
     }
 
+    /// Every dispatch node on which this view occurred in the tree.
+    pub(crate) fn view_occurrence_nodes(&self, view_id: EntityId) -> SmallVec<[DispatchNodeId; 1]> {
+        self.view_node_ids
+            .get(&view_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The view ids along the ancestor path of one occurrence of a view,
+    /// starting at that occurrence and ending at the root.
+    pub(crate) fn view_path_reversed_from(
+        &self,
+        node_id: DispatchNodeId,
+    ) -> impl Iterator<Item = EntityId> {
+        std::iter::successors(Some(self.node(node_id)), |node_id| {
+            Some(self.node(node_id.parent?))
+        })
+        .filter_map(|node| node.view_id)
+    }
+
     pub(crate) fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
+        let current_node_id = self
+            .view_node_ids
+            .get(&view_id)
+            .and_then(|occurrences| occurrences.last());
 
         std::iter::successors(
-            current_node_id.map(|node_id| self.node(node_id)),
+            current_node_id.map(|&node_id| self.node(node_id)),
             |node_id| Some(self.node(node_id.parent?)),
         )
         .filter_map(|node| node.view_id)
