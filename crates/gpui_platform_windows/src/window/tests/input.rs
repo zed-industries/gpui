@@ -1,6 +1,6 @@
 use super::{inspect_window_on, with_custom_title_bar};
 use crate::WindowsPlatform;
-use futures::{StreamExt, channel::mpsc};
+use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
     PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
@@ -135,13 +135,13 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
         None,
         async move |cx, hwnd, _| {
             let inner = platform.window_for_test(hwnd).unwrap();
-            let text = Rc::new(RefCell::new(String::new()));
+            let (send, mut commits) = mpsc::unbounded();
             inner
                 .state
                 .input_handler
                 .set(Some(PlatformInputHandler::new(
                     cx.clone(),
-                    Box::new(Commit(text.clone())),
+                    Box::new(Commit(send)),
                 )));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
@@ -152,14 +152,21 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                     Some(LPARAM(1)),
                 );
             }
-            text.take()
+            // DefWindowProcW can post WM_CHAR rather than dispatching it inline.
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(10));
+            futures::select! {
+                text = commits.next().fuse() => text,
+                _ = timeout.fuse() => None,
+            }
         },
     )?;
-    assert_eq!(text, "é");
+    assert_eq!(text.as_deref(), Some("é"));
     Ok(())
 }
 
-struct Commit(Rc<RefCell<String>>);
+struct Commit(mpsc::UnboundedSender<String>);
 
 impl InputHandler for Commit {
     fn replace_text_in_range(
@@ -169,7 +176,7 @@ impl InputHandler for Commit {
         _: &mut Window,
         _: &mut App,
     ) {
-        self.0.borrow_mut().push_str(text);
+        let _ = self.0.unbounded_send(text.into());
     }
     fn selected_text_range(
         &mut self,

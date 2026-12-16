@@ -80,11 +80,16 @@ const TEXT: &str = "GPUI\n世界 🦀";
 enum Event {
     Down(String, bool),
     Up(String),
-    Press(Point<Pixels>),
-    Drag(Point<Pixels>, bool),
-    Release(Point<Pixels>, bool),
-    Scroll(Point<Pixels>, ScrollSource, Point<f32>),
+    Press(Point<i32>),
+    Drag(Point<i32>, bool),
+    Release(Point<i32>, bool),
+    Scroll(Point<i32>, ScrollSource, Point<f32>),
     PreciseScroll,
+}
+
+// XInput reports fractional coordinates for xdotool's integer device pixels.
+fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
+    position.map(|v| (v.as_f32() * scale).round() as i32)
 }
 
 struct Probe {
@@ -111,9 +116,10 @@ impl Render for Probe {
                     .unbounded_send(Event::Up(event.keystroke.key.clone()));
             }))
             .child(drag_target(self.events.clone()))
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, _| {
+                let at = device_point(event.position, window.scale_factor());
                 let _ = this.events.unbounded_send(match event.delta {
-                    ScrollDelta::Lines(lines) => Event::Scroll(event.position, event.source, lines),
+                    ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
                     ScrollDelta::Pixels(_) => Event::PreciseScroll,
                 });
             }))
@@ -129,7 +135,8 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                 if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
                 {
                     window.capture_pointer(hitbox.id);
-                    let _ = presses.unbounded_send(Event::Press(event.position));
+                    let at = device_point(event.position, window.scale_factor());
+                    let _ = presses.unbounded_send(Event::Press(at));
                 }
             });
             let moves = events.clone();
@@ -139,7 +146,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                     && !bounds.contains(&event.position)
                 {
                     let _ = moves.unbounded_send(Event::Drag(
-                        event.position,
+                        device_point(event.position, window.scale_factor()),
                         window.captured_hitbox().is_some(),
                     ));
                 }
@@ -147,7 +154,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, _| {
                 if phase.bubble() && event.button == MouseButton::Left {
                     let _ = events.unbounded_send(Event::Release(
-                        event.position,
+                        device_point(event.position, window.scale_factor()),
                         window.captured_hitbox().is_some(),
                     ));
                 }
@@ -195,29 +202,27 @@ async fn check_pointer(
     events: &mut mpsc::UnboundedReceiver<Event>,
     cx: &mut AsyncApp,
 ) {
-    let position = point(px(64.), px(80.));
-    let end = point(px(160.), px(120.));
     let scale = handle
         .update(cx, |_, window, _| window.scale_factor())
         .unwrap();
-    let p = position.map(|v| (v.as_f32() * scale).round() as i32);
-    let q = end.map(|v| (v.as_f32() * scale).round() as i32);
+    let position = device_point(point(px(64.), px(80.)), scale);
+    let end = device_point(point(px(160.), px(120.)), scale);
     let id = x11_window(handle, cx);
     let status = Command::new("xdotool")
         .args([
             "mousemove",
             "--window",
             &id,
-            &p.x.to_string(),
-            &p.y.to_string(),
+            &position.x.to_string(),
+            &position.y.to_string(),
         ])
         .args(["mousedown", "1"])
         .args([
             "mousemove",
             "--window",
             &id,
-            &q.x.to_string(),
-            &q.y.to_string(),
+            &end.x.to_string(),
+            &end.y.to_string(),
         ])
         .args(["mouseup", "1"])
         .args(["click", "4", "click", "5", "click", "6", "click", "7"])
