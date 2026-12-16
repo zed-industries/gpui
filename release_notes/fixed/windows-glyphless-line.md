@@ -1,1 +1,1 @@
-gpui_platform_windows: Fix a panic when splitting a line of text that DirectWrite could not shape.
+gpui_platform_windows: Preserve the original text length when DirectWrite fails to shape a line.
