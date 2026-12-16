@@ -2948,8 +2948,6 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
-            CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
-            CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
             CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
             CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
@@ -2959,6 +2957,12 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
 
             // Undocumented, private class methods:
             // https://stackoverflow.com/questions/27242353/cocoa-predefined-resize-mouse-cursor
+            CursorStyle::ResizeLeftRight => {
+                msg_send![class!(NSCursor), _windowResizeEastWestCursor]
+            }
+            CursorStyle::ResizeUpDown => {
+                msg_send![class!(NSCursor), _windowResizeNorthSouthCursor]
+            }
             CursorStyle::ResizeUpLeftDownRight => {
                 msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor]
             }
@@ -4653,6 +4657,34 @@ mod tests {
             let frame = ns_rect_from_bounds(requested, screen_frame);
             assert_eq!(frame, expected_frame);
             assert_eq!(bounds_from_ns_rect(frame, screen_frame), requested);
+        }
+    }
+
+    #[test]
+    fn window_resize_cursors_differ_from_column_and_row_cursors() {
+        fn image_data(style: CursorStyle) -> Vec<u8> {
+            autoreleasepool(|_| {
+                // SAFETY: `native_cursor` returns a valid cursor. This only reads its
+                // image and never sets the cursor, so it needs no AppKit event loop.
+                unsafe {
+                    let cursor = native_cursor(style);
+                    assert!(!cursor.is_null(), "no cursor for {style:?}");
+                    let image: Retained<AnyObject> = msg_send![cursor, image];
+                    let data: Retained<objc2_foundation::NSData> =
+                        msg_send![&*image, TIFFRepresentation];
+                    data.to_vec()
+                }
+            })
+        }
+
+        for (window_resize, divider_resize) in [
+            (CursorStyle::ResizeLeftRight, CursorStyle::ResizeColumn),
+            (CursorStyle::ResizeUpDown, CursorStyle::ResizeRow),
+        ] {
+            assert!(
+                image_data(window_resize) != image_data(divider_resize),
+                "{window_resize:?} and {divider_resize:?} show the same cursor"
+            );
         }
     }
 
