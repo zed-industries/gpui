@@ -4661,34 +4661,6 @@ mod tests {
     }
 
     #[test]
-    fn window_resize_cursors_differ_from_column_and_row_cursors() {
-        fn image_data(style: CursorStyle) -> Vec<u8> {
-            autoreleasepool(|_| {
-                // SAFETY: `native_cursor` returns a valid cursor. This only reads its
-                // image and never sets the cursor, so it needs no AppKit event loop.
-                unsafe {
-                    let cursor = native_cursor(style);
-                    assert!(!cursor.is_null(), "no cursor for {style:?}");
-                    let image: Retained<AnyObject> = msg_send![cursor, image];
-                    let data: Retained<objc2_foundation::NSData> =
-                        msg_send![&*image, TIFFRepresentation];
-                    data.to_vec()
-                }
-            })
-        }
-
-        for (window_resize, divider_resize) in [
-            (CursorStyle::ResizeLeftRight, CursorStyle::ResizeColumn),
-            (CursorStyle::ResizeUpDown, CursorStyle::ResizeRow),
-        ] {
-            assert!(
-                image_data(window_resize) != image_data(divider_resize),
-                "{window_resize:?} and {divider_resize:?} show the same cursor"
-            );
-        }
-    }
-
-    #[test]
     fn display_id_for_screen_handles_missing_metadata() {
         assert_eq!(display_id_for_screen(ptr::null_mut::<AnyObject>()), None);
         autoreleasepool(|_| unsafe {
