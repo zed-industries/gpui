@@ -46,15 +46,24 @@ pub(crate) async fn open_managed_window(cx: &mut AsyncApp) -> WindowHandle<Empty
     if cfg!(target_os = "macos") {
         return handle;
     }
-    let (send, visible) = oneshot::channel();
+    wait_for_visibility(handle, gpui::WindowVisibility::Visible, cx).await;
+    handle
+}
+
+pub(crate) async fn wait_for_visibility(
+    handle: WindowHandle<EmptyView>,
+    expected: gpui::WindowVisibility,
+    cx: &mut AsyncApp,
+) {
+    let (send, changed) = oneshot::channel();
     let subscription = handle
         .update(cx, |_, window, _| {
-            if window.is_visible() {
+            if window.visibility() == expected {
                 return None;
             }
             let mut send = Some(send);
             Some(window.observe_window_visibility(move |visibility, _, _| {
-                if visibility.is_visible()
+                if visibility == expected
                     && let Some(send) = send.take()
                 {
                     let _ = send.send(());
@@ -63,7 +72,6 @@ pub(crate) async fn open_managed_window(cx: &mut AsyncApp) -> WindowHandle<Empty
         })
         .unwrap();
     if let Some(_subscription) = subscription {
-        visible.await.unwrap();
+        changed.await.unwrap();
     }
-    handle
 }

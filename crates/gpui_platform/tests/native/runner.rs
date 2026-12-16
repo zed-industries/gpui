@@ -52,6 +52,16 @@ pub(crate) fn run() {
     // events on main, including while a test awaits a native callback.
     // Closing the last window between cases must not exit the application.
     let app = crate::desktop::application(QuitMode::Explicit);
+    // Managed cases need a regular app for fullscreen and Dock minimization.
+    // Keep the policy stable while AppKit finishes transitions between cases.
+    #[cfg(target_os = "macos")]
+    let app = if managed || args.ignored || args.include_ignored {
+        app.with_windowing(gpui::WindowingRequest::Windowed(
+            gpui::GraphicalEnvironment::detect(),
+        ))
+    } else {
+        app
+    };
     app.background_executor()
         .dedicated()
         .name("native-test-runner")
@@ -61,20 +71,11 @@ pub(crate) fn run() {
         crate::desktop::check_compositor(cx);
         cx.spawn(async move |cx| {
             while let Some((case, reply)) = cases.next().await {
-                // Accessory applications can't enter native macOS fullscreen.
-                #[cfg(target_os = "macos")]
-                if case.window_manager {
-                    cx.update(|cx| cx.set_activation_policy(gpui::ActivationPolicy::Regular));
-                }
                 let result = panic::AssertUnwindSafe((case.run)(cx)).catch_unwind().await;
                 for handle in cx.update(|cx| cx.windows()) {
                     // A panic inside WindowHandle::update can leave the window
                     // unavailable. Don't mask the original assertion failure.
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
-                }
-                #[cfg(target_os = "macos")]
-                if case.window_manager {
-                    cx.update(|cx| cx.set_activation_policy(gpui::ActivationPolicy::Accessory));
                 }
                 let _ = reply.send(result);
             }
