@@ -44,3 +44,38 @@ pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, 
         })
         .unwrap();
 }
+
+pub(super) async fn scroll(
+    handle: WindowHandle<Probe>,
+    position: Point<Pixels>,
+    direction: super::Wheel,
+    cx: &mut AsyncApp,
+) {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
+    let (message, delta) = match direction {
+        super::Wheel::Up => (WM_MOUSEWHEEL, 120i16),
+        super::Wheel::Down => (WM_MOUSEWHEEL, -120),
+        super::Wheel::Left => (WM_MOUSEHWHEEL, -120),
+        super::Wheel::Right => (WM_MOUSEHWHEEL, 120),
+    };
+    handle
+        .update(cx, |_, window, _| {
+            let hwnd = hwnd(window);
+            let p = super::device_point(position, window.scale_factor());
+            let mut screen = POINT { x: p.x, y: p.y };
+            // SAFETY: The test HWND is live, the point is writable, and the wheel
+            // message carries signed screen coordinates by value.
+            unsafe {
+                ClientToScreen(hwnd, &mut screen).ok().unwrap();
+                let coords = LPARAM(((screen.x & 0xffff) | (screen.y << 16)) as isize);
+                PostMessageW(
+                    Some(hwnd),
+                    message,
+                    WPARAM((delta as u16 as usize) << 16),
+                    coords,
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+}

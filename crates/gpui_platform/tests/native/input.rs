@@ -2,8 +2,8 @@
 use crate::{desktop::window_options, test, window::wait_for_wayland_presentation};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, FocusHandle, MouseButton, Pixels, Point, Window, WindowHandle, WindowOptions,
-    div, point, prelude::*, px,
+    App, AsyncApp, FocusHandle, MouseButton, Pixels, Point, ScrollDelta, ScrollSource, Window,
+    WindowHandle, WindowOptions, div, point, prelude::*, px,
 };
 use libtest_mimic::Completion;
 
@@ -13,6 +13,8 @@ enum Event {
     KeyUp(String),
     MouseDown(Point<Pixels>),
     MouseUp(Point<Pixels>),
+    Wheel(Point<Pixels>, ScrollSource, Point<f32>),
+    PreciseScroll,
 }
 
 struct Probe {
@@ -26,6 +28,13 @@ impl Render for Probe {
         div()
             .size_full()
             .track_focus(&self.focus)
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
+                let event = match event.delta {
+                    ScrollDelta::Lines(delta) => Event::Wheel(event.position, event.source, delta),
+                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                };
+                let _ = this.events.unbounded_send(event);
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if let Some(on_press) = this.on_press.take() {
                     on_press(cx);
@@ -104,8 +113,7 @@ async fn native_key_press_reaches_the_focused_view(cx: &mut AsyncApp) -> Complet
 
 #[test]
 async fn native_click_preserves_window_coordinates(cx: &mut AsyncApp) -> Completion {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if !crate::runner::isolated_display(cx) || cx.update(|cx| cx.compositor_name()) != "X11" {
+    if !pointer_available(cx) {
         return Completion::ignored_with("requires the isolated Xvfb pointer");
     }
     let (handle, mut events) = probe(cx).await;
@@ -124,6 +132,56 @@ async fn native_click_preserves_window_coordinates(cx: &mut AsyncApp) -> Complet
         assert_eq!(
             device_point(position_received, scale),
             device_point(position, scale)
+        );
+    }
+    Completion::Completed
+}
+
+fn pointer_available(cx: &AsyncApp) -> bool {
+    cfg_select! {
+        any(target_os = "linux", target_os = "freebsd") => {
+            crate::runner::isolated_display(cx) && cx.update(|cx| cx.compositor_name()) == "X11"
+        }
+        _ => { let _ = cx; true }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Wheel {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[test]
+async fn wheel_preserves_axis_direction_and_position(cx: &mut AsyncApp) -> Completion {
+    if !pointer_available(cx) {
+        return Completion::ignored_with("requires the isolated Xvfb pointer");
+    }
+    let (handle, mut events) = probe(cx).await;
+    let position = point(px(64.), px(80.));
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    for direction in [Wheel::Up, Wheel::Down, Wheel::Left, Wheel::Right] {
+        driver::scroll(handle, position, direction, cx).await;
+        let event = events.next().await.unwrap();
+        let Event::Wheel(at, ScrollSource::Pointer, delta) = event else {
+            panic!("expected a discrete pointer wheel event, got {event:?}");
+        };
+        assert_eq!(device_point(at, scale), device_point(position, scale));
+        // The number of lines per notch comes from the user's system settings.
+        let expected = match direction {
+            Wheel::Up => point(0., 1.),
+            Wheel::Down => point(0., -1.),
+            Wheel::Left => point(1., 0.),
+            Wheel::Right => point(-1., 0.),
+        };
+        assert_eq!(
+            delta.map(|v| if v == 0. { 0. } else { v.signum() }),
+            expected,
+            "{direction:?}: {delta:?}"
         );
     }
     Completion::Completed

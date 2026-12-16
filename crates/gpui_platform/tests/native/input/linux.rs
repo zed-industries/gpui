@@ -59,6 +59,30 @@ pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
 }
 
 pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, cx: &mut AsyncApp) {
+    click_button(handle, position, "1", cx).await;
+}
+
+pub(super) async fn scroll(
+    handle: WindowHandle<Probe>,
+    position: Point<Pixels>,
+    direction: super::Wheel,
+    cx: &mut AsyncApp,
+) {
+    let button = match direction {
+        super::Wheel::Up => "4",
+        super::Wheel::Down => "5",
+        super::Wheel::Left => "6",
+        super::Wheel::Right => "7",
+    };
+    click_button(handle, position, button, cx).await;
+}
+
+async fn click_button(
+    handle: WindowHandle<Probe>,
+    position: Point<Pixels>,
+    button: &str,
+    cx: &mut AsyncApp,
+) {
     assert!(crate::runner::isolated_display(cx));
     let p = handle
         .update(cx, |_, window, _| {
@@ -73,7 +97,7 @@ pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, 
             &p.x.to_string(),
             &p.y.to_string(),
             "click",
-            "1",
+            button,
         ])
         .status()
         .await

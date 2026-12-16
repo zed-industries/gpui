@@ -43,3 +43,32 @@ pub(super) async fn click(handle: WindowHandle<Probe>, position: Point<Pixels>, 
         }
     }
 }
+
+pub(super) async fn scroll(
+    handle: WindowHandle<Probe>,
+    position: Point<Pixels>,
+    direction: super::Wheel,
+    cx: &mut AsyncApp,
+) {
+    use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let (vertical, horizontal) = match direction {
+        super::Wheel::Up => (1, 0),
+        super::Wheel::Down => (-1, 0),
+        super::Wheel::Left => (0, 1),
+        super::Wheel::Right => (0, -1),
+    };
+    let event =
+        CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 2, vertical, horizontal, 0)
+            .unwrap();
+    // An NSEvent made from a CGEvent has no window. Its locationInWindow is
+    // in AppKit screen coordinates; Quartz instead measures from the top.
+    let screen = objc2_app_kit::NSScreen::screens(objc2::MainThreadMarker::new().unwrap())
+        .firstObject()
+        .unwrap();
+    let y = screen.frame().size.height - view.bounds().size.height + f64::from(position.y.as_f32());
+    CGEvent::set_location(Some(&event), NSPoint::new(position.x.as_f32().into(), y));
+    view.scrollWheel(&NSEvent::eventWithCGEvent(&event).unwrap());
+}
