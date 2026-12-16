@@ -109,16 +109,9 @@ jobs:
 
   windows:
     if: inputs.windows
-    name: Windows window (debug=${{ matrix.debug }})
+    name: Windows window
     runs-on: windows-2022
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        debug: ['limited', '0']
-    env:
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.debug }}
-      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: ${{ matrix.debug }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
@@ -127,14 +120,7 @@ jobs:
         with: *cache
       - name: Build the window smoke example with MSVC
         shell: pwsh
-        run: cargo build --timings --locked -p gpui_platform --no-default-features --example platform_smoke
-      - if: env.RUSTC_WRAPPER != ''
-        run: sccache --show-stats
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: windows-smoke-${{ matrix.debug }}-${{ github.run_attempt }}
-          path: target/cargo-timings/cargo-timing.html
-          retention-days: 7
+        run: cargo build --locked -p gpui_platform --no-default-features --example platform_smoke
       - name: Open and close a window in the runner's desktop session
         timeout-minutes: 2
         shell: pwsh
