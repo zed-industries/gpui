@@ -8,6 +8,7 @@ use gpui::{
 use libtest_mimic::Completion;
 
 mod capture;
+mod ime;
 
 #[derive(Debug, PartialEq)]
 enum Event {

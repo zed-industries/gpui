@@ -17,13 +17,29 @@ fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut Async
 }
 
 pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    press_keys(handle, &["F8"], cx).await;
+}
+
+pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    cx: &mut AsyncApp,
+) {
+    press_keys(handle, &["dead_acute", "e"], cx).await;
+}
+
+async fn press_keys<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    keys: &[&str],
+    cx: &mut AsyncApp,
+) {
     assert!(crate::runner::isolated_display(cx));
     let status = if cx.update(|cx| cx.compositor_name() == "Wayland") {
         // A headless seat can have no keyboard until wtype creates one. Its
         // stdin command blocks after uploading the keymap. Close the pipe to
-        // allow F8 only once the compositor has focused our window.
+        // send keys only once the compositor has focused our window.
         let mut keyboard = Command::new("wtype")
-            .args(["-", "-k", "F8"])
+            .arg("-")
+            .args(keys.iter().flat_map(|key| ["-k", *key]))
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -51,7 +67,8 @@ pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
         keyboard.status().await
     } else {
         Command::new("xdotool")
-            .args(["windowfocus", &x11_window(handle, cx), "key", "F8"])
+            .args(["windowfocus", &x11_window(handle, cx), "key"])
+            .args(keys)
             .status()
             .await
     };

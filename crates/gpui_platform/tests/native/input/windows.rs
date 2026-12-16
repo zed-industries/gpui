@@ -14,6 +14,27 @@ fn hwnd(window: &Window) -> HWND {
     HWND(raw.hwnd.get() as _)
 }
 
+pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    cx: &mut AsyncApp,
+) {
+    handle
+        .update(cx, |_, window, _| {
+            // DefWindowProcW translates WM_IME_CHAR to WM_CHAR on the Unicode HWND.
+            // SAFETY: The live test window receives a single UTF-16 unit by value.
+            unsafe {
+                PostMessageW(
+                    Some(hwnd(window)),
+                    WM_IME_CHAR,
+                    WPARAM('é' as usize),
+                    LPARAM(1),
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+}
+
 pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| {

@@ -41,12 +41,14 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 if [[ "$1" == x11 ]]; then
-    # Share one server across both binaries. -displayfd reports the display once it is ready.
-    coproc { exec Xvfb -displayfd 1 -screen 0 1024x768x24 -nolisten tcp; }
+    # Keep the compose test's keymap when the last client disconnects.
+    coproc { exec Xvfb -displayfd 1 -screen 0 1024x768x24 -nolisten tcp -noreset; }
     compositor_pid=$COPROC_PID
     read -r -t 15 display <&"${COPROC[0]}"
     export DISPLAY=":$display"
     export GPUI_TEST_ISOLATED_DISPLAY="$DISPLAY"
+    # Give dead_acute a stable keycode before GPUI loads the XKB keymap.
+    setxkbmap -layout us -variant intl
     # Keep exercising unmanaged X11 before testing EWMH requests.
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests

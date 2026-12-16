@@ -4,6 +4,26 @@ use gpui::{AsyncApp, Pixels, Point, WindowHandle};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSPoint, NSString};
 
+pub(super) async fn compose_acute_e<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    cx: &mut AsyncApp,
+) {
+    use objc2::msg_send;
+    use objc2_foundation::{NSNotFound, NSRange};
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let current = NSRange::new(NSNotFound as usize, 0);
+    let accent = NSString::from_str("´");
+    let composed = NSString::from_str("é");
+    // SAFETY: GPUI's retained NSView implements these NSTextInputClient methods.
+    // Both NSStrings live for the duration of the synchronous messages.
+    unsafe {
+        let _: () = msg_send![&*view, setMarkedText: &*accent, selectedRange: NSRange::new(1, 0), replacementRange: current];
+        let _: () = msg_send![&*view, insertText: &*composed, replacementRange: current];
+    }
+}
+
 pub(super) async fn press_f8(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     // AppKit calls back into GPUI synchronously. Release the app borrow first.
     let view = handle

@@ -97,7 +97,8 @@ during the test, and some formats cannot be copied back.
 Use the [native input tests](./crates/gpui_platform/tests/native/input.rs)
 to exercise event translation before GPUI dispatch. AppKit events and Win32
 messages target only the test window. Run Linux input tests through the
-window script, never against a personal display. Xvfb uses `xdotool` and
+window script, never against a personal display. Xvfb uses `setxkbmap` to
+provide a dead key for composition, `xdotool` for input and
 `xclip`; Sway uses `wtype` and `wl-paste`. Both verify that a second client
 can paste the text GPUI copies in response to a key press.
 
