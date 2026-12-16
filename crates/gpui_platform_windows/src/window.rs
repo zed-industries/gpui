@@ -3091,6 +3091,30 @@ mod tests {
     }
 
     #[test]
+    fn bounds_that_overlap_a_single_display_are_accepted_for_it() -> anyhow::Result<()> {
+        use super::WindowsDisplay;
+        use gpui::{Bounds, point, px, size};
+
+        if WindowsDisplay::displays().len() != 1 {
+            return Ok(());
+        }
+        let Some(display) = WindowsDisplay::primary_monitor() else {
+            return Ok(());
+        };
+        let physical = display.physical_bounds();
+        let scale = display.scale_factor();
+        let bounds = Bounds::new(
+            point(
+                px(physical.left().0 as f32 / scale - 150.0),
+                px(physical.top().0 as f32 / scale + 10.0),
+            ),
+            size(px(200.0), px(50.0)),
+        );
+        assert!(display.check_given_bounds(bounds));
+        Ok(())
+    }
+
+    #[test]
     fn settings_change_in_fullscreen_preserves_native_restore_frame() -> anyhow::Result<()> {
         use gpui::{TitlebarOptions, WindowBounds};
         use windows::Win32::UI::WindowsAndMessaging::{
