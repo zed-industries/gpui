@@ -362,12 +362,7 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
-        let candidates: SmallVec<[FontId; 4]> = candidates
-            .iter()
-            .copied()
-            .filter(|&font_id| state.can_be_primary(font_id))
-            .collect();
-        let ix = find_best_match(font, &candidates, &state)?;
+        let ix = find_best_match(font, candidates, &state)?;
         let font_id = candidates[ix];
 
         state.instance_for_weight(font_id, key, font.weight)
@@ -474,22 +469,6 @@ impl PlatformTextSystem for CosmicTextSystem {
 }
 
 impl CosmicTextSystemState {
-    /// Whether a face can be a primary font. The editor measures layout with the width of 'm'
-    /// and would panic without it. Faces without one, such as Arabic, Devanagari and emoji
-    /// fonts, still serve as fallback fonts.
-    fn can_be_primary(&self, font_id: FontId) -> bool {
-        // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
-        let allowed_bad_font_names = [
-            "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
-            "Segoe Fluent Icons",
-        ];
-        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
-        charmap.and_then(|charmap| charmap.map(font, 'm')).is_some()
-            || self.font_system.db().face(font.id()).is_some_and(|face| {
-                allowed_bad_font_names.contains(&face.post_script_name.as_str())
-            })
-    }
-
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
     }
