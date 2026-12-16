@@ -2381,7 +2381,6 @@ fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
-// ShapedLine cursors split the original UTF-8 text even when no glyphs were produced.
 fn glyphless_layout(text: &str, font_size: Pixels) -> LineLayout {
     LineLayout {
         font_size,
