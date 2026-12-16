@@ -3379,8 +3379,9 @@ fn paint_icons(
     use std::sync::{Arc, OnceLock};
     static IMAGE: OnceLock<Arc<crate::RenderImage>> = OnceLock::new();
     let image = IMAGE.get_or_init(|| {
-        let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([120, 88, 220, 255]));
-        Arc::new(crate::RenderImage::new([image::Frame::new(pixels)]))
+        let pixels = [220, 88, 120, 255].repeat(8 * 8);
+        let frame = crate::ImageFrame::from_bgra(8, 8, pixels, std::time::Duration::ZERO).unwrap();
+        Arc::new(crate::RenderImage::from_frames([frame]))
     });
     let bounds = Bounds::new(origin, size(px(12.), px(12.)));
     window.paint_layer(|window| {
