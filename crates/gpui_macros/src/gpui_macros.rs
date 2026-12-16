@@ -20,10 +20,12 @@ use syn::{DeriveInput, Ident};
 
 /// Registers a synchronous or async test with gpui_platform's native runner.
 /// The test may take a single `&mut AsyncApp` argument.
+/// `#[test(window_manager)]` opts into tests that manipulate the desktop.
 #[doc(hidden)]
 #[proc_macro_attribute]
 pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
-    syn::parse_macro_input!(args as syn::parse::Nothing);
+    syn::custom_keyword!(window_manager);
+    let managed = syn::parse_macro_input!(args as Option<window_manager>).is_some();
     let function = syn::parse_macro_input!(input as syn::ItemFn);
     let name = &function.sig.ident;
     let context = (!function.sig.inputs.is_empty()).then(|| quote!(cx));
@@ -33,6 +35,7 @@ pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
         inventory::submit! {
             crate::NativeTest {
                 name: concat!(module_path!(), "::", stringify!(#name)),
+                window_manager: #managed,
                 run: |cx| Box::pin(async move { #name(#context)#wait }),
             }
         }

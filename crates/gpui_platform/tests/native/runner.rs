@@ -6,6 +6,7 @@ use libtest_mimic::{Arguments, Trial};
 
 pub(crate) struct NativeTest {
     pub name: &'static str,
+    pub window_manager: bool,
     pub run: fn(&mut AsyncApp) -> LocalBoxFuture<'_, ()>,
 }
 
@@ -15,6 +16,7 @@ pub(crate) fn run() {
     let mut args = Arguments::from_args();
     args.test_threads = Some(1);
     let ignore = crate::desktop::skip_without_display();
+    let managed = std::env::var("GPUI_TEST_WINDOW_MANAGER").as_deref() == Ok("1");
     let (send, mut cases) = unbounded();
     let trials = inventory::iter::<NativeTest>
         .into_iter()
@@ -33,7 +35,7 @@ pub(crate) fn run() {
                     }
                 }
             })
-            .with_ignored_flag(ignore)
+            .with_ignored_flag(ignore || (case.window_manager && !managed))
         })
         .collect::<Vec<_>>();
 
