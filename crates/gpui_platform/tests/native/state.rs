@@ -1,6 +1,7 @@
 use crate::{
     test,
     transition::{change_bounds, open_managed_window, wait_for_visibility},
+    window::wait_for_wayland_presentation,
 };
 use futures::channel::oneshot;
 use gpui::{AsyncApp, Bounds, EmptyView, Pixels, WindowBounds, WindowHandle, WindowVisibility};
@@ -24,12 +25,14 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
                 crate::macos::change_and_wait(handle, name, |window| window.toggle_fullscreen(), cx).await;
             }
             _ => {
+                let before = handle.update(cx, |_, window, _| window.bounds()).unwrap();
                 change_bounds(
                     handle,
                     |window| window.toggle_fullscreen(),
                     move |window| {
-                        let resized = window.bounds().size != initial.size;
-                        (window.is_fullscreen() == entering && resized == entering).then_some(())
+                        let frame = window.bounds();
+                        eprintln!("fullscreen request {entering}: fullscreen={}, frame={frame:?}, before={before:?}", window.is_fullscreen());
+                        (window.is_fullscreen() == entering && frame.size != before.size).then_some(())
                     },
                     cx,
                 ).await;
@@ -47,6 +50,9 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
         assert_eq!(fullscreen, entering);
         if entering {
             assert_ne!(frame.size, initial.size);
+            // A Wayland configure precedes presentation. Let the compositor
+            // receive the fullscreen buffer before reversing the transition.
+            wait_for_wayland_presentation(handle, cx).await;
             // X11 reports current geometry, not the WM's private restore frame.
             if cx.update(|cx| cx.compositor_name() != "X11") {
                 let WindowBounds::Fullscreen(restore) = saved else {
@@ -66,7 +72,9 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             );
         } else {
             assert_eq!(frame.size, initial.size);
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            // AppKit can reposition the restored window against the menu bar.
+            // Its saved origin was checked before leaving fullscreen.
+            #[cfg(target_os = "windows")]
             assert_eq!(frame.origin, initial.origin);
             assert_eq!(saved, WindowBounds::Windowed(frame));
         }
@@ -133,7 +141,7 @@ async fn minimize(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) {
 }
 
 async fn minimize_and_reactivate(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) {
-    let initial = handle
+    let (initial, was_maximized) = handle
         .update(cx, |_, window, _| (window.bounds(), window.is_maximized()))
         .unwrap();
     minimize(handle, cx).await;
@@ -152,12 +160,25 @@ async fn minimize_and_reactivate(handle: WindowHandle<EmptyView>, cx: &mut Async
     let (send, frame) = oneshot::channel();
     handle
         .update(cx, |_, window, _| {
-            window.on_next_frame(move |window, _| {
-                let _ = send.send((window.bounds(), window.is_maximized()));
+            window.on_next_frame(move |window, cx| {
+                let _ = send.send((
+                    window.bounds(),
+                    window.is_maximized(),
+                    window.display(cx).map(|d| d.visible_bounds()),
+                ));
             });
         })
         .unwrap();
-    assert_eq!(frame.await.unwrap(), initial);
+    let (restored, maximized, work_area) = frame.await.unwrap();
+    assert_eq!(restored, initial);
+    // macOS derives is_maximized from the current visible screen size. The
+    // Dock can change that size when adding/removing a minimized window.
+    let expected = if cfg!(target_os = "macos") {
+        restored.size == work_area.expect("restored window has a display").size
+    } else {
+        was_maximized
+    };
+    assert_eq!(maximized, expected);
 }
 
 #[test(window_manager)]
