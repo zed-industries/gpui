@@ -196,8 +196,15 @@ async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut Asyn
 }
 
 async fn minimize_and_restore(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) {
-    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
+    let (initial, was_maximized) = handle
+        .update(cx, |_, window, _| (window.bounds(), window.is_maximized()))
+        .unwrap();
     minimize(handle, cx).await;
+    let minimized_work_area = handle
+        .update(cx, |_, window, cx| {
+            window.display(cx).map(|display| display.visible_bounds())
+        })
+        .unwrap();
     // SAFETY: This notification is available on every supported macOS.
     let name = unsafe { objc2_app_kit::NSWindowDidDeminiaturizeNotification };
     change_and_wait(handle, name, |window| window.activate_window(), cx).await;
@@ -216,9 +223,18 @@ async fn minimize_and_restore(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp
         })
         .unwrap();
     let (bounds, visibility, maximized, work_area) = frame.await.unwrap();
-    assert_eq!(bounds, initial);
+    // The Dock can resize as it adds and removes the minimized window.
+    // AppKit may fit a zoomed frame to either work area during restore.
+    if was_maximized {
+        assert!(
+            [Some(initial), minimized_work_area, Some(work_area)].contains(&Some(bounds)),
+            "restored {bounds:?}, expected {initial:?} or a work area: \
+             minimized={minimized_work_area:?}, restored={work_area:?}"
+        );
+    } else {
+        assert_eq!(bounds, initial);
+    }
     assert_eq!(visibility, WindowVisibility::Visible);
-    // The Dock can change the work area during minimization.
     assert_eq!(maximized, bounds.size == work_area.size);
 }
 
