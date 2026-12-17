@@ -5747,7 +5747,13 @@ impl Window {
         }
 
         let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        // A raster image painted much smaller than its source is shrunk to about that size.
+        let scale_factor = self.scale_factor();
+        let painted_size = image_bounds
+            .size
+            .map(|pixels| pixels.as_f32() * scale_factor);
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size, painted_size)?
+        else {
             return Ok(());
         };
 

@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+mod downscale;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;
@@ -19,6 +20,7 @@ mod image_cache;
 mod image_loader;
 mod image_source;
 
+pub(crate) use downscale::{downscale_bgra, image_atlas_size};
 pub use image::Image;
 pub use image_cache::{
     AnyImageCache, ImageCache, ImageCacheItem, ImageCacheProvider, RetainAllImageCache,

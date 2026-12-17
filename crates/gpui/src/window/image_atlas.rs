@@ -13,6 +13,7 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 pub(super) enum ImageTileKey {
     Frame(RenderImageParams),
     Svg(SvgRasterKey),
+    Downscaled(DownscaledFrameKey),
 }
 
 impl ImageTileKey {
@@ -21,6 +22,7 @@ impl ImageTileKey {
         match self {
             Self::Frame(params) => (params.image_id, params.frame_index),
             Self::Svg(key) => (key.image_id, 0),
+            Self::Downscaled(key) => (key.image_id, key.frame_index),
         }
     }
 
@@ -28,6 +30,7 @@ impl ImageTileKey {
         match self {
             Self::Frame(params) => params.image_id,
             Self::Svg(key) => key.image_id,
+            Self::Downscaled(key) => key.image_id,
         }
     }
 }
@@ -36,6 +39,16 @@ impl ImageTileKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SvgRasterKey {
     image_id: ImageId,
+    size: Size<DevicePixels>,
+}
+
+/// A frame of a raster image shrunk on the CPU because it is painted much smaller than its
+/// source. The renderers sample images with one bilinear tap and no mip levels, so the full-size
+/// frame would alias.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DownscaledFrameKey {
+    image_id: ImageId,
+    frame_index: usize,
     size: Size<DevicePixels>,
 }
 
@@ -111,12 +124,13 @@ impl WindowImageAtlasCache {
         });
     }
 
-    fn svg_tile(
+    /// The tile stored for an SVG raster or a downscaled frame, whose atlas keys have IDs of their
+    /// own.
+    fn resident_tile(
         &mut self,
-        key: SvgRasterKey,
+        key: ImageTileKey,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
-        let key = ImageTileKey::Svg(key);
         let params = self.resident_tiles.get(&key)?.params;
         let tile = sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || Ok(None))
@@ -150,19 +164,22 @@ impl WindowImageAtlasCache {
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
-        if data.svg.is_some() {
-            self.resident_tiles.retain(|key, tile| {
-                if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
-                    return true;
-                }
-                if rendered_painted.contains(key) || next_painted.contains(key) {
-                    tile.drop_requested = true;
-                    return true;
-                }
-                sprite_atlas.remove(&AtlasKey::from(tile.params));
-                false
-            });
-        }
+        // SVG rasters and downscaled frames can be stored at several sizes.
+        self.resident_tiles.retain(|key, tile| {
+            let sized = match key {
+                ImageTileKey::Frame(_) => false,
+                ImageTileKey::Svg(_) | ImageTileKey::Downscaled(_) => key.image_id() == data.id,
+            };
+            if !sized {
+                return true;
+            }
+            if rendered_painted.contains(key) || next_painted.contains(key) {
+                tile.drop_requested = true;
+                return true;
+            }
+            sprite_atlas.remove(&AtlasKey::from(tile.params));
+            false
+        });
         self.prune_dead_live_images();
     }
 
@@ -295,8 +312,11 @@ impl Window {
         image: &Arc<RenderImage>,
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
+        painted_size: Size<f32>,
     ) -> Result<Option<AtlasTile>> {
-        let raster = svg_size.and_then(|size| self.svg_raster(image, size));
+        let raster = svg_size
+            .and_then(|size| self.svg_raster(image, size))
+            .or_else(|| self.downscaled_frame(image, frame_index, painted_size));
         let (key, params, tile) = match raster {
             Some(raster) => raster,
             None => {
@@ -327,6 +347,42 @@ impl Window {
         Ok(Some(tile))
     }
 
+    /// `image`'s frame shrunk to about `painted_size` device pixels, or `None` if it isn't painted
+    /// much smaller than its source.
+    fn downscaled_frame(
+        &mut self,
+        image: &Arc<RenderImage>,
+        frame_index: usize,
+        painted_size: Size<f32>,
+    ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
+        let source_size = image.size(frame_index);
+        let size = crate::assets::image_atlas_size(source_size, painted_size);
+        if size == source_size {
+            return None;
+        }
+        let key = ImageTileKey::Downscaled(DownscaledFrameKey {
+            image_id: image.id,
+            frame_index,
+            size,
+        });
+        let sprite_atlas = self.sprite_atlas.as_ref();
+        if let Some(tile) = self.image_atlas_cache.resident_tile(key, sprite_atlas) {
+            return Some(tile);
+        }
+        let bytes = crate::assets::downscale_bgra(image.as_bytes(frame_index)?, source_size, size);
+        let params = RenderImageParams {
+            image_id: ImageId::next(),
+            frame_index: 0,
+        };
+        let tile = sprite_atlas
+            .get_or_insert_with(AtlasKey::from(params), &mut || {
+                Ok(Some((size, Cow::Borrowed(&bytes))))
+            })
+            .log_err()
+            .flatten()?;
+        Some((key, params, tile))
+    }
+
     fn svg_raster(
         &mut self,
         image: &Arc<RenderImage>,
@@ -338,7 +394,7 @@ impl Window {
             image_id: image.id,
             size: ParsedSvg::paint_raster_size(size, sprite_atlas.max_texture_dimension()),
         };
-        if let Some(raster) = cache.svg_tile(key, sprite_atlas) {
+        if let Some(raster) = cache.resident_tile(ImageTileKey::Svg(key), sprite_atlas) {
             return Some(raster);
         }
         let svg = image.svg.as_ref()?;
@@ -400,6 +456,15 @@ impl Window {
                 .iter()
                 .any(|(key, tile)| {
                     matches!(key, ImageTileKey::Svg(key) if key.image_id == image_id)
+                        && contains(tile.params)
+                })
+            || self
+                .image_atlas_cache
+                .resident_tiles
+                .iter()
+                .any(|(key, tile)| {
+                    matches!(key, ImageTileKey::Downscaled(key)
+                        if key.image_id == image_id && key.frame_index == frame_index)
                         && contains(tile.params)
                 })
     }
@@ -651,6 +716,49 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert!(!window.has_image_atlas_entry(&image));
+        });
+    }
+
+    #[gpui::test]
+    fn test_images_painted_much_smaller_are_stored_at_about_that_size(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 1024, 1024);
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Default::default(),
+            cached_child: None,
+        });
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let painted = 64. * window.scale_factor();
+            let stored = window
+                .image_atlas_cache
+                .resident_tiles
+                .keys()
+                .map(|key| match key {
+                    super::ImageTileKey::Downscaled(key) => Some(key.size),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [Some(stored)] = stored[..] else {
+                panic!("expected one downscaled tile, got {stored:?}");
+            };
+            assert!(
+                stored.width.0 as f32 >= painted && (stored.width.0 as f32) < painted * 1.2 + 1.,
+                "a 1024 px image painted at {painted} px is stored at {stored:?}"
+            );
+            assert!(window.has_image_atlas_entry(&image));
+            window.drop_image(image.clone()).unwrap();
+        });
+
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&image));
+            assert!(window.image_atlas_cache.resident_tiles.is_empty());
         });
     }
 
