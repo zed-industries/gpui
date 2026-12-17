@@ -46,8 +46,36 @@ struct Mailbox {
     completed: Condvar,
 }
 
+/// Owns the only transition out of `Acquiring`. An early return or Rust
+/// unwind publishes failure and wakes any waiting transaction.
+struct Acquisition {
+    mailbox: Arc<Mailbox>,
+    layer: Layer,
+    result: Option<AcquiredDrawable>,
+}
+
+impl Acquisition {
+    fn run(mut self) {
+        self.result = self.layer.0.nextDrawable().map(AcquiredDrawable);
+    }
+}
+
+impl Drop for Acquisition {
+    fn drop(&mut self) {
+        let mut slot = self.mailbox.request.lock();
+        let request = slot.as_mut().expect("in-flight request");
+        if matches!(request.phase, Phase::Acquiring { discard: true }) {
+            *slot = None;
+        } else {
+            request.phase = Phase::Complete(self.result.take());
+        }
+        drop(slot);
+        self.mailbox.completed.notify_one();
+    }
+}
+
 impl Mailbox {
-    fn begin(&self) -> Option<Layer> {
+    fn begin(self: &Arc<Self>) -> Option<Acquisition> {
         let mut slot = self.request.lock();
         let phase = &mut slot.as_mut()?.phase;
         // A transaction can cancel queued work before the worker runs.
@@ -58,19 +86,11 @@ impl Mailbox {
         else {
             unreachable!()
         };
-        Some(layer)
-    }
-
-    fn complete(&self, drawable: Option<Drawable>) {
-        let mut slot = self.request.lock();
-        let request = slot.as_mut().expect("in-flight request");
-        if matches!(request.phase, Phase::Acquiring { discard: true }) {
-            *slot = None;
-        } else {
-            request.phase = Phase::Complete(drawable.map(AcquiredDrawable));
-        }
-        drop(slot);
-        self.completed.notify_one();
+        Some(Acquisition {
+            mailbox: self.clone(),
+            layer,
+            result: None,
+        })
     }
 }
 
@@ -120,9 +140,12 @@ impl DrawableRequest {
         let mailbox = self.mailbox.clone();
         worker
             .spawn(async move {
-                if let Some(Layer(layer)) = mailbox.begin() {
-                    mailbox.complete(autoreleasepool(|_| layer.nextDrawable()));
-                }
+                // Include the release of the layer and any unwanted drawable.
+                autoreleasepool(move |_| {
+                    if let Some(acquisition) = mailbox.begin() {
+                        acquisition.run();
+                    }
+                });
             })
             .detach();
     }
@@ -203,8 +226,11 @@ impl DrawableRequest {
                     Acquired::Synchronous
                 }
             }
-            Phase::Complete(None) if !synchronous => Acquired::Failed,
-            Phase::Queued(_) | Phase::Complete(None) => Acquired::Synchronous,
+            // Metal already attempted this frame. Don't pay a second timeout
+            // during a transaction or keep retrying a static scene every tick.
+            // The last image remains visible until the next invalidation.
+            Phase::Complete(None) => Acquired::Failed,
+            Phase::Queued(_) => Acquired::Synchronous,
             Phase::Acquiring { .. } => unreachable!("acquisition still in progress"),
         }
     }
@@ -252,8 +278,7 @@ mod tests {
 
         // Stand in for Metal returning nil. Report it once, then recover.
         prefetch();
-        request.mailbox.begin().unwrap();
-        request.mailbox.complete(None);
+        drop(request.mailbox.begin().unwrap());
         assert!(matches!(draw(&renderer), Acquired::Failed));
         assert!(matches!(draw(&renderer), Acquired::Pending));
         cx.run_until_parked();
@@ -262,14 +287,25 @@ mod tests {
         // Occlusion while inside Metal must discard the late result and
         // prevent a second acquisition until the first one returns.
         prefetch();
-        let Layer(acquiring) = request.mailbox.begin().unwrap();
+        let acquiring = request.mailbox.begin().unwrap();
         request.discard();
         prefetch();
         cx.run_until_parked();
-        request.mailbox.complete(acquiring.nextDrawable());
+        autoreleasepool(move |_| acquiring.run());
         assert!(request.mailbox.request.lock().is_none());
 
         renderer.set_presents_with_transaction(true);
+        // Dropping an unfinished acquisition must publish failure, even for
+        // a transaction. Check before drawing so a missing guard fails rather
+        // than leaving the test waiting forever.
+        prefetch();
+        drop(request.mailbox.begin().unwrap());
+        assert!(matches!(
+            request.mailbox.request.lock().as_ref().map(|r| &r.phase),
+            Some(Phase::Complete(None))
+        ));
+        assert!(matches!(draw(&renderer), Acquired::Failed));
+
         prefetch();
         cx.run_until_parked();
         check_drawable(&renderer, 96);
@@ -282,28 +318,38 @@ mod tests {
         cx.run_until_parked();
         assert!(request.mailbox.request.lock().is_none());
 
-        // AppKit stops the display link before a transaction. Complete on a
-        // real dedicated session only after the transaction reclaims the call.
-        prefetch();
-        let acquiring = request.mailbox.begin().unwrap();
-        request.discard();
-        let mailbox = request.mailbox.clone();
+        // AppKit stops the link before a transaction. Finish only after the
+        // transaction reclaims the call. Both outcomes must wake the waiter.
         let real =
             gpui::ForegroundExecutor::new(Arc::new(gpui_platform_apple::AppleDispatcher::new()))
                 .background_executor();
-        real.dedicated()
-            .name("test-drawable")
-            .spawn(move |_| async move {
-                while matches!(
-                    mailbox.request.lock().as_ref().map(|r| &r.phase),
-                    Some(Phase::Acquiring { discard: true })
-                ) {
-                    std::thread::yield_now();
-                }
-                let Layer(layer) = { acquiring };
-                mailbox.complete(autoreleasepool(|_| layer.nextDrawable()));
-            })
-            .detach();
-        check_drawable(&renderer, 112);
+        for fail in [false, true] {
+            prefetch();
+            let acquiring = request.mailbox.begin().unwrap();
+            request.discard();
+            real.dedicated()
+                .name("test-drawable")
+                .spawn(move |_| async move {
+                    while matches!(
+                        acquiring.mailbox.request.lock().as_ref().map(|r| &r.phase),
+                        Some(Phase::Acquiring { discard: true })
+                    ) {
+                        std::thread::yield_now();
+                    }
+                    autoreleasepool(move |_| {
+                        if fail {
+                            drop(acquiring);
+                        } else {
+                            acquiring.run();
+                        }
+                    });
+                })
+                .detach();
+            if fail {
+                assert!(matches!(draw(&renderer), Acquired::Failed));
+            } else {
+                check_drawable(&renderer, 112);
+            }
+        }
     }
 }
