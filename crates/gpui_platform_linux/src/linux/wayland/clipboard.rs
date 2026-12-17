@@ -9,8 +9,8 @@ use filedescriptor::Pipe;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
-use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
+use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -186,34 +186,28 @@ impl Clipboard {
 
     /// The mime types to offer for `item`: its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
-        let image = item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) => Some(image.format.mime_type().to_string()),
-            _ => None,
-        });
-        let text = item.text().is_some();
-        image
-            .into_iter()
-            .chain(
-                TEXT_MIME_TYPES
-                    .iter()
-                    .filter(|_| text)
-                    .map(|mime| mime.to_string()),
-            )
-            .collect()
+        let mut types = Vec::new();
+        if let Some(image) = clipboard_image(item) {
+            types.push(image.format.mime_type().to_string());
+        }
+        if item.text().is_some() {
+            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
+        }
+        types
     }
 
     pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
-        let image = contents.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => Some(image),
-            _ => None,
-        });
-        if let Some(image) = image {
+        if let Some(image) = clipboard_image(contents)
+            && image.format.mime_type() == mime_type
+        {
             self.send_bytes(fd, image.bytes.clone());
-        } else if let Some(text) = contents.text() {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
+            && let Some(text) = contents.text()
+        {
+            self.send_bytes(fd, text.into_bytes());
         }
     }
 
