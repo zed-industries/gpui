@@ -4,7 +4,6 @@ use crate::events::{ClickState, EventListenerHandle, WebEventListeners, is_mac_p
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use crate::viewport::WebViewport;
-use std::sync::Arc;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
@@ -1017,7 +1016,7 @@ impl PlatformWindow for WebWindow {
         gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.inner.state.borrow().renderer.sprite_atlas().clone()
     }
 
