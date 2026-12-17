@@ -1,6 +1,8 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource,
+    drawable_request::{Acquired, DrawableRequest},
+    events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
 };
@@ -672,6 +674,9 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    drawable: DrawableRequest,
+    /// GPUI has already built the scene, but we had no drawable to present it.
+    retry_presentation: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -939,6 +944,7 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        self.drawable.discard();
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
@@ -1212,6 +1218,8 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    drawable: DrawableRequest::default(),
+                    retry_presentation: false,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1514,6 +1522,7 @@ impl Drop for MacWindow {
         // the adapter here so the native view, its `CAMetalLayer` and the
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
+        this.drawable.discard();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -2358,14 +2367,33 @@ impl PlatformWindow for MacWindow {
     }
 
     fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
         let mut this = self.0.lock();
+        let acquired = if let Some(view_link) = &self.2 {
+            let result = this.drawable.for_draw(
+                &this.renderer,
+                &this.foreground_executor.background_executor(),
+            );
+            this.retry_presentation = matches!(result, Acquired::Pending);
+            if this.retry_presentation {
+                drop(this);
+                log::trace!("no drawable ready, deferring presentation");
+                view_link.wake();
+                return;
+            }
+            view_link.did_present();
+            result
+        } else {
+            Acquired::Synchronous
+        };
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        match acquired {
+            Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
+            Acquired::Synchronous => this.renderer.draw(scene),
+            Acquired::Failed => log::error!("failed to retrieve next drawable"),
+            Acquired::Pending => unreachable!("deferred above"),
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -3874,14 +3902,32 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    // A frame built but not yet presented is presented even if GPUI would
+    // otherwise throttle this tick (inactive window, low power): the scene
+    // is already up to date, only the drawable was missing.
+    let require_presentation = lock.retry_presentation;
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
+        require_presentation,
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
-    window_state.lock().request_frame_callback = Some(callback);
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    // Acquire at most one frame ahead, and only while GPUI wants another frame.
+    // Without that demand, return the drawable so a window that went idle
+    // doesn't hold one of the layer's three.
+    if frames.has_pending_wake() {
+        lock.drawable.prefetch(
+            lock.renderer.layer().expect("window renderer has a layer"),
+            &lock.foreground_executor.background_executor(),
+        );
+    } else {
+        lock.drawable.discard();
+    }
+    drop(lock);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }
