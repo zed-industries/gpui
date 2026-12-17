@@ -108,6 +108,7 @@ impl<'a, T: 'static> Context<'a, T> {
             (
                 TypeId::of::<Evt>(),
                 Box::new(move |event, cx| {
+                    let event: &Evt = event.downcast_ref().expect("invalid event type");
                     invoke_subscriber(&subscriber, &emitter, event, cx, &mut on_event)
                 }),
             ),
@@ -873,11 +874,10 @@ fn invoke_observer<T: 'static, W: 'static>(
 fn invoke_subscriber<T: 'static, Emitter: 'static, Event: 'static>(
     subscriber: &WeakEntity<T>,
     emitter: &WeakEntity<Emitter>,
-    event: &dyn Any,
+    event: &Event,
     cx: &mut App,
     on_event: &mut dyn FnMut(&mut T, Entity<Emitter>, &Event, &mut Context<T>),
 ) -> bool {
-    let event = event.downcast_ref().expect("invalid event type");
     let Some(emitter) = emitter.upgrade() else {
         return false;
     };
