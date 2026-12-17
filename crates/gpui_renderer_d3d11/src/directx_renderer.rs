@@ -1991,3 +1991,81 @@ pub(crate) mod shader_resources {
         Ok(bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::headless_font_rendering_params;
+    use windows::Win32::Foundation::DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+    use windows::core::w;
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new() -> Result<Self> {
+            // SAFETY: STATIC is a system window class; the window has no parent, menu or
+            // creation data, and Drop destroys it on this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: This thread created the window and nothing else destroys it.
+            unsafe { DestroyWindow(self.0) }.log_err();
+        }
+    }
+
+    fn is_composed(comp_device: &IDCompositionDevice, hwnd: HWND, topmost: bool) -> Result<bool> {
+        // SAFETY: The window is live and belongs to this process.
+        match unsafe { comp_device.CreateTargetForHwnd(hwnd, topmost) } {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[test]
+    fn draw_above_child_windows_selects_the_topmost_composition_target() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        for draw_above_child_windows in [false, true] {
+            let window = TestWindow::new()?;
+            let _renderer = D3D11Renderer::new(
+                window.0,
+                &devices,
+                false,
+                draw_above_child_windows,
+                headless_font_rendering_params(),
+                Arc::default(),
+            )?;
+            let probe = get_comp_device(&devices.device.cast()?)?;
+            let topmost = is_composed(&probe, window.0, true)?;
+            let below_children = is_composed(&probe, window.0, false)?;
+            anyhow::ensure!(
+                (topmost, below_children) == (draw_above_child_windows, !draw_above_child_windows),
+                "draw_above_child_windows={draw_above_child_windows}: \
+                 topmost target bound={topmost}, bottom target bound={below_children}"
+            );
+        }
+        Ok(())
+    }
+}
