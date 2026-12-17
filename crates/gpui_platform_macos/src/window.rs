@@ -675,8 +675,6 @@ struct MacWindowState {
     frame_source: FrameSource,
     renderer: renderer::Renderer,
     drawable: DrawableRequest,
-    /// GPUI has already built the scene, but we had no drawable to present it.
-    retry_presentation: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1219,7 +1217,6 @@ impl MacWindow {
                     frame_source,
                     renderer,
                     drawable: DrawableRequest::default(),
-                    retry_presentation: false,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -2366,21 +2363,21 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
+    fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
         let acquired = if let Some(view_link) = &self.2 {
             let result = this.drawable.for_draw(
                 &this.renderer,
                 &this.foreground_executor.background_executor(),
             );
-            this.retry_presentation = matches!(result, Acquired::Pending);
-            if this.retry_presentation {
+            if matches!(result, Acquired::Pending) {
                 drop(this);
                 log::trace!("no drawable ready, deferring presentation");
-                view_link.wake();
-                return;
+                return gpui::DrawOutcome::Deferred;
             }
-            view_link.did_present();
+            if !matches!(result, Acquired::Failed) {
+                view_link.did_present();
+            }
             result
         } else {
             Acquired::Synchronous
@@ -2396,6 +2393,7 @@ impl PlatformWindow for MacWindow {
         }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        gpui::DrawOutcome::Presented
     }
 
     unsafe fn attach_native_view(
@@ -3902,14 +3900,9 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
-    // A frame built but not yet presented is presented even if GPUI would
-    // otherwise throttle this tick (inactive window, low power): the scene
-    // is already up to date, only the drawable was missing.
-    let require_presentation = lock.retry_presentation;
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
-        require_presentation,
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
