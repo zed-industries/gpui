@@ -1,11 +1,12 @@
 use crate::{
-    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, AsyncApp,
+    AvailableSpace, BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem,
+    Decorations, DisplayId, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor,
+    Global, InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem,
+    Point, Render, Result, SharedString, Size, SystemNotification, SystemNotificationResponse,
+    Task, TestDispatcher, TextSystem, VisualContext, Window, WindowBounds, WindowHandle,
+    WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
     window::{DrawPhase, ElementArenaScope},
@@ -158,7 +159,7 @@ impl TestAppContext {
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
         let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
         let platform = TestPlatform::new(foreground_executor);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(dispatcher, fn_name, platform, Arc::new(()))
     }
 
     /// Creates a test context backed by the provided platform text system.
@@ -169,17 +170,39 @@ impl TestAppContext {
     ) -> Self {
         let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
         let platform = TestPlatform::with_text_system(foreground_executor, platform_text_system);
-        Self::build_with_platform(dispatcher, fn_name, platform)
+        Self::build_with_platform(dispatcher, fn_name, platform, Arc::new(()))
+    }
+
+    /// Creates a test context that draws what an application does. With the provided text
+    /// system and asset source, text and SVG icons loaded from asset paths reach the scene. With a
+    /// renderer factory, such as a headless wgpu renderer, `Window::render_to_image` draws the
+    /// window's frame.
+    pub fn build_with_assets(
+        dispatcher: TestDispatcher,
+        fn_name: Option<&'static str>,
+        platform_text_system: Arc<dyn PlatformTextSystem>,
+        asset_source: Arc<dyn AssetSource>,
+        renderer_factory: Option<
+            Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
+        >,
+    ) -> Self {
+        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let platform = TestPlatform::with_platform(
+            foreground_executor,
+            platform_text_system,
+            renderer_factory,
+        );
+        Self::build_with_platform(dispatcher, fn_name, platform, asset_source)
     }
 
     fn build_with_platform(
         dispatcher: TestDispatcher,
         fn_name: Option<&'static str>,
         platform: Rc<TestPlatform>,
+        asset_source: Arc<dyn AssetSource>,
     ) -> Self {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
-        let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
@@ -1625,5 +1648,55 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    fn assets_reach_the_rendered_scene(cx: &mut TestAppContext) {
+        use crate::{
+            AssetSource, Context, IntoElement, Render, SharedString, Styled, Window, px, red, svg,
+        };
+        use std::{borrow::Cow, sync::Arc};
+
+        struct Icons;
+
+        impl AssetSource for Icons {
+            fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+                Ok((path == "icons/square.svg").then_some(Cow::Borrowed(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#,
+                )))
+            }
+
+            fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Icon;
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .path("icons/square.svg")
+                    .size(px(16.))
+                    .text_color(red())
+            }
+        }
+
+        let sprites = |cx: &mut TestAppContext| {
+            let (_, cx) = cx.add_window_view(|_, _| Icon);
+            cx.run_until_parked();
+            cx.update(|window, _| window.rendered_scene().monochrome_sprites.len())
+        };
+
+        assert_eq!(sprites(cx), 0, "the default asset source has no icons");
+        let mut with_assets = TestAppContext::build_with_assets(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(crate::NoopTextSystem::new()),
+            Arc::new(Icons),
+            None,
+        );
+        assert_eq!(sprites(&mut with_assets), 1);
+        with_assets.quit();
     }
 }
