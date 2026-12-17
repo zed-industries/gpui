@@ -225,6 +225,7 @@ pub(crate) struct X11ClientState {
     // capslock logic was done analog to modifiers
     last_modifiers_changed_event: Modifiers,
     last_capslock_changed_event: Capslock,
+    pressed_keycodes: FxHashSet<xproto::Keycode>,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
@@ -270,8 +271,12 @@ impl X11ClientStatePtr {
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
         }
-        if state.keyboard_focused_window == Some(x_window) {
+        let was_keyboard_focused = state.keyboard_focused_window == Some(x_window);
+        if was_keyboard_focused {
             state.keyboard_focused_window = None;
+        }
+        if was_keyboard_focused || state.windows.is_empty() {
+            state.pressed_keycodes.clear();
         }
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
@@ -476,6 +481,36 @@ impl X11Connection {
             ),
         )?;
 
+        match get_reply(
+            || "Failed to enable XKB detectable auto-repeat",
+            xcb_connection.xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT,
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+            ),
+        ) {
+            Ok(reply)
+                if reply
+                    .supported
+                    .contains(xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT)
+                    && reply
+                        .value
+                        .contains(xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT) => {}
+            Ok(reply) => {
+                log::debug!(
+                    "X server does not support XKB detectable auto-repeat (supported: {:?}, value: {:?})",
+                    reply.supported,
+                    reply.value,
+                );
+            }
+            Err(err) => {
+                log::warn!("{err:#}");
+            }
+        }
+
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
         let xkb_state = {
@@ -530,6 +565,7 @@ impl X11Connection {
                 capslock: Capslock::default(),
                 last_modifiers_changed_event: Modifiers::default(),
                 last_capslock_changed_event: Capslock::default(),
+                pressed_keycodes: FxHashSet::default(),
                 loop_handle: handle.clone(),
                 common,
                 last_click: Instant::now(),
@@ -1104,6 +1140,9 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
+                if state.keyboard_focused_window != Some(event.event) {
+                    state.pressed_keycodes.clear();
+                }
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
@@ -1118,6 +1157,7 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
+                state.pressed_keycodes.clear();
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -1194,7 +1234,7 @@ impl X11Client {
                 state.pre_key_char_down.take();
                 let key_event_state = xkb_state_for_key_event(&state.xkb, event.state);
 
-                let keystroke = {
+                let (keystroke, is_held) = {
                     let code = event.detail.into();
                     let mut keystroke = keystroke_from_xkb(&key_event_state, modifiers, code);
                     let keysym = key_event_state.key_get_one_sym(code);
@@ -1202,6 +1242,8 @@ impl X11Client {
                     if keysym.is_modifier_key() {
                         return Some(());
                     }
+
+                    let is_held = !state.pressed_keycodes.insert(event.detail);
 
                     if let Some(mut compose_state) = state.compose_state.take() {
                         compose_state.feed(keysym);
@@ -1240,18 +1282,19 @@ impl X11Client {
                         }
                         state.compose_state = Some(compose_state);
                     }
-                    keystroke
+                    (keystroke, is_held)
                 };
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }));
             }
             Event::KeyRelease(event) => {
-                let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                state.pressed_keycodes.remove(&event.detail);
+                let window = state.windows.get(&event.event)?.window.clone();
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
@@ -3306,5 +3349,288 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    #[ignore = "requires Xvfb, run by linux-window-tests.sh x11"]
+    fn key_repeat_sets_is_held_and_resets_on_release_and_focus_loss() -> anyhow::Result<()> {
+        let event_loop = calloop::EventLoop::try_new()?;
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let connection = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )?;
+        let client: &X11Client = &connection;
+        let xcb = client.0.borrow().xcb_connection.clone();
+
+        // Verify X11Connection::attach enabled XKB detectable auto-repeat.
+        let dar_reply = xcb
+            .xkb_per_client_flags(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::PerClientFlag::default(),
+                xkb::PerClientFlag::default(),
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+                xkb::BoolCtrl::default(),
+            )?
+            .reply()?;
+        assert!(
+            dar_reply
+                .supported
+                .contains(xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT),
+            "expected Xvfb to support DETECTABLE_AUTO_REPEAT: {dar_reply:?}"
+        );
+        assert!(
+            dar_reply
+                .value
+                .contains(xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT),
+            "expected X11Connection::attach to enable DETECTABLE_AUTO_REPEAT: {dar_reply:?}"
+        );
+
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let open_window = |window_id: u64| -> anyhow::Result<(Box<dyn PlatformWindow>, u32)> {
+            let window = client.open_window(
+                gpui::WindowHandle::<gpui::Empty>::new(window_id.into()).into(),
+                WindowParams {
+                    window_bounds: gpui::WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        gpui::size(px(320.), px(240.)),
+                    )),
+                    titlebar: None,
+                    kind: gpui::WindowKind::Normal,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    icon: None,
+                    display_id: None,
+                    app_id: None,
+                    window_min_size: None,
+                },
+            )?;
+            let raw_window_handle::RawWindowHandle::Xcb(handle) = window.window_handle()?.as_raw()
+            else {
+                anyhow::bail!("expected an XCB window");
+            };
+            let id = handle.window.get();
+            window.on_input(Box::new({
+                let delivered = delivered.clone();
+                move |input| {
+                    let mut keys = delivered.borrow_mut();
+                    match input {
+                        PlatformInput::KeyDown(event) => {
+                            keys.push(format!(
+                                "down {} (held={})",
+                                event.keystroke.key, event.is_held
+                            ));
+                        }
+                        PlatformInput::KeyUp(event) => {
+                            keys.push(format!("up {}", event.keystroke.key));
+                        }
+                        _ => {}
+                    }
+                    gpui::DispatchEventResult::default()
+                }
+            }));
+            Ok((window, id))
+        };
+
+        let (win1, id1) = open_window(1)?;
+        let (_win2, id2) = open_window(2)?;
+
+        use xproto::{KEY_PRESS_EVENT as PRESS, KEY_RELEASE_EVENT as RELEASE};
+        let send_key =
+            |win_id: u32, response_type: u8, detail: u8, time: u32| -> anyhow::Result<()> {
+                xcb.send_event(
+                    false,
+                    win_id,
+                    EventMask::NO_EVENT,
+                    xproto::KeyPressEvent {
+                        response_type,
+                        event: win_id,
+                        detail,
+                        time,
+                        same_screen: true,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            };
+        let dispatch_keys =
+            |win_id: u32, events: &[(u8, u8, u32)]| -> anyhow::Result<Vec<String>> {
+                for &(response_type, detail, time) in events {
+                    send_key(win_id, response_type, detail, time)?;
+                }
+                // Wait for the server to queue the entire batch before polling.
+                xcb.sync()?;
+                client.process_x11_events(&xcb)?;
+                Ok(delivered.take())
+            };
+        let dispatch_focus = |win_id: u32, response_type: u8| -> anyhow::Result<()> {
+            xcb.send_event(
+                false,
+                win_id,
+                EventMask::NO_EVENT,
+                xproto::FocusInEvent {
+                    response_type,
+                    event: win_id,
+                    ..Default::default()
+                },
+            )?;
+            xcb.sync()?;
+            client.process_x11_events(&xcb)?;
+            Ok(())
+        };
+
+        let keycode_by_name = |name: &str| -> u8 {
+            client
+                .0
+                .borrow()
+                .xkb
+                .get_keymap()
+                .key_by_name(name)
+                .unwrap_or_else(|| panic!("expected XKB key {name:?} in Xvfb keymap"))
+                .raw() as u8
+        };
+        let a = keycode_by_name("AC01");
+        let b = keycode_by_name("AB05");
+        let shift_l = keycode_by_name("LFSH");
+        assert!(
+            client
+                .0
+                .borrow()
+                .xkb
+                .key_get_one_sym(shift_l.into())
+                .is_modifier_key(),
+            "expected keycode {shift_l} to map to a modifier key"
+        );
+
+        // Detectable auto-repeat across separate process_x11_events batches.
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 150)])?,
+            ["down a (held=true)"]
+        );
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 200)])?,
+            ["down a (held=true)"]
+        );
+        assert_eq!(dispatch_keys(id1, &[(RELEASE, a, 250)])?, ["up a"]);
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 300)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(dispatch_keys(id1, &[(RELEASE, a, 350)])?, ["up a"]);
+
+        // Non-DAR fallback: synthetic KeyRelease+KeyPress pair in one batch.
+        assert_eq!(
+            dispatch_keys(
+                id1,
+                &[
+                    (PRESS, a, 100),
+                    (RELEASE, a, 130),
+                    (PRESS, a, 130),
+                    (RELEASE, a, 160),
+                ],
+            )?,
+            ["down a (held=false)", "down a (held=true)", "up a"]
+        );
+
+        // Two independent keys held simultaneously: releasing `b` keeps `a` repeating as held.
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 100), (PRESS, b, 110)])?,
+            ["down a (held=false)", "down b (held=false)"]
+        );
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 140), (PRESS, b, 150)])?,
+            ["down a (held=true)", "down b (held=true)"]
+        );
+        assert_eq!(dispatch_keys(id1, &[(RELEASE, b, 160)])?, ["up b"]);
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 180)])?,
+            ["down a (held=true)"]
+        );
+        assert_eq!(dispatch_keys(id1, &[(RELEASE, a, 200)])?, ["up a"]);
+
+        // FocusOut resets held state.
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        dispatch_focus(id1, xproto::FOCUS_OUT_EVENT)?;
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 200)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(dispatch_keys(id1, &[(RELEASE, a, 250)])?, ["up a"]);
+
+        // FocusIn switching to another window resets held state even without FocusOut.
+        dispatch_focus(id1, xproto::FOCUS_IN_EVENT)?;
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        dispatch_focus(id2, xproto::FOCUS_IN_EVENT)?;
+        assert_eq!(
+            dispatch_keys(id2, &[(PRESS, a, 200)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(dispatch_keys(id2, &[(RELEASE, a, 250)])?, ["up a"]);
+
+        // Dropping the keyboard-focused window resets held state.
+        dispatch_focus(id1, xproto::FOCUS_IN_EVENT)?;
+        assert_eq!(
+            dispatch_keys(id1, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        drop(win1);
+        assert_eq!(
+            dispatch_keys(id2, &[(PRESS, a, 200)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(dispatch_keys(id2, &[(RELEASE, a, 250)])?, ["up a"]);
+
+        // Late KeyRelease for a dropped window still clears the keycode.
+        let (win3, id3) = open_window(3)?;
+        assert_eq!(
+            dispatch_keys(id3, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        // Queue KeyRelease for win3 before dropping it, then process after win3 is gone.
+        send_key(id3, RELEASE, a, 120)?;
+        xcb.sync()?;
+        drop(win3);
+        client.process_x11_events(&xcb)?;
+        assert!(delivered.take().is_empty());
+        assert_eq!(
+            dispatch_keys(id2, &[(PRESS, a, 200)])?,
+            ["down a (held=false)"]
+        );
+        assert_eq!(dispatch_keys(id2, &[(RELEASE, a, 250)])?, ["up a"]);
+
+        // Modifier key press/repeat/release emits no key events and does not affect tracking.
+        assert_eq!(
+            dispatch_keys(id2, &[(PRESS, a, 100)])?,
+            ["down a (held=false)"]
+        );
+        assert!(dispatch_keys(id2, &[(PRESS, shift_l, 110), (PRESS, shift_l, 140)])?.is_empty());
+        assert!(
+            !client.0.borrow().pressed_keycodes.contains(&shift_l),
+            "modifier keycode should not be recorded in pressed_keycodes"
+        );
+        assert!(dispatch_keys(id2, &[(RELEASE, shift_l, 160)])?.is_empty());
+        assert_eq!(
+            dispatch_keys(id2, &[(PRESS, a, 180)])?,
+            ["down a (held=true)"]
+        );
+        assert_eq!(dispatch_keys(id2, &[(RELEASE, a, 200)])?, ["up a"]);
+
+        Ok(())
     }
 }

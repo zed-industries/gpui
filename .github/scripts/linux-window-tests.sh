@@ -9,6 +9,10 @@ esac
 
 platform=(--locked -p gpui_platform --no-default-features --features "$1")
 cargo test "${platform[@]}" --test native --test lifecycle --no-run
+x11_input_tests=(--locked -p gpui_platform_linux --no-default-features --features x11 --lib)
+if [[ "$1" == x11 ]]; then
+    cargo test "${x11_input_tests[@]}" --no-run
+fi
 
 run_tests() {
     cargo test "${platform[@]}" --test native --test lifecycle
@@ -50,6 +54,7 @@ if [[ "$1" == x11 ]]; then
     # Keep exercising unmanaged X11 before testing EWMH requests.
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests
+    timeout --kill-after=5s 45s cargo test "${x11_input_tests[@]}" linux::x11:: -- --ignored
     # Openbox runs its startup command after it takes over the display.
     openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
     wm_pid=$!
