@@ -171,6 +171,32 @@ async fn closing_a_minimized_window_releases_its_root(cx: &mut AsyncApp) {
     assert!(root.upgrade().is_none());
 }
 
+#[test]
+async fn maximized_state_matches_appkit_for_near_and_offset_frames(cx: &mut AsyncApp) {
+    let handle = open_window(false, cx).await;
+    handle
+        .update(cx, |_, window, _| {
+            let native = native_view(window).window().unwrap();
+            let work_area = native.screen().unwrap().visibleFrame();
+            // Keep the top edge fixed, as when the Dock changes height.
+            let mut shorter = work_area;
+            shorter.origin.y += 2.;
+            shorter.size.height -= 2.;
+            let mut offset = work_area;
+            offset.origin.x += 20.;
+            for frame in [shorter, offset] {
+                native.setFrame_display(frame, false);
+                assert_eq!(
+                    window.is_maximized(),
+                    native.isZoomed(),
+                    "frame {:?}, work area {work_area:?}",
+                    native.frame()
+                );
+            }
+        })
+        .unwrap();
+}
+
 #[test(window_manager)]
 async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;
@@ -205,20 +231,8 @@ async fn minimize_and_restore(
     state: RestoreState,
     cx: &mut AsyncApp,
 ) {
-    let (initial, initial_work_area) = handle
-        .update(cx, |_, window, cx| {
-            (
-                window.bounds(),
-                window.display(cx).map(|d| d.visible_bounds()),
-            )
-        })
-        .unwrap();
+    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
     minimize(handle, cx).await;
-    let minimized_work_area = handle
-        .update(cx, |_, window, cx| {
-            window.display(cx).map(|display| display.visible_bounds())
-        })
-        .unwrap();
     // SAFETY: This notification is available on every supported macOS.
     let name = unsafe { objc2_app_kit::NSWindowDidDeminiaturizeNotification };
     change_and_wait(handle, name, |window| window.activate_window(), cx).await;
@@ -226,31 +240,21 @@ async fn minimize_and_restore(
     let (send, frame) = futures::channel::oneshot::channel();
     handle
         .update(cx, |_, window, _| {
-            window.on_next_frame(move |window, cx| {
-                let _ = send.send((
-                    window.bounds(),
-                    window.visibility(),
-                    window.is_maximized(),
-                    window.display(cx).unwrap().visible_bounds(),
-                ));
+            window.on_next_frame(move |window, _| {
+                let _ = send.send((window.bounds(), window.visibility(), window.is_maximized()));
             });
         })
         .unwrap();
-    let (bounds, visibility, maximized, work_area) = frame.await.unwrap();
-    match state {
-        RestoreState::Windowed => assert_eq!(bounds, initial),
-        RestoreState::Zoomed => {
-            // The Dock can resize between the zoom notification and minimization.
-            // At that point is_maximized() may already be false again.
-            let work_areas = [initial_work_area, minimized_work_area, Some(work_area)];
-            assert!(
-                bounds == initial || work_areas.contains(&Some(bounds)),
-                "restored {bounds:?}, expected {initial:?} or one of {work_areas:?}"
-            );
-        }
-    }
+    let (bounds, visibility, maximized) = frame.await.unwrap();
     assert_eq!(visibility, WindowVisibility::Visible);
-    assert_eq!(maximized, bounds.size == work_area.size);
+    match state {
+        RestoreState::Windowed => {
+            assert_eq!(bounds, initial);
+            assert!(!maximized);
+        }
+        // The Dock can change the zoomed frame during minimization.
+        RestoreState::Zoomed => assert!(maximized, "restored {bounds:?}, initially {initial:?}"),
+    }
 }
 
 #[test]
