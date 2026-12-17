@@ -174,7 +174,7 @@ async fn closing_a_minimized_window_releases_its_root(cx: &mut AsyncApp) {
 #[test(window_manager)]
 async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;
-    minimize_and_restore(handle, cx).await;
+    minimize_and_restore(handle, RestoreState::Windowed, cx).await;
     let (send, maximized) = futures::channel::oneshot::channel();
     let subscription = handle
         .update(cx, |_, window, cx| {
@@ -192,12 +192,26 @@ async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut Asyn
         .unwrap();
     maximized.await.unwrap();
     drop(subscription);
-    minimize_and_restore(handle, cx).await;
+    minimize_and_restore(handle, RestoreState::Zoomed, cx).await;
 }
 
-async fn minimize_and_restore(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) {
-    let (initial, was_maximized) = handle
-        .update(cx, |_, window, _| (window.bounds(), window.is_maximized()))
+enum RestoreState {
+    Windowed,
+    Zoomed,
+}
+
+async fn minimize_and_restore(
+    handle: WindowHandle<EmptyView>,
+    state: RestoreState,
+    cx: &mut AsyncApp,
+) {
+    let (initial, initial_work_area) = handle
+        .update(cx, |_, window, cx| {
+            (
+                window.bounds(),
+                window.display(cx).map(|d| d.visible_bounds()),
+            )
+        })
         .unwrap();
     minimize(handle, cx).await;
     let minimized_work_area = handle
@@ -223,16 +237,17 @@ async fn minimize_and_restore(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp
         })
         .unwrap();
     let (bounds, visibility, maximized, work_area) = frame.await.unwrap();
-    // The Dock can resize as it adds and removes the minimized window.
-    // AppKit may fit a zoomed frame to either work area during restore.
-    if was_maximized {
-        assert!(
-            [Some(initial), minimized_work_area, Some(work_area)].contains(&Some(bounds)),
-            "restored {bounds:?}, expected {initial:?} or a work area: \
-             minimized={minimized_work_area:?}, restored={work_area:?}"
-        );
-    } else {
-        assert_eq!(bounds, initial);
+    match state {
+        RestoreState::Windowed => assert_eq!(bounds, initial),
+        RestoreState::Zoomed => {
+            // The Dock can resize between the zoom notification and minimization.
+            // At that point is_maximized() may already be false again.
+            let work_areas = [initial_work_area, minimized_work_area, Some(work_area)];
+            assert!(
+                bounds == initial || work_areas.contains(&Some(bounds)),
+                "restored {bounds:?}, expected {initial:?} or one of {work_areas:?}"
+            );
+        }
     }
     assert_eq!(visibility, WindowVisibility::Visible);
     assert_eq!(maximized, bounds.size == work_area.size);
