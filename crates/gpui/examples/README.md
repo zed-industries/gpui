@@ -114,6 +114,8 @@ clipboard.
 - `anchor` demonstrates anchored positioning.
 - `data_table` combines virtualized list rendering with table-style rows and a
   custom scrollbar.
+- `drag_between_windows` shows dragging an element to another window of the
+  same application, where supported.
 - `drag_drop` shows draggable elements and drop targets.
 - `focus_visible` demonstrates keyboard-visible focus styling.
 - `mouse_pressure` demonstrates pressure-sensitive pointer input where supported.

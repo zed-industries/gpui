@@ -74,7 +74,7 @@ fn image_format(id: u32) -> Option<ImageFormat> {
     ImageFormat::from_mime_type(&name)
 }
 
-fn register_clipboard_format(format: PCWSTR) -> u32 {
+pub(crate) fn register_clipboard_format(format: PCWSTR) -> u32 {
     let ret = unsafe { RegisterClipboardFormatW(format) };
     if ret == 0 {
         panic!(

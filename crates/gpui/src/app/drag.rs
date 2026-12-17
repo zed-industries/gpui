@@ -38,13 +38,14 @@ pub(super) struct DragState {
 
 struct PlatformDrag {
     source_window: WindowId,
+    dragged_value_payload: bool,
     state: PlatformDragState,
 }
 
 enum PlatformDragState {
     Suspended(AnyDrag),
     /// A drop can consume the active drag before the platform ends the session.
-    RestoredInSourceWindow,
+    RestoredInWindow(WindowId),
 }
 
 impl Render for ExternalPaths {
@@ -71,10 +72,12 @@ impl App {
             return false;
         }
         self.drag.active = None;
-        if self.drag.platform.as_ref().is_some_and(|drag| {
-            drag.source_window == window.window_handle().window_id()
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
-        }) {
+        if self
+            .drag
+            .platform
+            .as_ref()
+            .is_some_and(|drag| matches!(&drag.state, PlatformDragState::RestoredInWindow(_)))
+        {
             self.drag.platform = None;
         }
         window.refresh();
@@ -104,6 +107,9 @@ impl App {
     }
 
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
+        if self.has_restored_platform_drag_in_other_window(window.window_handle().window_id()) {
+            return None;
+        }
         self.with_active_drag_hidden(|drag, cx| {
             let mut element = drag.view.clone().into_any_element();
             let offset = window.mouse_position() - drag.cursor_offset;
@@ -167,6 +173,10 @@ impl App {
         let Some(payload) = payload_source(window, self) else {
             return;
         };
+        let dragged_value_payload = match &payload {
+            ExternalDragPayload::Files(_) => false,
+            ExternalDragPayload::DraggedValue => true,
+        };
         if !start_platform_drag(window, &payload) {
             return;
         }
@@ -175,6 +185,7 @@ impl App {
         };
         self.drag.platform = Some(PlatformDrag {
             source_window: window.window_handle().window_id(),
+            dragged_value_payload,
             state: PlatformDragState::Suspended(drag),
         });
         window.refresh();
@@ -204,26 +215,50 @@ impl App {
             .drag
             .platform
             .as_mut()
-            .filter(|drag| drag.source_window == window_id)?;
+            .filter(|drag| drag.dragged_value_payload || drag.source_window == window_id)?;
+        // This window takes the drag over even when it is not suspended because `Entered` can
+        // arrive before `Exited` of the previous window.
         match mem::replace(
             &mut platform_drag.state,
-            PlatformDragState::RestoredInSourceWindow,
+            PlatformDragState::RestoredInWindow(window_id),
         ) {
             PlatformDragState::Suspended(drag) => Some(drag),
-            PlatformDragState::RestoredInSourceWindow => None,
+            PlatformDragState::RestoredInWindow(_) => None,
         }
     }
 
     pub(crate) fn exit_platform_file_drag(&mut self, window_id: WindowId) {
-        let Some(drag) = self.drag.active.take() else {
-            return;
-        };
-        if let Some(platform_drag) = self.drag.platform.as_mut().filter(|drag| {
-            drag.source_window == window_id
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
-        }) {
-            platform_drag.state = PlatformDragState::Suspended(drag);
+        if !self.hand_restored_drag_to_platform(window_id) && !self.has_restored_platform_drag() {
+            self.drag.active = None;
         }
+    }
+
+    pub(crate) fn hand_restored_drag_to_platform(&mut self, window_id: WindowId) -> bool {
+        let Some(platform_drag) = self.drag.platform.as_mut().filter(|drag| {
+            matches!(&drag.state, PlatformDragState::RestoredInWindow(restored_window)
+                if *restored_window == window_id)
+        }) else {
+            return false;
+        };
+        let Some(drag) = self.drag.active.take() else {
+            return false;
+        };
+        platform_drag.state = PlatformDragState::Suspended(drag);
+        true
+    }
+
+    fn has_restored_platform_drag(&self) -> bool {
+        self.drag
+            .platform
+            .as_ref()
+            .is_some_and(|drag| matches!(&drag.state, PlatformDragState::RestoredInWindow(_)))
+    }
+
+    fn has_restored_platform_drag_in_other_window(&self, window_id: WindowId) -> bool {
+        self.drag.platform.as_ref().is_some_and(|drag| {
+            matches!(&drag.state, PlatformDragState::RestoredInWindow(restored_window)
+                if *restored_window != window_id)
+        })
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {

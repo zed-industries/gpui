@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once},
+    sync::{Arc, LazyLock, Once},
     time::{Duration, Instant},
 };
 
@@ -26,14 +26,14 @@ use windows::{
         Graphics::Gdi::*,
         System::{
             Com::*, Diagnostics::Debug::MessageBeep, LibraryLoader::*, Memory::*, Ole::*,
-            SystemServices::*,
+            SystemServices::*, Threading::GetCurrentProcessId,
         },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
-use crate::clipboard::with_file_names;
+use crate::clipboard::{register_clipboard_format, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -200,9 +200,9 @@ struct WindowsWindowState {
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
-    /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
+    /// The data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<ExternalDragData>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -1362,17 +1362,37 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        // Encode the paths now so a payload with nothing draggable declines the drag
+        // Encode the data now so a payload with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
-        let global = match drop_files_global(paths) {
-            Ok(global) => global,
+        let drag = match payload {
+            ExternalDragPayload::Files(paths) => {
+                drop_files_global(paths).map(|global| ExternalDragData {
+                    format: CF_HDROP.0,
+                    global,
+                    allowed_effect: DROPEFFECT_COPY,
+                    shell_drag_image: true,
+                })
+            }
+            ExternalDragPayload::DraggedValue => {
+                // SAFETY: `GetCurrentProcessId` has no preconditions.
+                dragged_value_global(unsafe { GetCurrentProcessId() }).map(|global| {
+                    ExternalDragData {
+                        format: *DRAGGED_VALUE_FORMAT,
+                        global,
+                        allowed_effect: DROPEFFECT_MOVE,
+                        shell_drag_image: false,
+                    }
+                })
+            }
+        };
+        let drag = match drag {
+            Ok(drag) => drag,
             Err(error) => {
                 log::warn!("start_external_drag declined: {error:#}");
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        self.state.pending_external_drag.replace(Some(drag));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1494,7 +1514,11 @@ impl accesskit::ActionHandler for A11yActionHandler {
 }
 
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(
+    Rc<WindowsWindowInner>,
+    /// The effect for the drag over the window, set in `DragEnter`.
+    Cell<DROPEFFECT>,
+);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1524,7 +1548,25 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 tymed: TYMED_HGLOBAL.0 as _,
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if idata_obj.QueryGetData(&config as _) == S_OK {
+            self.1.set(DROPEFFECT_COPY);
+            if is_dragged_value_of_process(idata_obj, GetCurrentProcessId()) {
+                self.1.set(DROPEFFECT_MOVE);
+                *pdweffect = DROPEFFECT_MOVE;
+                let mut cursor_position = cursor_position;
+                ScreenToClient(self.0.hwnd, &mut cursor_position)
+                    .ok()
+                    .log_err();
+                let scale_factor = self.0.state.scale_factor.get();
+                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        scale_factor,
+                    ),
+                    paths: ExternalPaths::default(),
+                });
+                self.handle_drag_drop(input);
+            } else if idata_obj.QueryGetData(&config as _) == S_OK {
                 *pdweffect = DROPEFFECT_COPY;
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());
@@ -1574,7 +1616,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = self.1.get();
             self.0
                 .resources
                 .drop_target_helper
@@ -1617,7 +1659,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
+            *pdweffect = self.1.get();
             self.0
                 .resources
                 .drop_target_helper
@@ -1641,22 +1683,54 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
-    // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
-    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
-    // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
-    // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
-    // object keeps the data alive for as long as drop targets can query it.
+/// The data that the platform gets for a drag.
+struct ExternalDragData {
+    format: u16,
+    global: Owned<HGLOBAL>,
+    allowed_effect: DROPEFFECT,
+    /// Whether the shell shows its drag image for the drag.
+    shell_drag_image: bool,
+}
+
+/// A drop source for a drag without a drag image.
+#[implement(IDropSource)]
+struct DropSource;
+
+#[allow(non_snake_case)]
+impl IDropSource_Impl for DropSource_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if fescapepressed.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if !grfkeystate.contains(MK_LBUTTON) {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+fn global_format(format: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: format,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as _,
+    }
+}
+
+fn external_drag_data_object(format: u16, global: Owned<HGLOBAL>) -> Result<IDataObject> {
+    // SAFETY: `format` and `medium` describe `global`, a valid moveable global, and both outlive
+    // the `SetData` call. With `fRelease` set, a successful `SetData` takes ownership of
+    // `global`, so it is forgotten rather than freed; on failure `?` returns and `global` frees
+    // it. The data object keeps the data alive for as long as drop targets can query it.
     unsafe {
         let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
-        let format = FORMATETC {
-            cfFormat: CF_HDROP.0,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as _,
-        };
+        let format = global_format(format);
         let medium = STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as _,
             u: STGMEDIUM_0 { hGlobal: *global },
@@ -1666,12 +1740,96 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
         // `SetData` took ownership of the handle and frees it when the data object is released.
         // Dropping `global` would free it while drop targets can still read it.
         std::mem::forget(global);
-        Ok(SHDoDragDrop(
-            Some(hwnd),
-            &data_object,
-            None::<&IDropSource>,
-            DROPEFFECT_COPY,
-        )?)
+        Ok(data_object)
+    }
+}
+
+/// The format of the data of a drag with an [`ExternalDragPayload::DraggedValue`] payload.
+static DRAGGED_VALUE_FORMAT: LazyLock<u16> = LazyLock::new(|| {
+    register_clipboard_format(windows::core::w!("GPUI internal dragged value")) as u16
+});
+
+/// Stores `process_id` as the data of a drag with an [`ExternalDragPayload::DraggedValue`]
+/// payload, because the format has the same name in every application that uses GPUI.
+fn dragged_value_global(process_id: u32) -> Result<Owned<HGLOBAL>> {
+    // SAFETY: The allocation holds one `u32`, and `GlobalLock` returns memory aligned for any
+    // type. `global` frees the memory on the error path.
+    unsafe {
+        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>())?);
+        let ptr = GlobalLock(*global);
+        anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+        ptr.cast::<u32>().write(process_id);
+        GlobalUnlock(*global).ok();
+        Ok(global)
+    }
+}
+
+fn is_dragged_value_of_process(data_object: &IDataObject, process_id: u32) -> bool {
+    let format = global_format(*DRAGGED_VALUE_FORMAT);
+    // SAFETY: `format` outlives both calls. The medium holds a global that stays valid until
+    // `ReleaseStgMedium`, and it is read only when it holds at least one `u32`.
+    unsafe {
+        if data_object.QueryGetData(&format) != S_OK {
+            return false;
+        }
+        let Some(mut medium) = data_object.GetData(&format).log_err() else {
+            return false;
+        };
+        let global = medium.u.hGlobal;
+        let mut source_process_id = None;
+        if !global.is_invalid() && GlobalSize(global) >= std::mem::size_of::<u32>() {
+            let ptr = GlobalLock(global);
+            if !ptr.is_null() {
+                source_process_id = Some(ptr.cast::<u32>().read());
+                GlobalUnlock(global).ok();
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        source_process_id == Some(process_id)
+    }
+}
+
+/// Runs the OS drag loop for the data of a drag that `start_external_drag` accepted.
+fn start_platform_drag(hwnd: HWND, drag: ExternalDragData) -> Result<ExternalDragResult> {
+    let data_object = external_drag_data_object(drag.format, drag.global)?;
+    // SAFETY: `hwnd` is the source window's handle. `SHDoDragDrop` takes a null drop source, and
+    // both functions write to `effect`, which outlives the call.
+    unsafe {
+        // Declared here because the `windows` crate's `SHDoDragDrop` turns the `HRESULT` into a
+        // `Result`, and `DRAGDROP_S_DROP` and `DRAGDROP_S_CANCEL` are both success codes.
+        windows_core::link!("shell32.dll" "system" fn SHDoDragDrop(
+            hwnd: HWND,
+            pdata: *mut std::ffi::c_void,
+            pdsrc: *mut std::ffi::c_void,
+            dweffect: DROPEFFECT,
+            pdweffect: *mut DROPEFFECT
+        ) -> HRESULT);
+        let mut effect = DROPEFFECT_NONE;
+        let drag_result = if drag.shell_drag_image {
+            SHDoDragDrop(
+                hwnd,
+                data_object.as_raw(),
+                std::ptr::null_mut(),
+                drag.allowed_effect,
+                &mut effect,
+            )
+        } else {
+            // `SHDoDragDrop` shows the shell's default drag image for data without one.
+            let drop_source: IDropSource = DropSource.into();
+            DoDragDrop(&data_object, &drop_source, drag.allowed_effect, &mut effect)
+        };
+        drag_result.ok()?;
+        Ok(if drag_result == DRAGDROP_S_CANCEL {
+            ExternalDragResult::NotDropped {
+                reason: Some(NotDroppedReason::Cancelled),
+            }
+        } else if effect == DROPEFFECT_NONE {
+            ExternalDragResult::NotDropped {
+                reason: Some(NotDroppedReason::NoTarget),
+            }
+        } else {
+            ExternalDragResult::Dropped
+        })
     }
 }
 
@@ -2107,7 +2265,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(window.clone(), Cell::new(DROPEFFECT_COPY));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
@@ -2351,7 +2509,8 @@ mod tests {
     mod input;
 
     use super::{
-        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
+        CaptionButton, ClickState, WindowBorderOffset, dragged_value_global, drop_files_global,
+        external_drag_data_object, is_dragged_value_of_process, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
@@ -3966,5 +4125,30 @@ mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    #[test]
+    fn test_dragged_value_data_is_recognized_only_for_its_process() {
+        use windows::Win32::System::{
+            Ole::{CF_HDROP, OleInitialize},
+            Threading::GetCurrentProcessId,
+        };
+
+        // SAFETY: `OleInitialize` takes a reserved null pointer, and `GetCurrentProcessId` has
+        // no preconditions.
+        let process_id = unsafe {
+            OleInitialize(None).unwrap();
+            GetCurrentProcessId()
+        };
+
+        let global = dragged_value_global(process_id).unwrap();
+        let data_object = external_drag_data_object(*super::DRAGGED_VALUE_FORMAT, global).unwrap();
+        assert!(is_dragged_value_of_process(&data_object, process_id));
+        assert!(!is_dragged_value_of_process(&data_object, process_id + 1));
+
+        let paths = FileDragPaths::new([(PathBuf::from("C:\\dragged.txt"), false)]);
+        let global = drop_files_global(&paths).unwrap();
+        let data_object = external_drag_data_object(CF_HDROP.0, global).unwrap();
+        assert!(!is_dragged_value_of_process(&data_object, process_id));
     }
 }
