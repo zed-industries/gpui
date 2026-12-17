@@ -715,6 +715,107 @@ fragment float4 monochrome_sprite_fragment(
   return color;
 }
 
+struct MonochromeMaskFragmentInput {
+  float4 position [[position]];
+  float2 tile_position;
+  float4 clip_distance;
+  float4 viewport_clip;
+  float4 tile_texel_centers [[flat]];
+};
+
+vertex MonochromeMaskFragmentInput monochrome_mask_vertex(
+    uint vertex_id [[vertex_id]], uint mask_sprite_id [[instance_id]],
+    constant MonochromeSprite *sprites [[buffer(MonochromeMaskInputIndex_Sprites)]],
+    constant MonochromeMaskSprite *mask_sprites [[buffer(MonochromeMaskInputIndex_MaskSprites)]],
+    constant Size_DevicePixels *viewport_size [[buffer(MonochromeMaskInputIndex_ViewportSize)]],
+    constant Size_DevicePixels *mask_size [[buffer(MonochromeMaskInputIndex_MaskTextureSize)]],
+    constant Size_DevicePixels *atlas_size [[buffer(MonochromeMaskInputIndex_AtlasTextureSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  MonochromeMaskSprite entry = mask_sprites[mask_sprite_id];
+  MonochromeSprite sprite = sprites[entry.sprite_index];
+
+  float2 position =
+      unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height) +
+      float2(sprite.bounds.origin.x, sprite.bounds.origin.y);
+  float2 transformed = float2(
+      position.x * sprite.transformation.rotation_scale[0][0] +
+          position.y * sprite.transformation.rotation_scale[0][1] +
+          sprite.transformation.translation[0],
+      position.x * sprite.transformation.rotation_scale[1][0] +
+          position.y * sprite.transformation.rotation_scale[1][1] +
+          sprite.transformation.translation[1]);
+
+  float4 clip_distance = distance_from_clip_rect_transformed(
+      unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
+  float2 vp = float2((float)viewport_size->width, (float)viewport_size->height);
+  float4 viewport_clip = float4(transformed.x, vp.x - transformed.x,
+                                transformed.y, vp.y - transformed.y);
+
+  float2 mask_position = transformed + float2(entry.offset[0], entry.offset[1]);
+  float4 device_position = to_device_position_impl(mask_position, mask_size);
+  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+
+  return MonochromeMaskFragmentInput{
+      device_position,
+      tile_position,
+      clip_distance,
+      viewport_clip,
+      tile_texel_centers(sprite.tile, atlas_size)};
+}
+
+fragment float4 monochrome_mask_fragment(
+    MonochromeMaskFragmentInput input [[stage_in]],
+    texture2d<float> atlas_texture [[texture(MonochromeMaskInputIndex_AtlasTexture)]]) {
+  if (any(input.clip_distance < float4(0.0)) || any(input.viewport_clip < float4(0.0))) {
+    return float4(0.0);
+  }
+
+  constexpr sampler atlas_texture_sampler(mag_filter::linear,
+                                          min_filter::linear);
+  float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
+                               input.tile_texel_centers.zw);
+  float coverage = atlas_texture.sample(atlas_texture_sampler, tile_position).a;
+  return float4(coverage, 0.0, 0.0, 0.0);
+}
+
+struct MonochromeMaskCompositeFragmentInput {
+  float4 position [[position]];
+  float2 mask_uv;
+  float4 color [[flat]];
+};
+
+vertex MonochromeMaskCompositeFragmentInput monochrome_mask_composite_vertex(
+    uint vertex_id [[vertex_id]], uint composite_id [[instance_id]],
+    constant MonochromeMaskComposite *composites
+    [[buffer(MonochromeMaskCompositeInputIndex_Composites)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant Size_DevicePixels *mask_size
+    [[buffer(MonochromeMaskCompositeInputIndex_MaskTextureSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  MonochromeMaskComposite item = composites[composite_id];
+  float2 rect_size = float2((float)item.bounds.size.width, (float)item.bounds.size.height);
+  float2 screen_pos =
+      float2((float)item.bounds.origin.x, (float)item.bounds.origin.y) + unit_vertex * rect_size;
+  float4 device_position = to_device_position_impl(screen_pos, viewport_size);
+  float2 mask_uv = (float2((float)item.mask_origin[0], (float)item.mask_origin[1]) +
+                    unit_vertex * rect_size) /
+                   float2((float)mask_size->width, (float)mask_size->height);
+  float4 color = hsla_to_rgba(item.color);
+
+  return MonochromeMaskCompositeFragmentInput{device_position, mask_uv, color};
+}
+
+fragment float4 monochrome_mask_composite_fragment(
+    MonochromeMaskCompositeFragmentInput input [[stage_in]],
+    texture2d<float> mask_texture [[texture(MonochromeMaskCompositeInputIndex_MaskTexture)]]) {
+  constexpr sampler mask_sampler(mag_filter::nearest, min_filter::nearest);
+  float coverage = mask_texture.sample(mask_sampler, input.mask_uv).r;
+  float4 color = input.color;
+  color.a *= coverage;
+  return color;
+}
+
 struct PolychromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;

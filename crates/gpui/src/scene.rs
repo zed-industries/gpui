@@ -8,8 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges, Hsla, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, Size, TimedTransformation,
+    TransformationMatrix, path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1330,6 +1331,480 @@ impl From<PaintedPath> for Primitive {
     }
 }
 
+/// One sprite drawn into the translucent monochrome coverage mask texture.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
+pub struct MonochromeMaskSprite {
+    /// Index into [`Scene::monochrome_sprites`].
+    pub sprite_index: u32,
+    /// Explicit padding for 8-byte alignment of `offset`.
+    pub pad: u32,
+    /// Shift from screen device pixels to mask-texture device pixels (`mask_origin - screen_origin`).
+    pub offset: [f32; 2],
+}
+
+/// One screen-space region composited from the translucent monochrome coverage mask texture.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
+pub struct MonochromeMaskComposite {
+    /// Screen-space region to composite in device pixels.
+    pub bounds: Bounds<DevicePixels>,
+    /// Origin of this region inside the coverage mask texture (`[x, y]` in device pixels).
+    pub mask_origin: [i32; 2],
+    /// Explicit padding for 16-byte alignment of `color`.
+    pub pad: [u32; 2],
+    /// Color (including alpha) applied once to the union coverage.
+    pub color: Hsla,
+}
+
+/// A pre-pass draw of sprites sharing one atlas texture into the coverage mask texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonochromeMaskPass {
+    /// Atlas texture holding the glyphs referenced by `range`.
+    pub texture_id: AtlasTextureId,
+    /// Range in [`MonochromeMaskPlan::mask_sprites`].
+    pub range: Range<usize>,
+}
+
+/// How one slice of a [`PrimitiveBatch::MonochromeSprites`] executes in the main pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonochromeDrawStep {
+    /// Draw sprites `range` directly with the regular monochrome sprite pipeline.
+    Direct(Range<usize>),
+    /// Composite masked regions `range` from the coverage mask texture.
+    Composite(Range<usize>),
+}
+
+/// Plan for flattening overlapping translucent monochrome sprites via a single coverage pre-pass.
+///
+/// Adjacent glyphs in joining scripts (such as Devanagari's *shirorekha* and Arabic cursive joins)
+/// or overhanging italics intentionally overlap by a pixel or more. Drawing them individually with
+/// `color.a < 1.0` blends the overlap twice (`a + a * (1 - a)`), producing visible seam dots.
+/// This plan groups overlapping same-color translucent glyphs into compact shelf-packed regions
+/// rendered into a single R8 coverage mask with `Max` blending before the main pass, then
+/// composites each region once at its true alpha.
+#[derive(Clone, Debug, Default)]
+pub struct MonochromeMaskPlan {
+    /// Required size of the R8 coverage mask texture (`0x0` when empty).
+    pub mask_size: Size<DevicePixels>,
+    /// Instance data for the coverage mask pre-pass.
+    pub mask_sprites: Vec<MonochromeMaskSprite>,
+    /// Per-atlas-texture draw ranges in `mask_sprites`.
+    pub mask_passes: Vec<MonochromeMaskPass>,
+    /// Instance data for compositing flattened regions in the main pass.
+    pub composites: Vec<MonochromeMaskComposite>,
+    batch_steps: Vec<Range<usize>>,
+    steps: Vec<MonochromeDrawStep>,
+}
+
+impl MonochromeMaskPlan {
+    /// Builds a coverage-mask plan for `scene` within `viewport_size`, packing masked regions up
+    /// to `max_texture_size`. Returns an empty plan when no translucent monochrome sprites overlap.
+    pub fn build(
+        scene: &Scene,
+        viewport_size: Size<DevicePixels>,
+        max_texture_size: Size<DevicePixels>,
+    ) -> Self {
+        if viewport_size.width.0 <= 0
+            || viewport_size.height.0 <= 0
+            || !scene
+                .monochrome_sprites
+                .iter()
+                .any(|sprite| sprite.color.a > 0.0 && sprite.color.a < 1.0)
+        {
+            return Self::default();
+        }
+
+        let mut packer = MaskShelfPacker::new(max_texture_size);
+        let mut mask_sprites = Vec::new();
+        let mut mask_passes: Vec<MonochromeMaskPass> = Vec::new();
+        let mut composites = Vec::new();
+        let mut batch_steps = Vec::new();
+        let mut steps = Vec::new();
+
+        for batch in scene.batches() {
+            let PrimitiveBatch::MonochromeSprites { texture_id, range } = batch else {
+                continue;
+            };
+            let steps_start = steps.len();
+
+            // A batch with fewer than two translucent sprites cannot have overlapping translucent
+            // glyphs, so keep it on the direct fast path without allocating.
+            let translucent_count = scene.monochrome_sprites[range.clone()]
+                .iter()
+                .filter(|sprite| sprite.color.a > 0.0 && sprite.color.a < 1.0)
+                .count();
+            if translucent_count < 2 {
+                push_draw_step(&mut steps, MonochromeDrawStep::Direct(range));
+                batch_steps.push(steps_start..steps.len());
+                continue;
+            }
+
+            // Collect screen-space rects for every sprite in the batch and sort by `min_x` for an
+            // O(N log N) sweep-line connected-component grouping across all colors in the batch.
+            // Including opaque/other-color sprites in the spatial components ensures we never
+            // reorder a masked run across a different-colored sprite that physically overlaps it.
+            let batch_len = range.len();
+            let mut rects: Vec<Option<Bounds<DevicePixels>>> = Vec::with_capacity(batch_len);
+            let mut sweep: Vec<(i32, usize)> = Vec::with_capacity(batch_len);
+            for local in 0..batch_len {
+                let rect = sprite_screen_bounds(
+                    &scene.monochrome_sprites[range.start + local],
+                    viewport_size,
+                );
+                if let Some(rect) = rect {
+                    sweep.push((rect.origin.x.0, local));
+                }
+                rects.push(rect);
+            }
+            sweep.sort_unstable_by_key(|&(min_x, _)| min_x);
+
+            let mut uf = UnionFind::new(batch_len);
+            // Active sprites whose `max_x > current min_x`: `(max_x, local_index)`.
+            let mut active: Vec<(i32, usize)> = Vec::new();
+            for &(min_x, local) in &sweep {
+                let rect = rects[local].unwrap();
+                active.retain(|&(max_x, _)| max_x > min_x);
+                for &(_, other) in &active {
+                    if device_rects_overlap(rects[other].unwrap(), rect) {
+                        uf.union(local, other);
+                    }
+                }
+                active.push((rect.origin.x.0 + rect.size.width.0, local));
+            }
+
+            // Aggregate each connected component's union bounds, color uniformity, and sprite count.
+            struct Component {
+                bounds: Bounds<DevicePixels>,
+                color: Hsla,
+                uniform_translucent: bool,
+                count: usize,
+                composite_index: Option<usize>,
+            }
+            let mut root_to_component = vec![usize::MAX; batch_len];
+            let mut components: Vec<Component> = Vec::new();
+            for local in 0..batch_len {
+                let Some(rect) = rects[local] else {
+                    continue;
+                };
+                let root = uf.find(local);
+                let color = scene.monochrome_sprites[range.start + local].color;
+                let translucent = color.a > 0.0 && color.a < 1.0;
+                if root_to_component[root] == usize::MAX {
+                    root_to_component[root] = components.len();
+                    components.push(Component {
+                        bounds: rect,
+                        color,
+                        uniform_translucent: translucent,
+                        count: 1,
+                        composite_index: None,
+                    });
+                } else {
+                    let comp = &mut components[root_to_component[root]];
+                    comp.bounds = device_rect_union(comp.bounds, rect);
+                    comp.uniform_translucent &= translucent && comp.color == color;
+                    comp.count += 1;
+                }
+            }
+
+            // Pack every multi-sprite uniform-translucent component into the coverage mask texture.
+            let mut masked_flags = vec![false; batch_len];
+            let comp_start = composites.len();
+            let mut component_offsets: Vec<[f32; 2]> = vec![[0.0; 2]; components.len()];
+            for (comp_id, comp) in components.iter_mut().enumerate() {
+                if !comp.uniform_translucent || comp.count < 2 {
+                    continue;
+                }
+                let Some(mask_origin) = packer.allocate(comp.bounds.size) else {
+                    continue;
+                };
+                component_offsets[comp_id] = [
+                    (mask_origin.x.0 - comp.bounds.origin.x.0) as f32,
+                    (mask_origin.y.0 - comp.bounds.origin.y.0) as f32,
+                ];
+                comp.composite_index = Some(composites.len());
+                composites.push(MonochromeMaskComposite {
+                    bounds: comp.bounds,
+                    mask_origin: [mask_origin.x.0, mask_origin.y.0],
+                    pad: [0; 2],
+                    color: comp.color,
+                });
+            }
+            let comp_end = composites.len();
+
+            if comp_start < comp_end {
+                let mask_start = mask_sprites.len();
+                for local in 0..batch_len {
+                    if rects[local].is_none() {
+                        continue;
+                    }
+                    let comp_id = root_to_component[uf.find(local)];
+                    if components[comp_id].composite_index.is_some() {
+                        masked_flags[local] = true;
+                        mask_sprites.push(MonochromeMaskSprite {
+                            sprite_index: (range.start + local) as u32,
+                            pad: 0,
+                            offset: component_offsets[comp_id],
+                        });
+                    }
+                }
+                let mask_end = mask_sprites.len();
+                match mask_passes.last_mut() {
+                    Some(last) if last.texture_id == texture_id && last.range.end == mask_start => {
+                        last.range.end = mask_end;
+                    }
+                    _ => mask_passes.push(MonochromeMaskPass {
+                        texture_id,
+                        range: mask_start..mask_end,
+                    }),
+                }
+            }
+
+            // Emit unmasked sprites directly (none of which spatially overlap any composite in
+            // this batch because mixed-color components were left unmasked), then the composites.
+            let mut direct_start: Option<usize> = None;
+            for (local, is_masked) in masked_flags.into_iter().enumerate() {
+                let sprite_index = range.start + local;
+                if is_masked {
+                    if let Some(start) = direct_start.take() {
+                        push_draw_step(&mut steps, MonochromeDrawStep::Direct(start..sprite_index));
+                    }
+                } else if direct_start.is_none() {
+                    direct_start = Some(sprite_index);
+                }
+            }
+            if let Some(start) = direct_start {
+                push_draw_step(&mut steps, MonochromeDrawStep::Direct(start..range.end));
+            }
+            if comp_start < comp_end {
+                push_draw_step(
+                    &mut steps,
+                    MonochromeDrawStep::Composite(comp_start..comp_end),
+                );
+            }
+            batch_steps.push(steps_start..steps.len());
+        }
+
+        if composites.is_empty() {
+            return Self::default();
+        }
+
+        Self {
+            mask_size: packer.used_size(),
+            mask_sprites,
+            mask_passes,
+            composites,
+            batch_steps,
+            steps,
+        }
+    }
+
+    /// Returns `true` when no translucent monochrome sprites need a coverage mask pass.
+    pub fn is_empty(&self) -> bool {
+        self.composites.is_empty()
+    }
+
+    /// Returns the draw steps for the `batch_index`-th [`PrimitiveBatch::MonochromeSprites`] in
+    /// [`Scene::batches`].
+    pub fn steps_for_batch(&self, batch_index: usize) -> &[MonochromeDrawStep] {
+        self.batch_steps
+            .get(batch_index)
+            .map_or(&[], |range| &self.steps[range.clone()])
+    }
+}
+
+fn push_draw_step(steps: &mut Vec<MonochromeDrawStep>, next: MonochromeDrawStep) {
+    match (steps.last_mut(), next) {
+        (Some(MonochromeDrawStep::Direct(last)), MonochromeDrawStep::Direct(range))
+            if last.end == range.start =>
+        {
+            last.end = range.end;
+        }
+        (Some(MonochromeDrawStep::Composite(last)), MonochromeDrawStep::Composite(range))
+            if last.end == range.start =>
+        {
+            last.end = range.end;
+        }
+        (_, step) => steps.push(step),
+    }
+}
+
+fn sprite_screen_bounds(
+    sprite: &MonochromeSprite,
+    viewport_size: Size<DevicePixels>,
+) -> Option<Bounds<DevicePixels>> {
+    let min_x;
+    let min_y;
+    let max_x;
+    let max_y;
+    if sprite.transformation == TransformationMatrix::unit() {
+        min_x = sprite.bounds.origin.x.0;
+        min_y = sprite.bounds.origin.y.0;
+        max_x = min_x + sprite.bounds.size.width.0;
+        max_y = min_y + sprite.bounds.size.height.0;
+    } else {
+        let x0 = sprite.bounds.origin.x.0;
+        let y0 = sprite.bounds.origin.y.0;
+        let x1 = x0 + sprite.bounds.size.width.0;
+        let y1 = y0 + sprite.bounds.size.height.0;
+        let m = sprite.transformation.rotation_scale;
+        let t = sprite.transformation.translation;
+        let transform = |x: f32, y: f32| {
+            (
+                x * m[0][0] + y * m[0][1] + t[0],
+                x * m[1][0] + y * m[1][1] + t[1],
+            )
+        };
+        let corners = [
+            transform(x0, y0),
+            transform(x1, y0),
+            transform(x0, y1),
+            transform(x1, y1),
+        ];
+        min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        max_x = corners
+            .iter()
+            .map(|p| p.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        max_y = corners
+            .iter()
+            .map(|p| p.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+    }
+
+    let mask = sprite.content_mask.bounds;
+    let left = min_x.max(mask.origin.x.0).max(0.0).floor() as i32;
+    let top = min_y.max(mask.origin.y.0).max(0.0).floor() as i32;
+    let right = max_x
+        .min(mask.origin.x.0 + mask.size.width.0)
+        .min(viewport_size.width.0 as f32)
+        .ceil() as i32;
+    let bottom = max_y
+        .min(mask.origin.y.0 + mask.size.height.0)
+        .min(viewport_size.height.0 as f32)
+        .ceil() as i32;
+
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(Bounds {
+        origin: Point::new(DevicePixels(left), DevicePixels(top)),
+        size: Size {
+            width: DevicePixels(right - left),
+            height: DevicePixels(bottom - top),
+        },
+    })
+}
+
+fn device_rects_overlap(a: Bounds<DevicePixels>, b: Bounds<DevicePixels>) -> bool {
+    a.origin.x.0 < b.origin.x.0 + b.size.width.0
+        && b.origin.x.0 < a.origin.x.0 + a.size.width.0
+        && a.origin.y.0 < b.origin.y.0 + b.size.height.0
+        && b.origin.y.0 < a.origin.y.0 + a.size.height.0
+}
+
+fn device_rect_union(a: Bounds<DevicePixels>, b: Bounds<DevicePixels>) -> Bounds<DevicePixels> {
+    let left = a.origin.x.0.min(b.origin.x.0);
+    let top = a.origin.y.0.min(b.origin.y.0);
+    let right = (a.origin.x.0 + a.size.width.0).max(b.origin.x.0 + b.size.width.0);
+    let bottom = (a.origin.y.0 + a.size.height.0).max(b.origin.y.0 + b.size.height.0);
+    Bounds {
+        origin: Point::new(DevicePixels(left), DevicePixels(top)),
+        size: Size {
+            width: DevicePixels(right - left),
+            height: DevicePixels(bottom - top),
+        },
+    }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+struct MaskShelfPacker {
+    max_size: Size<DevicePixels>,
+    cursor_x: i32,
+    cursor_y: i32,
+    shelf_height: i32,
+    used_width: i32,
+    used_height: i32,
+}
+
+impl MaskShelfPacker {
+    const PADDING: i32 = 1;
+
+    fn new(max_size: Size<DevicePixels>) -> Self {
+        Self {
+            max_size,
+            cursor_x: 0,
+            cursor_y: 0,
+            shelf_height: 0,
+            used_width: 0,
+            used_height: 0,
+        }
+    }
+
+    fn allocate(&mut self, rect_size: Size<DevicePixels>) -> Option<Point<DevicePixels>> {
+        let w = rect_size.width.0;
+        let h = rect_size.height.0;
+        if w <= 0 || h <= 0 || w > self.max_size.width.0 || h > self.max_size.height.0 {
+            return None;
+        }
+        let x_pad = if self.cursor_x > 0 { Self::PADDING } else { 0 };
+        if self.cursor_x + x_pad + w > self.max_size.width.0 {
+            self.cursor_y += self.shelf_height + Self::PADDING;
+            self.cursor_x = 0;
+            self.shelf_height = 0;
+        }
+        if self.cursor_y + h > self.max_size.height.0 {
+            return None;
+        }
+        let x = if self.cursor_x > 0 {
+            self.cursor_x + Self::PADDING
+        } else {
+            0
+        };
+        let y = self.cursor_y;
+        self.cursor_x = x + w;
+        self.shelf_height = self.shelf_height.max(h);
+        self.used_width = self.used_width.max(self.cursor_x);
+        self.used_height = self.used_height.max(y + h);
+        Some(Point::new(DevicePixels(x), DevicePixels(y)))
+    }
+
+    fn used_size(&self) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(self.used_width),
+            height: DevicePixels(self.used_height),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,5 +2071,172 @@ mod tests {
         assert_eq!(nested.quads.len(), first.quads.len());
         assert_eq!(nested.underlines.len(), first.underlines.len());
         assert_eq!(nested.native_views.len(), first.native_views.len());
+    }
+
+    fn mono_sprite(x: f32, width: f32, alpha: f32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size: size(DevicePixels(10), DevicePixels(10)),
+                },
+            },
+            bounds: Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(10.)),
+                size: size(ScaledPixels(width), ScaledPixels(20.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(500.), ScaledPixels(500.)),
+                },
+            },
+            color: Hsla {
+                h: 0.,
+                s: 0.,
+                l: 1.,
+                a: alpha,
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    #[test]
+    fn monochrome_mask_plan_skips_opaque_and_non_overlapping_translucent_sprites() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(mono_sprite(0., 10., 1.0));
+        scene.insert_primitive(mono_sprite(8., 10., 1.0));
+        scene.insert_primitive(mono_sprite(30., 10., 0.5));
+        scene.insert_primitive(mono_sprite(45., 10., 0.5));
+        scene.finish();
+
+        let plan = MonochromeMaskPlan::build(
+            &scene,
+            size(DevicePixels(500), DevicePixels(500)),
+            size(DevicePixels(2048), DevicePixels(2048)),
+        );
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn monochrome_mask_plan_groups_overlapping_translucent_sprites_only() {
+        let mut scene = Scene::default();
+        // Two overlapping translucent glyphs (x=10..22 and x=20..32) + one isolated (x=50..60)
+        scene.insert_primitive(mono_sprite(10., 12., 0.5));
+        scene.insert_primitive(mono_sprite(20., 12., 0.5));
+        scene.insert_primitive(mono_sprite(50., 10., 0.5));
+        scene.finish();
+
+        let plan = MonochromeMaskPlan::build(
+            &scene,
+            size(DevicePixels(500), DevicePixels(500)),
+            size(DevicePixels(2048), DevicePixels(2048)),
+        );
+        assert!(!plan.is_empty());
+        assert_eq!(plan.composites.len(), 1);
+        assert_eq!(
+            plan.composites[0].bounds,
+            Bounds {
+                origin: point(DevicePixels(10), DevicePixels(10)),
+                size: size(DevicePixels(22), DevicePixels(20)),
+            }
+        );
+        // Scene::finish() assigns non-overlapping sprites (x=10 and x=50) draw order 0 and the
+        // overlapping sprite (x=20) draw order 1, so x=50 sits at index 1 between x=10 and x=20.
+        assert_eq!(plan.mask_sprites.len(), 2);
+        assert_eq!(
+            plan.steps_for_batch(0),
+            &[
+                MonochromeDrawStep::Direct(1..2),
+                MonochromeDrawStep::Composite(0..1),
+            ]
+        );
+    }
+
+    #[test]
+    fn monochrome_mask_plan_handles_multi_color_interleaved_orders() {
+        let mut scene = Scene::default();
+        // Word 1 (white @ 0.5): two overlapping glyphs at x=10..22 and x=20..32
+        scene.insert_primitive(mono_sprite(10., 12., 0.5));
+        scene.insert_primitive(mono_sprite(20., 12., 0.5));
+        // Word 2 (colored @ 0.5): two overlapping glyphs at x=100..112 and x=110..122
+        let mut tinted_a = mono_sprite(100., 12., 0.5);
+        tinted_a.color.h = 0.25;
+        tinted_a.color.s = 1.0;
+        let mut tinted_b = mono_sprite(110., 12., 0.5);
+        tinted_b.color.h = 0.25;
+        tinted_b.color.s = 1.0;
+        scene.insert_primitive(tinted_a);
+        scene.insert_primitive(tinted_b);
+        scene.finish();
+
+        // After finish(), order 0 holds [white@10, tinted@100] and order 1 holds
+        // [white@20, tinted@110], interleaving colors across orders.
+        let plan = MonochromeMaskPlan::build(
+            &scene,
+            size(DevicePixels(500), DevicePixels(500)),
+            size(DevicePixels(2048), DevicePixels(2048)),
+        );
+        assert_eq!(plan.composites.len(), 2);
+        assert_eq!(plan.mask_sprites.len(), 4);
+        assert_eq!(
+            plan.steps_for_batch(0),
+            &[MonochromeDrawStep::Composite(0..2)]
+        );
+    }
+
+    #[test]
+    fn monochrome_mask_plan_preserves_order_for_overlapping_different_colors() {
+        let mut scene = Scene::default();
+        // Two overlapping sprites of DIFFERENT colors on the same pixels must stay direct.
+        scene.insert_primitive(mono_sprite(10., 12., 0.5));
+        let mut other = mono_sprite(14., 12., 0.5);
+        other.color.h = 0.5;
+        other.color.s = 1.0;
+        scene.insert_primitive(other);
+        scene.finish();
+
+        let plan = MonochromeMaskPlan::build(
+            &scene,
+            size(DevicePixels(500), DevicePixels(500)),
+            size(DevicePixels(2048), DevicePixels(2048)),
+        );
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn monochrome_mask_plan_handles_layered_sprites_with_shared_draw_order() {
+        let mut scene = Scene::default();
+        // Text lines are painted inside a layer (`push_layer`/`pop_layer`), which gives every
+        // glyph in the line the same `DrawOrder` even when adjacent glyphs overlap.
+        scene.push_layer();
+        scene.insert_primitive(mono_sprite(10., 12., 0.5));
+        scene.insert_primitive(mono_sprite(20., 12., 0.5));
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(
+            scene.monochrome_sprites[0].order,
+            scene.monochrome_sprites[1].order
+        );
+        let plan = MonochromeMaskPlan::build(
+            &scene,
+            size(DevicePixels(500), DevicePixels(500)),
+            size(DevicePixels(2048), DevicePixels(2048)),
+        );
+        assert_eq!(plan.composites.len(), 1);
+        assert_eq!(plan.mask_sprites.len(), 2);
+        assert_eq!(
+            plan.steps_for_batch(0),
+            &[MonochromeDrawStep::Composite(0..1)]
+        );
     }
 }

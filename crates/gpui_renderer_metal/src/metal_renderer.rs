@@ -1,11 +1,12 @@
-use crate::metal_atlas::MetalAtlas;
+use crate::metal_atlas::{MAX_TEXTURE_SIZE, MetalAtlas};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, MonochromeDrawStep, MonochromeMaskPlan,
+    PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -134,12 +135,15 @@ pub struct MetalRenderer {
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_mask_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_mask_composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    monochrome_mask_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
@@ -329,6 +333,22 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             true,
         )?;
+        let monochrome_mask_pipeline_state = build_monochrome_mask_pipeline_state(
+            &device,
+            &library,
+            "monochrome_mask",
+            "monochrome_mask_vertex",
+            "monochrome_mask_fragment",
+        )?;
+        let monochrome_mask_composite_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "monochrome_mask_composite",
+            "monochrome_mask_composite_vertex",
+            "monochrome_mask_composite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -396,12 +416,15 @@ impl MetalRenderer {
             opaque_quads_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
+            monochrome_mask_pipeline_state,
+            monochrome_mask_composite_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            monochrome_mask_texture: None,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -518,26 +541,29 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let mask_plan = MonochromeMaskPlan::build(scene, viewport_size, MAX_TEXTURE_SIZE);
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
+        let instance_bindings =
+            write_instances(scene, &mask_plan, &mut writer).with_context(|| {
+                format!(
+                    "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                    scene.paths.len(),
+                    scene.shadows.len(),
+                    scene.quads.len(),
+                    scene.underlines.len(),
+                    scene.monochrome_sprites.len(),
+                    scene.polychrome_sprites.len(),
+                    scene.surfaces.len(),
+                )
+            })?;
         let mut surface_textures = Vec::new();
         let command_buffer = self.draw_primitives_to_texture(
             scene,
+            &mask_plan,
             &instance_bindings,
             texture,
             viewport_size,
@@ -702,6 +728,7 @@ impl MetalRenderer {
     fn draw_primitives_to_texture(
         &mut self,
         scene: &Scene,
+        mask_plan: &MonochromeMaskPlan,
         instance_bindings: &InstanceBindings,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
@@ -711,6 +738,21 @@ impl MetalRenderer {
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
+
+        let mask_texture = if !mask_plan.is_empty() {
+            let mask_texture = self.monochrome_mask_texture_matching(mask_plan.mask_size)?;
+            self.draw_monochrome_mask_pass(
+                mask_plan,
+                instance_bindings,
+                &command_buffer,
+                &mask_texture,
+                viewport_size,
+            )?;
+            Some(mask_texture)
+        } else {
+            None
+        };
+
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
@@ -747,6 +789,7 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut mono_batch_index = 0;
         for batch in scene.batches() {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -788,13 +831,36 @@ impl MetalRenderer {
                 PrimitiveBatch::Underlines(range) => {
                     self.draw_underlines(range, instance_bindings, &command_encoder)
                 }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                    if let Some(mask_texture) = &mask_texture {
+                        for step in mask_plan.steps_for_batch(mono_batch_index) {
+                            match step {
+                                MonochromeDrawStep::Direct(direct_range) => self
+                                    .draw_monochrome_sprites(
+                                        texture_id,
+                                        direct_range.clone(),
+                                        instance_bindings,
+                                        &command_encoder,
+                                    ),
+                                MonochromeDrawStep::Composite(comp_range) => self
+                                    .draw_monochrome_mask_composites(
+                                        comp_range.clone(),
+                                        mask_texture,
+                                        instance_bindings,
+                                        &command_encoder,
+                                    ),
+                            }
+                        }
+                    } else {
+                        self.draw_monochrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        );
+                    }
+                    mono_batch_index += 1;
+                }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => self
                     .draw_polychrome_sprites(
                         texture_id,
@@ -857,6 +923,188 @@ impl MetalRenderer {
             .context("allocating depth texture")?;
         self.depth_texture = Some(depth_texture.clone());
         Ok(depth_texture)
+    }
+
+    fn monochrome_mask_texture_matching(
+        &mut self,
+        required: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let req_w = (required.width.0.max(1) as usize)
+            .next_power_of_two()
+            .min(MAX_TEXTURE_SIZE.width.0 as usize);
+        let req_h = (required.height.0.max(1) as usize)
+            .next_power_of_two()
+            .min(MAX_TEXTURE_SIZE.height.0 as usize);
+        if let Some(mask_texture) = &self.monochrome_mask_texture
+            && mask_texture.width() >= required.width.0 as usize
+            && mask_texture.height() >= required.height.0 as usize
+        {
+            return Ok(mask_texture.clone());
+        }
+        let width = self
+            .monochrome_mask_texture
+            .as_ref()
+            .map_or(req_w, |tex| tex.width().max(req_w));
+        let height = self
+            .monochrome_mask_texture
+            .as_ref()
+            .map_or(req_h, |tex| tex.height().max(req_h));
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: Dimensions are positive and bounded by MAX_TEXTURE_SIZE.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::R8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let mask_texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating monochrome coverage mask texture")?;
+        self.monochrome_mask_texture = Some(mask_texture.clone());
+        Ok(mask_texture)
+    }
+
+    fn draw_monochrome_mask_pass(
+        &self,
+        mask_plan: &MonochromeMaskPlan,
+        instance_bindings: &InstanceBindings,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        mask_texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<()> {
+        let mask_size = size(
+            DevicePixels(mask_texture.width() as i32),
+            DevicePixels(mask_texture.height() as i32),
+        );
+        let pass_descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: Color attachment 0 is valid on every Metal render pass descriptor.
+        let color_attachment = unsafe {
+            pass_descriptor
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+        };
+        color_attachment.setTexture(Some(mask_texture));
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setStoreAction(MTLStoreAction::Store);
+        color_attachment.setClearColor(MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha: 0.,
+        });
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&pass_descriptor)
+            .context("creating monochrome mask render command encoder")?;
+        encoder.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: mask_texture.width() as f64,
+            height: mask_texture.height() as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        encoder.setRenderPipelineState(&self.monochrome_mask_pipeline_state);
+        // SAFETY: All bound buffers and sizes match the `monochrome_mask_vertex` / `fragment`
+        // shader slots and live until `command_buffer` completes.
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.monochrome_sprites.buffer),
+                instance_bindings.monochrome_sprites.offset,
+                MonochromeMaskInputIndex::Sprites as usize,
+            );
+            encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.monochrome_mask_sprites.buffer),
+                instance_bindings.monochrome_mask_sprites.offset,
+                MonochromeMaskInputIndex::MaskSprites as usize,
+            );
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                MonochromeMaskInputIndex::ViewportSize as usize,
+            );
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&mask_size).cast(),
+                mem::size_of_val(&mask_size),
+                MonochromeMaskInputIndex::MaskTextureSize as usize,
+            );
+        }
+        for pass in &mask_plan.mask_passes {
+            if pass.range.is_empty() {
+                continue;
+            }
+            let Some(texture) = self.sprite_atlas.metal_texture(pass.texture_id) else {
+                continue;
+            };
+            let atlas_size = size(
+                DevicePixels(texture.width() as i32),
+                DevicePixels(texture.height() as i32),
+            );
+            // SAFETY: Atlas size and texture match the shader's slots for this draw.
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&atlas_size).cast(),
+                    mem::size_of_val(&atlas_size),
+                    MonochromeMaskInputIndex::AtlasTextureSize as usize,
+                );
+                encoder.setFragmentTexture_atIndex(
+                    Some(&texture),
+                    MonochromeMaskInputIndex::AtlasTexture as usize,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    pass.range.len(),
+                    pass.range.start,
+                );
+            }
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    fn draw_monochrome_mask_composites(
+        &self,
+        composites: Range<usize>,
+        mask_texture: &ProtocolObject<dyn MTLTexture>,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        if composites.is_empty() {
+            return;
+        }
+        let mask_size = size(
+            DevicePixels(mask_texture.width() as i32),
+            DevicePixels(mask_texture.height() as i32),
+        );
+        command_encoder.setRenderPipelineState(&self.monochrome_mask_composite_pipeline_state);
+        // SAFETY: Composites buffer, mask size and texture match the shader slots and remain alive
+        // until the command buffer completes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.monochrome_mask_composites.buffer),
+                instance_bindings.monochrome_mask_composites.offset,
+                MonochromeMaskCompositeInputIndex::Composites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&mask_size).cast(),
+                mem::size_of_val(&mask_size),
+                MonochromeMaskCompositeInputIndex::MaskTextureSize as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(mask_texture),
+                MonochromeMaskCompositeInputIndex::MaskTexture as usize,
+            );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                composites.len(),
+                composites.start,
+            );
+        }
     }
 
     fn draw_opaque_quads(
@@ -1392,6 +1640,40 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
+fn build_monochrome_mask_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
+        .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::R8Unorm);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Max);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Max);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
     write_depth: bool,
@@ -1418,12 +1700,18 @@ struct InstanceBindings {
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
+    monochrome_mask_sprites: InstanceBinding,
+    monochrome_mask_composites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(
+    scene: &Scene,
+    mask_plan: &MonochromeMaskPlan,
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
     let mut path_tiles = Vec::new();
@@ -1438,6 +1726,8 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         shadows: writer.write(&scene.shadows)?,
         underlines: writer.write(&scene.underlines)?,
         monochrome_sprites: writer.write(&scene.monochrome_sprites)?,
+        monochrome_mask_sprites: writer.write(&mask_plan.mask_sprites)?,
+        monochrome_mask_composites: writer.write(&mask_plan.composites)?,
         polychrome_sprites: writer.write(&scene.polychrome_sprites)?,
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
@@ -1618,6 +1908,23 @@ enum SpriteInputIndex {
     Sprites = 2,
     AtlasTextureSize = 3,
     AtlasTexture = 4,
+}
+
+#[repr(C)]
+enum MonochromeMaskInputIndex {
+    Sprites = 0,
+    MaskSprites = 1,
+    ViewportSize = 2,
+    MaskTextureSize = 3,
+    AtlasTextureSize = 4,
+    AtlasTexture = 5,
+}
+
+#[repr(C)]
+enum MonochromeMaskCompositeInputIndex {
+    Composites = 2,
+    MaskTextureSize = 3,
+    MaskTexture = 4,
 }
 
 #[repr(C)]
@@ -1910,6 +2217,102 @@ mod tests {
         assert_eq!(
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image
+        );
+    }
+
+    #[test]
+    fn overlapping_translucent_monochrome_sprites_do_not_double_blend() {
+        use gpui::{Hsla, MonochromeSprite, PlatformAtlas};
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let atlas = renderer.sprite_atlas();
+        let tile_size = size(DevicePixels(16), DevicePixels(16));
+        let tile = atlas
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("test_metal_mono_mask_solid"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 16 * 16]),
+                    )))
+                },
+            )
+            .unwrap()
+            .expect("monochrome tile should allocate");
+
+        let viewport = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
+        };
+        let sprite = |x: f32, y: f32, color: Hsla| MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(x),
+                    y: ScaledPixels(y),
+                },
+                size: size(ScaledPixels(16.0), ScaledPixels(16.0)),
+            },
+            content_mask: ContentMask { bounds: viewport },
+            color,
+            tile,
+            transformation: gpui::TransformationMatrix::unit(),
+        };
+
+        let half_white = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 0.5,
+        };
+        let half_red = Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+        let half_blue = Hsla {
+            h: 2.0 / 3.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(sprite(4.0, 4.0, half_white));
+        scene.insert_primitive(sprite(12.0, 4.0, half_white));
+        scene.insert_primitive(sprite(4.0, 32.0, half_red));
+        scene.insert_primitive(sprite(12.0, 32.0, half_blue));
+        scene.finish();
+
+        let image = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))
+            .unwrap();
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        let left = pixel(8, 12);
+        let overlap = pixel(16, 12);
+        let right = pixel(24, 12);
+        assert!(
+            left[0] > 100 && left[0] < 160,
+            "unexpected alpha 0.5 pixel: {left:?}"
+        );
+        assert_eq!(
+            overlap, left,
+            "overlapping same-color translucent sprites should not double-blend (left={left:?}, overlap={overlap:?})"
+        );
+        assert_eq!(right, left);
+
+        let diff_overlap = pixel(16, 40);
+        let [blue, _green, red, _alpha] = diff_overlap;
+        assert!(
+            blue > red + 30,
+            "blue over red should keep blue dominant, got {diff_overlap:?}"
         );
     }
 }

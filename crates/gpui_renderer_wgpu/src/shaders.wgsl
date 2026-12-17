@@ -84,7 +84,10 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    mono_sprite_base: u32,
+    mask_size: vec2<f32>,
+    pad0: u32,
+    pad1: u32,
 }
 
 struct GammaParams {
@@ -1474,6 +1477,101 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
+    return blend_color(input.color, alpha_corrected);
+}
+
+// --- monochrome coverage mask --- //
+
+struct MonochromeMaskSprite {
+    sprite_index: u32,
+    pad: u32,
+    offset: vec2<f32>,
+}
+
+struct MonochromeMaskComposite {
+    bounds_origin: vec2<i32>,
+    bounds_size: vec2<i32>,
+    mask_origin: vec2<i32>,
+    pad: vec2<u32>,
+    color: Hsla,
+}
+
+struct MonoMaskVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) tile_position: vec2<f32>,
+    @location(1) @interpolate(flat) tile_texel_centers: vec4<f32>,
+    @location(2) clip_distances: vec4<f32>,
+    @location(3) viewport_clip: vec4<f32>,
+}
+
+@vertex
+fn vs_mono_mask(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoMaskVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let entry = load_mono_mask_sprite(instance_id);
+    let sprite = load_mono_mask_source_sprite(entry.sprite_index);
+
+    let position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+    let transformed = transpose(sprite.transformation.rotation_scale) * position + sprite.transformation.translation;
+    let mask_position = transformed + entry.offset;
+    let ndc = mask_position / globals.mask_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+
+    var out = MonoMaskVarying();
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    out.tile_texel_centers = tile_texel_centers(sprite.tile);
+    out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    out.viewport_clip = vec4<f32>(
+        transformed.x,
+        globals.viewport_size.x - transformed.x,
+        transformed.y,
+        globals.viewport_size.y - transformed.y,
+    );
+    return out;
+}
+
+@fragment
+fn fs_mono_mask(input: MonoMaskVarying) -> @location(0) vec4<f32> {
+    let tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    let sample = textureSample(t_sprite, s_sprite, tile_position).r;
+
+    if (any(input.clip_distances < vec4<f32>(0.0)) || any(input.viewport_clip < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    return vec4<f32>(sample, 0.0, 0.0, 0.0);
+}
+
+struct MonoMaskCompositeVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) mask_uv: vec2<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vs_mono_mask_composite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoMaskCompositeVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let item = load_mono_mask_composite(instance_id);
+    let rect_size = vec2<f32>(f32(item.bounds_size.x), f32(item.bounds_size.y));
+    let screen_pos = vec2<f32>(f32(item.bounds_origin.x), f32(item.bounds_origin.y)) + unit_vertex * rect_size;
+    let mask_pos = vec2<f32>(f32(item.mask_origin.x), f32(item.mask_origin.y)) + unit_vertex * rect_size;
+
+    var out = MonoMaskCompositeVarying();
+    out.position = to_device_position_impl(screen_pos);
+    out.mask_uv = mask_pos / globals.mask_size;
+    out.color = hsla_to_rgba(item.color);
+    return out;
+}
+
+@fragment
+fn fs_mono_mask_composite(input: MonoMaskCompositeVarying) -> @location(0) vec4<f32> {
+    let coverage = textureSample(t_sprite, s_sprite, input.mask_uv).r;
+    let alpha_corrected = apply_contrast_and_gamma_correction(
+        coverage,
+        input.color.rgb,
+        gamma_params.grayscale_enhanced_contrast,
+        gamma_params.gamma_ratios,
+    );
     return blend_color(input.color, alpha_corrected);
 }
 

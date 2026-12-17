@@ -284,3 +284,27 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_corners(&cursor),
     );
 }
+
+fn load_mono_mask_sprite(instance_id: u32) -> MonochromeMaskSprite {
+    var cursor = instance_cursor(instance_id * 4u);
+    return MonochromeMaskSprite(
+        read_word(&cursor),
+        read_word(&cursor),
+        read_vec2_f32(&cursor),
+    );
+}
+
+fn load_mono_mask_source_sprite(index: u32) -> MonochromeSprite {
+    return load_mono_sprite(globals.mono_sprite_base + index);
+}
+
+fn load_mono_mask_composite(instance_id: u32) -> MonochromeMaskComposite {
+    var cursor = instance_cursor(instance_id * 12u);
+    return MonochromeMaskComposite(
+        read_vec2_i32(&cursor),
+        read_vec2_i32(&cursor),
+        read_vec2_i32(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
+        read_hsla(&cursor),
+    );
+}

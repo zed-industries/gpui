@@ -120,6 +120,47 @@ pub(crate) fn text_scripts() -> SceneSpec {
     )
 }
 
+pub(crate) fn text_translucent() -> SceneSpec {
+    SceneSpec::new(
+        "text_translucent",
+        "Joining scripts and italic Latin at 32 px across alpha levels from 1.0 down to 0.2 \
+         (rows). Adjacent Devanagari letters overlap on their top bar (shirorekha) and adjacent \
+         Arabic letters overlap at cursive joins. Translucent runs must composite with uniform \
+         opacity across those joins, never showing brighter or darker seam dots where neighbouring \
+         glyphs meet.",
+        size(px(760.), px(420.)),
+        |palette, _, cx| {
+            let palette = *palette;
+            element_view(cx, move |_, _| {
+                let alphas = [1.0f32, 0.6, 0.35, 0.2];
+                let rows = alphas.into_iter().map(|alpha| {
+                    let tint = palette.text.opacity(alpha);
+                    labeled_row(
+                        &palette,
+                        format!("alpha {alpha}"),
+                        div()
+                            .flex()
+                            .gap_6()
+                            .items_baseline()
+                            .text_size(px(32.))
+                            .text_color(tint)
+                            .child("बादल-बादल हैं दोनों")
+                            .child("مرحبا بالعالم")
+                            .child(
+                                div()
+                                    .font(face(UI_FONT, FontWeight::NORMAL, FontStyle::Italic))
+                                    .child("fluffy"),
+                            ),
+                    )
+                });
+                scene_root(&palette, "text_translucent")
+                    .gap_4()
+                    .children(rows)
+            })
+        },
+    )
+}
+
 pub(crate) fn text_sizes() -> SceneSpec {
     SceneSpec::new(
         "text_sizes",

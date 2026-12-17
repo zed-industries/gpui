@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeDrawStep, MonochromeMaskPlan,
+    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -67,7 +68,10 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    mono_sprite_base: u32,
+    mask_size: [f32; 2],
+    pad0: u32,
+    pad1: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -75,6 +79,12 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct MonochromeMaskTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
 }
 
 #[repr(C)]
@@ -129,6 +139,8 @@ struct WgpuPipelines {
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
+    mono_mask: wgpu::RenderPipeline,
+    mono_mask_composite: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
@@ -160,12 +172,18 @@ struct InstanceAllocation {
     first_instance: u32,
 }
 
+struct MonoSpriteBindings {
+    sprites: InstanceBinding,
+    mask: Option<InstanceBinding>,
+    composites: Option<InstanceBinding>,
+}
+
 struct InstanceBindings {
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
     underlines: InstanceBinding,
-    monochrome_sprites: InstanceBinding,
+    monochrome_sprites: MonoSpriteBindings,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
 }
@@ -174,6 +192,7 @@ struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
+    mono_mask: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
 }
@@ -200,6 +219,7 @@ struct WgpuResources {
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
+    mask_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
@@ -225,6 +245,7 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    monochrome_mask_texture: Option<MonochromeMaskTexture>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
@@ -661,6 +682,24 @@ impl WgpuRendererCore {
             })
         };
 
+        let mono_mask = if uses_texture_instance_data {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mono_mask_layout"),
+                entries: &[instance_data_entry],
+            })
+        } else {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mono_mask_layout"),
+                entries: &[
+                    instance_data_entry,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        ..instance_data_entry
+                    },
+                ],
+            })
+        };
+
         let texture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture_layout"),
             entries: &[
@@ -731,6 +770,7 @@ impl WgpuRendererCore {
             globals,
             instances,
             path_tiles,
+            mono_mask,
             texture,
             surfaces,
         }
@@ -974,6 +1014,73 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let mono_mask = {
+            let bind_group_layouts = [
+                Some(&layouts.globals),
+                Some(&layouts.mono_mask),
+                Some(&layouts.texture),
+            ];
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mono_mask_layout"),
+                bind_group_layouts: &bind_group_layouts,
+                immediate_size: 0,
+            });
+            let max_blend = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("mono_mask"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader_module,
+                    entry_point: Some("vs_mono_mask"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_module,
+                    entry_point: Some("fs_mono_mask"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: Some(wgpu::BlendState {
+                            color: max_blend,
+                            alpha: max_blend,
+                        }),
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let mono_mask_composite = create_pipeline(
+            "mono_mask_composite",
+            "vs_mono_mask_composite",
+            "fs_mono_mask_composite",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let subpixel_sprites = if let Some(subpixel_module) = &subpixel_shader_module {
             let subpixel_blend = wgpu::BlendState {
                 color: wgpu::BlendComponent {
@@ -1041,6 +1148,8 @@ impl WgpuRendererCore {
             path_tiles,
             underlines,
             mono_sprites,
+            mono_mask,
+            mono_mask_composite,
             subpixel_sprites,
             poly_sprites,
             surfaces,
@@ -1256,6 +1365,12 @@ impl WgpuRendererCore {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mask_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
         let uniform_alignment = device.limits().min_uniform_buffer_offset_alignment as u64;
         let globals_size = std::mem::size_of::<GlobalParams>() as u64;
         let gamma_size = std::mem::size_of::<GammaParams>() as u64;
@@ -1336,6 +1451,7 @@ impl WgpuRendererCore {
                 pipelines,
                 bind_group_layouts,
                 atlas_sampler,
+                mask_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
                 globals_buffer,
                 globals_bind_group,
@@ -1353,6 +1469,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            monochrome_mask_texture: None,
             #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
             target_format,
             max_texture_size,
@@ -1431,9 +1548,18 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        let max_dim = DevicePixels(self.max_texture_size.min(i32::MAX as u32) as i32);
+        let mask_plan = MonochromeMaskPlan::build(
+            scene,
+            size,
+            Size {
+                width: max_dim,
+                height: max_dim,
+            },
+        );
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances(scene, &mask_plan, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1446,6 +1572,17 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
+        let mask_size = if !mask_plan.is_empty() {
+            self.ensure_monochrome_mask_texture(mask_plan.mask_size);
+            let tex = &self
+                .monochrome_mask_texture
+                .as_ref()
+                .context("monochrome mask texture missing")?
+                .texture;
+            [tex.width() as f32, tex.height() as f32]
+        } else {
+            [1.0, 1.0]
+        };
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
@@ -1454,7 +1591,10 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            mono_sprite_base: instance_bindings.monochrome_sprites.sprites.first_instance,
+            mask_size,
+            pad0: 0,
+            pad1: 0,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1479,6 +1619,46 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+
+        if !mask_plan.is_empty()
+            && let Some(mask_texture) = &self.monochrome_mask_texture
+            && let Some(mask_instances) = &instance_bindings.monochrome_sprites.mask
+        {
+            let mut mask_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mono_mask_pass"),
+                timestamp_writes: queries
+                    .as_deref_mut()
+                    .and_then(|queries| queries.timestamp_writes()),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &mask_texture.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            if let Some(queries) = queries.as_deref_mut() {
+                queries.pass_began(&mut mask_pass);
+            }
+            mask_pass.set_viewport(0.0, 0.0, mask_size[0], mask_size[1], 0.0, 1.0);
+            mask_pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+            for pass_draw in &mask_plan.mask_passes {
+                self.draw_sprites(
+                    mask_instances,
+                    pass_draw.texture_id,
+                    &self.resources().pipelines.mono_mask,
+                    instance_range(pass_draw.range.clone()),
+                    &mut mask_pass,
+                )?;
+            }
+            if let Some(queries) = queries.as_deref_mut() {
+                queries.pass_ending(&mut mask_pass);
+            }
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1521,6 +1701,7 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
+            let mut mono_batch_index = 0;
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -1575,13 +1756,49 @@ impl WgpuRendererCore {
                         &mut pass,
                     ),
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
+                        if !mask_plan.is_empty()
+                            && let Some(mask_texture) = &self.monochrome_mask_texture
+                            && let Some(composites) =
+                                &instance_bindings.monochrome_sprites.composites
+                        {
+                            for step in mask_plan.steps_for_batch(mono_batch_index) {
+                                match step {
+                                    MonochromeDrawStep::Direct(direct_range) => {
+                                        self.draw_sprites(
+                                            &instance_bindings.monochrome_sprites.sprites,
+                                            texture_id,
+                                            &self.resources().pipelines.mono_sprites,
+                                            instance_range(direct_range.clone()),
+                                            &mut pass,
+                                        )?;
+                                    }
+                                    MonochromeDrawStep::Composite(comp_range) => {
+                                        let r = instance_range(comp_range.clone());
+                                        if !r.is_empty() {
+                                            pass.set_pipeline(
+                                                &self.resources().pipelines.mono_mask_composite,
+                                            );
+                                            pass.set_bind_group(1, &composites.bind_group, &[]);
+                                            pass.set_bind_group(2, &mask_texture.bind_group, &[]);
+                                            pass.draw(
+                                                0..4,
+                                                composites.first_instance + r.start
+                                                    ..composites.first_instance + r.end,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.draw_sprites(
+                                &instance_bindings.monochrome_sprites.sprites,
+                                texture_id,
+                                &self.resources().pipelines.mono_sprites,
+                                instance_range(range),
+                                &mut pass,
+                            )?;
+                        }
+                        mono_batch_index += 1;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                         let resources = self.resources();
@@ -1660,9 +1877,71 @@ impl WgpuRendererCore {
         self.depth_texture = Some(DepthTexture { texture, view });
     }
 
+    fn ensure_monochrome_mask_texture(&mut self, required: Size<DevicePixels>) {
+        let req_w = (required.width.0.max(1) as u32)
+            .next_power_of_two()
+            .min(self.max_texture_size);
+        let req_h = (required.height.0.max(1) as u32)
+            .next_power_of_two()
+            .min(self.max_texture_size);
+        if let Some(mask) = &self.monochrome_mask_texture
+            && mask.texture.width() >= required.width.0.max(1) as u32
+            && mask.texture.height() >= required.height.0.max(1) as u32
+        {
+            return;
+        }
+        let width = self
+            .monochrome_mask_texture
+            .as_ref()
+            .map_or(req_w, |m| m.texture.width().max(req_w));
+        let height = self
+            .monochrome_mask_texture
+            .as_ref()
+            .map_or(req_h, |m| m.texture.height().max(req_h));
+        let resources = self.resources();
+        let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("monochrome_mask_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("monochrome_mask_texture_bind_group"),
+                layout: &resources.bind_group_layouts.texture,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&resources.mask_sampler),
+                    },
+                ],
+            });
+        self.monochrome_mask_texture = Some(MonochromeMaskTexture {
+            texture,
+            view,
+            bind_group,
+        });
+    }
+
     fn write_instances(
         &mut self,
         scene: &Scene,
+        mask_plan: &MonochromeMaskPlan,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         Ok(InstanceBindings {
@@ -1682,11 +1961,7 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.underlines,
             )?,
-            monochrome_sprites: self.write_instance_binding(
-                "monochrome_sprites_bind_group",
-                instance_offset,
-                &scene.monochrome_sprites,
-            )?,
+            monochrome_sprites: self.write_monochrome_sprites(scene, mask_plan, instance_offset)?,
             subpixel_sprites: self.write_instance_binding(
                 "subpixel_sprites_bind_group",
                 instance_offset,
@@ -1697,6 +1972,102 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+        })
+    }
+
+    fn write_monochrome_sprites(
+        &mut self,
+        scene: &Scene,
+        mask_plan: &MonochromeMaskPlan,
+        instance_offset: &mut u64,
+    ) -> Result<MonoSpriteBindings> {
+        if mask_plan.is_empty() {
+            let sprites = self.write_instance_binding(
+                "monochrome_sprites_bind_group",
+                instance_offset,
+                &scene.monochrome_sprites,
+            )?;
+            return Ok(MonoSpriteBindings {
+                sprites,
+                mask: None,
+                composites: None,
+            });
+        }
+
+        // Reserve sprites, mask sprites, and composites together so a buffer grow never splits them.
+        let reserved = self.instance_allocation_bound(&scene.monochrome_sprites)
+            + self.instance_allocation_bound(&mask_plan.mask_sprites)
+            + self.instance_allocation_bound(&mask_plan.composites);
+        self.reserve_instance_data(instance_offset, reserved)?;
+
+        let sprites_alloc = self.write_instance_data(instance_offset, &scene.monochrome_sprites)?;
+        let mask_alloc = self.write_instance_data(instance_offset, &mask_plan.mask_sprites)?;
+        let composites_alloc = self.write_instance_data(instance_offset, &mask_plan.composites)?;
+
+        let resources = self.resources();
+        let sprites_bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("monochrome_sprites_bind_group"),
+                layout: &resources.bind_group_layouts.instances,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.instance_binding_resource(&sprites_alloc),
+                }],
+            });
+        let mask_bind_group = if self.uses_texture_instance_data {
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("monochrome_mask_bind_group"),
+                    layout: &resources.bind_group_layouts.mono_mask,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.instance_binding_resource(&mask_alloc),
+                    }],
+                })
+        } else {
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("monochrome_mask_bind_group"),
+                    layout: &resources.bind_group_layouts.mono_mask,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.instance_binding_resource(&mask_alloc),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.instance_binding_resource(&sprites_alloc),
+                        },
+                    ],
+                })
+        };
+        let composites_bind_group =
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("monochrome_mask_composites_bind_group"),
+                    layout: &resources.bind_group_layouts.instances,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.instance_binding_resource(&composites_alloc),
+                    }],
+                });
+        Ok(MonoSpriteBindings {
+            sprites: InstanceBinding {
+                bind_group: sprites_bind_group,
+                first_instance: sprites_alloc.first_instance,
+            },
+            mask: Some(InstanceBinding {
+                bind_group: mask_bind_group,
+                first_instance: mask_alloc.first_instance,
+            }),
+            composites: Some(InstanceBinding {
+                bind_group: composites_bind_group,
+                first_instance: composites_alloc.first_instance,
+            }),
         })
     }
 
@@ -3071,6 +3442,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<gpui::MonochromeMaskSprite>(), 4 * 4);
+        assert_eq!(std::mem::size_of::<gpui::MonochromeMaskComposite>(), 12 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
     }
@@ -3250,5 +3623,106 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlapping_translucent_monochrome_sprites_do_not_double_blend() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let tile_size = device_size(16, 16);
+        let tile = atlas
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("test_mono_mask_solid"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 16 * 16]),
+                    )))
+                },
+            )?
+            .expect("monochrome tile should allocate");
+
+        let viewport = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 64.0.into(),
+            },
+        };
+        let sprite = |x: f32, y: f32, color: Hsla| MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            bounds: Bounds {
+                origin: Point {
+                    x: x.into(),
+                    y: y.into(),
+                },
+                size: Size {
+                    width: 16.0.into(),
+                    height: 16.0.into(),
+                },
+            },
+            content_mask: ContentMask { bounds: viewport },
+            color,
+            tile,
+            transformation: gpui::TransformationMatrix::unit(),
+        };
+
+        let half_white = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 0.5,
+        };
+        let half_red = Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+        let half_blue = Hsla {
+            h: 2.0 / 3.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(sprite(4.0, 4.0, half_white));
+        scene.insert_primitive(sprite(12.0, 4.0, half_white));
+        scene.insert_primitive(sprite(4.0, 32.0, half_red));
+        scene.insert_primitive(sprite(12.0, 32.0, half_blue));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        let left = pixel(8, 12);
+        let overlap = pixel(16, 12);
+        let right = pixel(24, 12);
+        assert!(
+            left[0] > 100 && left[0] < 160,
+            "unexpected alpha 0.5 pixel: {left:?}"
+        );
+        assert_eq!(
+            overlap, left,
+            "overlapping same-color translucent sprites should not double-blend (left={left:?}, overlap={overlap:?})"
+        );
+        assert_eq!(right, left);
+
+        // Different-color overlapping sprites must preserve painter's order (blue over red).
+        let diff_overlap = pixel(16, 40);
+        let [blue, _green, red, _alpha] = diff_overlap;
+        assert!(
+            blue > red + 30,
+            "blue over red should keep blue dominant, got {diff_overlap:?}"
+        );
+        Ok(())
     }
 }

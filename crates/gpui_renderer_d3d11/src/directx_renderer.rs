@@ -9,9 +9,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeDrawStep, MonochromeMaskComposite,
+    MonochromeMaskPlan, MonochromeMaskSprite, MonochromeSprite, PaintSurface, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
+    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -29,20 +31,23 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
-                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
-                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                D3D11_BLEND_OP_MAX, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
+                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_COLOR_WRITE_ENABLE_RED, D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK,
+                D3D11_DEFAULT_STENCIL_WRITE_MASK, D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK, D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
+                D3D11_RASTERIZER_DESC, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -51,7 +56,8 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UNORM,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -131,6 +137,14 @@ pub(crate) struct DirectXRendererDevices {
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
+struct DirectXMonochromeMask {
+    _texture: ID3D11Texture2D,
+    rtv: Option<ID3D11RenderTargetView>,
+    srv: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
+}
+
 struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
@@ -139,6 +153,7 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    monochrome_mask: Option<DirectXMonochromeMask>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -153,6 +168,8 @@ struct DirectXRenderPipelines {
     path_paints: StructuredBuffer<PathPaint>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
+    mono_mask: PipelineState<MonochromeMaskSprite>,
+    mono_mask_composite: PipelineState<MonochromeMaskComposite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
 }
@@ -161,6 +178,7 @@ struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+    mask_sampler: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -321,7 +339,7 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn update_global_params(&self, depth_scale: f32, mask_size: [f32; 2]) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -344,9 +362,29 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                mask_size,
             }],
         )?;
+        // SAFETY: Both constant buffers were created on this context's device and remain alive
+        // for the lifetime of `self.globals`.
+        unsafe {
+            device_context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+        }
+        Ok(())
+    }
+
+    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
+        let resources = self.resources.as_ref().expect("resources missing");
+        let device_context = &self
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .device_context;
         unsafe {
             device_context.ClearRenderTargetView(
                 resources
@@ -369,14 +407,150 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
-            device_context
-                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
-            device_context
-                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
-            device_context
-                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
         Ok(())
+    }
+
+    fn ensure_monochrome_mask_texture(&mut self, required: Size<DevicePixels>) -> Result<[f32; 2]> {
+        let max_dim = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        let req_w = (required.width.0.max(1) as u32)
+            .next_power_of_two()
+            .min(max_dim);
+        let req_h = (required.height.0.max(1) as u32)
+            .next_power_of_two()
+            .min(max_dim);
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if let Some(mask) = &resources.monochrome_mask
+            && mask.width >= required.width.0.max(1) as u32
+            && mask.height >= required.height.0.max(1) as u32
+        {
+            return Ok([mask.width as f32, mask.height as f32]);
+        }
+        let width = resources
+            .monochrome_mask
+            .as_ref()
+            .map_or(req_w, |m| m.width.max(req_w));
+        let height = resources
+            .monochrome_mask
+            .as_ref()
+            .map_or(req_h, |m| m.height.max(req_h));
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        // SAFETY: `desc` specifies valid positive R8_UNORM dimensions bounded by
+        // `D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION`, and `devices.device` is live.
+        unsafe {
+            devices
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texture))?
+        };
+        let texture = texture.context("creating monochrome mask texture")?;
+        let mut rtv = None;
+        // SAFETY: `texture` was created on `devices.device` with `D3D11_BIND_RENDER_TARGET`.
+        unsafe {
+            devices
+                .device
+                .CreateRenderTargetView(&texture, None, Some(&mut rtv))?
+        };
+        let mut srv = None;
+        // SAFETY: `texture` was created on `devices.device` with `D3D11_BIND_SHADER_RESOURCE`.
+        unsafe {
+            devices
+                .device
+                .CreateShaderResourceView(&texture, None, Some(&mut srv))?
+        };
+        resources.monochrome_mask = Some(DirectXMonochromeMask {
+            _texture: texture,
+            rtv,
+            srv,
+            width,
+            height,
+        });
+        Ok([width as f32, height as f32])
+    }
+
+    fn draw_monochrome_mask_pass(&self, mask_plan: &MonochromeMaskPlan) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let mask = resources
+            .monochrome_mask
+            .as_ref()
+            .context("monochrome mask missing")?;
+        let mask_rtv = mask.rtv.as_ref().context("monochrome mask RTV missing")?;
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: mask.width as f32,
+            Height: mask.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let clear = [0.0f32; 4];
+        // SAFETY: `mask.rtv` and `mono_sprites.instances.view` belong to `devices.device`, and
+        // `mask.srv` is not bound to any shader stage while `mask.rtv` is bound.
+        unsafe {
+            devices
+                .device_context
+                .OMSetRenderTargets(Some(slice::from_ref(&mask.rtv)), None);
+            devices
+                .device_context
+                .ClearRenderTargetView(mask_rtv, &clear);
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&viewport)));
+            devices.device_context.VSSetShaderResources(
+                4,
+                Some(slice::from_ref(&self.pipelines.mono_sprites.instances.view)),
+            );
+        }
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let result = (|| -> Result<()> {
+            for pass_draw in &mask_plan.mask_passes {
+                if pass_draw.range.is_empty() {
+                    continue;
+                }
+                let Some(texture_view) = self.atlas.get_texture_view(pass_draw.texture_id) else {
+                    continue;
+                };
+                self.pipelines.mono_mask.draw_range_with_texture(
+                    &devices.device_context,
+                    &texture_view,
+                    batch_params,
+                    slice::from_ref(&self.globals.sampler),
+                    pass_draw.range.start as u32,
+                    pass_draw.range.len() as u32,
+                )?;
+            }
+            Ok(())
+        })();
+        // SAFETY: Unbinding VS slot 4 and render targets before binding the mask as an SRV
+        // prevents D3D11 RTV/SRV hazards and keeps `devices.device_context` in a clean state.
+        unsafe {
+            let unbound = [None];
+            devices
+                .device_context
+                .VSSetShaderResources(4, Some(&unbound));
+            devices.device_context.OMSetRenderTargets(None, None);
+        }
+        result
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -484,8 +658,29 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
-        self.upload_scene_buffers(scene)?;
+        let max_dim = DevicePixels(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32);
+        let mask_plan = MonochromeMaskPlan::build(
+            scene,
+            Size {
+                width: DevicePixels(self.width as i32),
+                height: DevicePixels(self.height as i32),
+            },
+            Size {
+                width: max_dim,
+                height: max_dim,
+            },
+        );
+        let mask_size = if !mask_plan.is_empty() {
+            self.ensure_monochrome_mask_texture(mask_plan.mask_size)?
+        } else {
+            [1.0, 1.0]
+        };
+        self.upload_scene_buffers(scene, &mask_plan)?;
+        self.update_global_params(depth_scale, mask_size)?;
+        if !mask_plan.is_empty() {
+            self.draw_monochrome_mask_pass(&mask_plan)?;
+        }
+        self.pre_draw(&clear_color)?;
 
         let annotation = self
             .devices
@@ -505,6 +700,7 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut mono_batch_index = 0;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -535,7 +731,32 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    let batch_index = mono_batch_index;
+                    mono_batch_index += 1;
+                    if !mask_plan.is_empty() {
+                        let mut step_result = Ok(());
+                        for step in mask_plan.steps_for_batch(batch_index) {
+                            step_result = match step {
+                                MonochromeDrawStep::Direct(direct_range) => self
+                                    .draw_monochrome_sprites(
+                                        texture_id,
+                                        direct_range.start,
+                                        direct_range.len(),
+                                    ),
+                                MonochromeDrawStep::Composite(comp_range) => self
+                                    .draw_monochrome_mask_composites(
+                                        comp_range.start,
+                                        comp_range.len(),
+                                    ),
+                            };
+                            if step_result.is_err() {
+                                break;
+                            }
+                        }
+                        step_result
+                    } else {
+                        self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    }
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                     self.draw_subpixel_sprites(texture_id, range.start, range.len())
@@ -736,7 +957,11 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(
+        &mut self,
+        scene: &Scene,
+        mask_plan: &MonochromeMaskPlan,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
@@ -801,6 +1026,22 @@ impl D3D11Renderer {
                 &devices.device,
                 &devices.device_context,
                 &scene.monochrome_sprites,
+            )?;
+        }
+
+        if !mask_plan.mask_sprites.is_empty() {
+            self.pipelines.mono_mask.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &mask_plan.mask_sprites,
+            )?;
+        }
+
+        if !mask_plan.composites.is_empty() {
+            self.pipelines.mono_mask_composite.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &mask_plan.composites,
             )?;
         }
 
@@ -908,6 +1149,28 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
+            start as u32,
+            len as u32,
+        )
+    }
+
+    fn draw_monochrome_mask_composites(&mut self, start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let Some(mask) = &resources.monochrome_mask else {
+            return Ok(());
+        };
+        self.pipelines.mono_mask_composite.draw_range_with_texture(
+            &devices.device_context,
+            slice::from_ref(&mask.srv),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            slice::from_ref(&self.globals.mask_sampler),
             start as u32,
             len as u32,
         )
@@ -1059,6 +1322,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            monochrome_mask: None,
             viewport,
         })
     }
@@ -1125,6 +1389,21 @@ impl DirectXRenderPipelines {
             512,
             create_blend_state(device)?,
         )?;
+        let mono_mask = PipelineState::new_with_depth_state(
+            device,
+            "monochrome_mask_pipeline",
+            ShaderModule::MonochromeMask,
+            64,
+            create_max_blend_state(device)?,
+            create_disabled_depth_stencil_state(device)?,
+        )?;
+        let mono_mask_composite = PipelineState::new(
+            device,
+            "monochrome_mask_composite_pipeline",
+            ShaderModule::MonochromeMaskComposite,
+            16,
+            create_blend_state(device)?,
+        )?;
         let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
@@ -1150,6 +1429,8 @@ impl DirectXRenderPipelines {
             path_paints,
             underline_pipeline,
             mono_sprites,
+            mono_mask,
+            mono_mask_composite,
             subpixel_sprites,
             poly_sprites,
         })
@@ -1184,28 +1465,14 @@ impl DirectXGlobalElements {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
+        let sampler = create_sampler(device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
+        let mask_sampler = create_sampler(device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
 
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            mask_sampler,
         })
     }
 }
@@ -1219,7 +1486,7 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    mask_size: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1304,6 +1571,25 @@ impl<T> PipelineState<T> {
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
+        let depth_stencil_state = create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?;
+        Self::new_with_depth_state(
+            device,
+            label,
+            shader_module,
+            buffer_size,
+            blend_state,
+            depth_stencil_state,
+        )
+    }
+
+    fn new_with_depth_state(
+        device: &ID3D11Device,
+        label: &'static str,
+        shader_module: ShaderModule,
+        buffer_size: usize,
+        blend_state: ID3D11BlendState,
+        depth_stencil_state: ID3D11DepthStencilState,
+    ) -> Result<Self> {
         let vertex =
             create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
         let fragment =
@@ -1314,7 +1600,7 @@ impl<T> PipelineState<T> {
             fragment,
             instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+            depth_stencil_state,
         })
     }
 
@@ -1726,6 +2012,76 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
 }
 
 #[inline]
+fn create_sampler(
+    device: &ID3D11Device,
+    filter: windows::Win32::Graphics::Direct3D11::D3D11_FILTER,
+) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
+    };
+    let mut output = None;
+    // SAFETY: `desc` is a valid sampler description for `device`.
+    unsafe {
+        device.CreateSamplerState(&desc, Some(&mut output))?;
+    }
+    Ok(output)
+}
+
+#[inline]
+fn create_max_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_MAX;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MAX;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED.0 as u8;
+    // SAFETY: `desc` is a valid blend description for `device`.
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_disabled_depth_stencil_state(device: &ID3D11Device) -> Result<ID3D11DepthStencilState> {
+    let stencil_op = D3D11_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D11_STENCIL_OP_KEEP,
+        StencilPassOp: D3D11_STENCIL_OP_KEEP,
+        StencilFunc: D3D11_COMPARISON_ALWAYS,
+    };
+    let desc = D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: false.into(),
+        DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO,
+        DepthFunc: D3D11_COMPARISON_ALWAYS,
+        StencilEnable: false.into(),
+        StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
+        StencilWriteMask: D3D11_DEFAULT_STENCIL_WRITE_MASK as u8,
+        FrontFace: stencil_op,
+        BackFace: stencil_op,
+    };
+    // SAFETY: `desc` is a valid depth-stencil description for `device`.
+    unsafe {
+        let mut state = None;
+        device.CreateDepthStencilState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
 fn create_depth_stencil_state(
     device: &ID3D11Device,
     write_mask: D3D11_DEPTH_WRITE_MASK,
@@ -1916,6 +2272,8 @@ pub(crate) mod shader_resources {
         Underline,
         PathTile,
         MonochromeSprite,
+        MonochromeMask,
+        MonochromeMaskComposite,
         SubpixelSprite,
         PolychromeSprite,
     }
@@ -1949,6 +2307,18 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::MonochromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("monochrome_sprite_ps")
+            }
+            (ShaderModule::MonochromeMask, ShaderStage::Vertex) => {
+                compiled_shader!("monochrome_mask_vs")
+            }
+            (ShaderModule::MonochromeMask, ShaderStage::Fragment) => {
+                compiled_shader!("monochrome_mask_ps")
+            }
+            (ShaderModule::MonochromeMaskComposite, ShaderStage::Vertex) => {
+                compiled_shader!("monochrome_mask_composite_vs")
+            }
+            (ShaderModule::MonochromeMaskComposite, ShaderStage::Fragment) => {
+                compiled_shader!("monochrome_mask_composite_ps")
             }
             (ShaderModule::SubpixelSprite, ShaderStage::Vertex) => {
                 compiled_shader!("subpixel_sprite_vs")

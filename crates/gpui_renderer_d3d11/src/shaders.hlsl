@@ -5,7 +5,7 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    float2 mask_size;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -1356,6 +1356,86 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float sample = t_sprite.Sample(s_sprite, tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    return float4(input.color.rgb, input.color.a * alpha_corrected);
+}
+
+struct MonochromeMaskSprite {
+    uint sprite_index;
+    uint pad;
+    float2 offset;
+};
+
+struct MonochromeMaskComposite {
+    int2 origin;
+    int2 size;
+    int2 mask_origin;
+    uint2 pad;
+    Hsla color;
+};
+
+struct MonochromeMaskFragmentInput {
+    float4 position: SV_Position;
+    float2 tile_position: POSITION;
+    float4 clip_distance: SV_ClipDistance;
+    nointerpolation float4 tile_texel_centers: TEXCOORD2;
+};
+
+struct MonochromeMaskCompositeFragmentInput {
+    float4 position: SV_Position;
+    float2 mask_uv: POSITION;
+    nointerpolation float4 color: COLOR;
+};
+
+StructuredBuffer<MonochromeMaskSprite> mono_mask_sprites: register(t1);
+StructuredBuffer<MonochromeSprite> mono_mask_source_sprites: register(t4);
+StructuredBuffer<MonochromeMaskComposite> mono_mask_composites: register(t1);
+
+MonochromeMaskFragmentInput monochrome_mask_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    MonochromeMaskSprite mask_sprite = mono_mask_sprites[batch_start_index + instance_id];
+    MonochromeSprite sprite = mono_mask_source_sprites[mask_sprite.sprite_index];
+
+    float2 position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+    float2 transformed = mul(position, sprite.transformation.rotation_scale) + sprite.transformation.translation;
+    float2 mask_pos = transformed + mask_sprite.offset;
+    float2 device_position = mask_pos / mask_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+
+    MonochromeMaskFragmentInput output;
+    output.position = float4(device_position, 0.0, 1.0);
+    output.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    output.clip_distance = distance_from_clip_rect_impl(transformed, sprite.content_mask);
+    output.tile_texel_centers = tile_texel_centers(sprite.tile);
+    return output;
+}
+
+float4 monochrome_mask_fragment(MonochromeMaskFragmentInput input): SV_Target {
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    float sample = t_sprite.Sample(s_sprite, tile_position).r;
+    return float4(sample, 0.0, 0.0, 0.0);
+}
+
+MonochromeMaskCompositeFragmentInput monochrome_mask_composite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    MonochromeMaskComposite composite = mono_mask_composites[batch_start_index + instance_id];
+    float2 origin = float2(composite.origin);
+    float2 size = float2(composite.size);
+    float2 mask_origin = float2(composite.mask_origin);
+
+    float2 position = origin + unit_vertex * size;
+    float2 device_position = position / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+
+    MonochromeMaskCompositeFragmentInput output;
+    output.position = float4(device_position, 0.0, 1.0);
+    output.mask_uv = (mask_origin + unit_vertex * size) / mask_size;
+    output.color = hsla_to_rgba(composite.color);
+    return output;
+}
+
+float4 monochrome_mask_composite_fragment(MonochromeMaskCompositeFragmentInput input): SV_Target {
+    float sample = t_sprite.Sample(s_sprite, input.mask_uv).r;
+    float alpha_corrected = apply_contrast_and_gamma_correction(
+        sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
     return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
 

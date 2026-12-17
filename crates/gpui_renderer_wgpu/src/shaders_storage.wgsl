@@ -46,3 +46,19 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
     return b_poly_sprites[instance_id];
 }
+
+@group(1) @binding(0) var<storage, read> b_mono_mask_sprites: array<MonochromeMaskSprite>;
+@group(1) @binding(1) var<storage, read> b_mono_mask_source_sprites: array<MonochromeSprite>;
+@group(1) @binding(0) var<storage, read> b_mono_mask_composites: array<MonochromeMaskComposite>;
+
+fn load_mono_mask_sprite(instance_id: u32) -> MonochromeMaskSprite {
+    return b_mono_mask_sprites[instance_id];
+}
+
+fn load_mono_mask_source_sprite(index: u32) -> MonochromeSprite {
+    return b_mono_mask_source_sprites[index];
+}
+
+fn load_mono_mask_composite(instance_id: u32) -> MonochromeMaskComposite {
+    return b_mono_mask_composites[instance_id];
+}

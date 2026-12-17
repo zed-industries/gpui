@@ -401,4 +401,105 @@ mod tests {
         assert!(stats.vertex_shader_invocations.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn overlapping_translucent_monochrome_sprites_do_not_double_blend() -> Result<()> {
+        use gpui::{Bounds, ContentMask, Hsla, MonochromeSprite, Point};
+
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let atlas = renderer.sprite_atlas();
+        let tile_size = device_size(16, 16);
+        let tile = atlas
+            .get_or_insert_with(
+                gpui::AtlasKey::Svg(gpui::RenderSvgParams {
+                    path: gpui::SharedString::from("test_d3d11_mono_mask_solid"),
+                    size: tile_size,
+                }),
+                &mut || {
+                    Ok(Some((
+                        tile_size,
+                        std::borrow::Cow::Owned(vec![255u8; 16 * 16]),
+                    )))
+                },
+            )?
+            .expect("monochrome tile should allocate");
+
+        let viewport = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 64.0.into(),
+            },
+        };
+        let sprite = |x: f32, y: f32, color: Hsla| MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            bounds: Bounds {
+                origin: Point {
+                    x: x.into(),
+                    y: y.into(),
+                },
+                size: Size {
+                    width: 16.0.into(),
+                    height: 16.0.into(),
+                },
+            },
+            content_mask: ContentMask { bounds: viewport },
+            color,
+            tile,
+            transformation: gpui::TransformationMatrix::unit(),
+        };
+
+        let half_white = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 0.5,
+        };
+        let half_red = Hsla {
+            h: 0.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+        let half_blue = Hsla {
+            h: 2.0 / 3.0,
+            s: 1.0,
+            l: 0.5,
+            a: 0.5,
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(sprite(4.0, 4.0, half_white));
+        scene.insert_primitive(sprite(12.0, 4.0, half_white));
+        scene.insert_primitive(sprite(4.0, 32.0, half_red));
+        scene.insert_primitive(sprite(12.0, 32.0, half_blue));
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
+        let left = pixel(8, 12);
+        let overlap = pixel(16, 12);
+        let right = pixel(24, 12);
+        assert!(
+            left[0] > 100 && left[0] < 160,
+            "unexpected alpha 0.5 pixel: {left:?}"
+        );
+        assert_eq!(
+            overlap, left,
+            "overlapping same-color translucent sprites should not double-blend (left={left:?}, overlap={overlap:?})"
+        );
+        assert_eq!(right, left);
+
+        let diff_overlap = pixel(16, 40);
+        let [blue, _green, red, _alpha] = diff_overlap;
+        assert!(
+            blue > red + 30,
+            "blue over red should keep blue dominant, got {diff_overlap:?}"
+        );
+        Ok(())
+    }
 }
