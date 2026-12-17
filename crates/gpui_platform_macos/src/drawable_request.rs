@@ -267,23 +267,11 @@ pub(crate) struct DrawableRequest {
 impl DrawableRequest {
     fn spawn_worker(&self, executor: &BackgroundExecutor) {
         let worker = self.worker.get_or_init(|| {
-            let worker = executor.dedicated_executor();
-            if !executor.is_test() {
-                worker
-                    .spawn(async {
-                        // SAFETY: Set only this worker's name and priority. The main
-                        // thread may wait for it during an AppKit transaction.
-                        unsafe {
-                            libc::pthread_setname_np(c"gpui-metal-drawable".as_ptr());
-                            libc::pthread_set_qos_class_self_np(
-                                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-                                0,
-                            );
-                        }
-                    })
-                    .detach();
-            }
-            worker
+            executor
+                .dedicated()
+                .name("gpui-metal-drawable")
+                .priority(gpui::Priority::High)
+                .executor()
         });
         let mailbox = self.mailbox.clone();
         worker
