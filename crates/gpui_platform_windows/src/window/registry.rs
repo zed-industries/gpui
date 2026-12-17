@@ -52,6 +52,7 @@ impl WindowRegistry {
         vsync.push(VsyncWindow {
             handle: hwnd.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_requested: window.state.frame_requested.clone(),
             presentable: AtomicBool::new(false),
         });
         Ok(())
@@ -109,6 +110,7 @@ pub(crate) struct VsyncWindows {
 struct VsyncWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    frame_requested: Arc<AtomicBool>,
     presentable: AtomicBool,
 }
 
@@ -121,7 +123,9 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
-    /// Return whether any window needs the compositor clock. A visible,
+    /// Invalidate each presentable window that requested a frame or just
+    /// became presentable. Return whether any window needs the compositor
+    /// clock: an invalidated window may request another frame, and a visible,
     /// cloaked window can uncloak without a window message.
     pub(crate) fn request_frames(
         &self,
@@ -138,9 +142,9 @@ impl VsyncWindows {
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
-            needs_vsync |= shown;
             let presentable = shown && !is_cloaked(hwnd);
-            if window.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+            let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
+            if was_presentable != presentable {
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
                 unsafe {
                     PostMessageW(
@@ -153,9 +157,18 @@ impl VsyncWindows {
                 .log_err();
             }
             if !presentable {
+                needs_vsync |= shown;
                 window.frame_signal.take();
                 continue;
             }
+            // Requests made while the window couldn't be presented are kept
+            // until now. A window that just became presentable gets a frame
+            // either way.
+            let requested = window.frame_requested.swap(false, Ordering::AcqRel);
+            if !requested && was_presentable {
+                continue;
+            }
+            needs_vsync = true;
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
             }
