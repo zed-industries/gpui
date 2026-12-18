@@ -402,8 +402,31 @@ pub trait Platform: 'static {
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
 
+    /// Overrides the appearance (light/dark) applied to the app's windows, independent
+    /// of the OS-wide setting. Pass `None` to clear the override and follow the system
+    /// again. The override is reflected by [`Platform::window_appearance`].
+    ///
+    /// Currently only implemented on macOS, where it sets `NSApplication.appearance` so
+    /// the native window chrome (the window border and titlebar) of every window matches
+    /// a dark app theme even when the system is in light mode (or vice versa). A no-op on
+    /// other platforms.
+    fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
+
+    /// Returns the window button layout configuration when supported.
+    fn button_layout(&self) -> Option<WindowButtonLayout> {
+        None
+    }
+
+    /// Returns the factor by which text should be scaled, on top of the window's scale factor.
+    fn text_scale_factor(&self) -> f32 {
+        1.0
+    }
+
+    fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
+
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
+    fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
     fn prompt_for_paths(
         &self,
@@ -420,12 +443,24 @@ pub trait Platform: 'static {
     }
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
+    fn add_recent_document(&self, _path: &Path) {}
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
+    fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
     fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback invoked when the system resumes from sleep.
     fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
+
+    /// Registers a callback for OS-managed application lifecycle transitions.
+    /// See [`AppLifecyclePhase`] for the mapping onto iOS and Android.
+    fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
+
+    /// Registers a callback invoked when the OS signals memory pressure.
+    fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
+
+    /// Installs the application's menu bar on platforms with native menus.
+    fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
 
     #[deprecated(
         since = "0.4.0",
@@ -446,6 +481,8 @@ pub trait Platform: 'static {
     /// Sets the application icon's menu on platforms that support it.
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
     fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
+    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
 
     /// Platform-specific diagnostic state, for [`App::debug_state`].
     fn debug_state(&self) -> serde_json::Value {
@@ -552,6 +589,22 @@ pub trait Platform: 'static {
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
+
+    /// Atomically writes credentials unless an item with this URL and username exists.
+    ///
+    /// Returns `true` if written, `false` if the existing item was left unchanged,
+    /// or an error if the platform cannot guarantee an atomic write.
+    fn write_credentials_if_not_exists(
+        &self,
+        _url: &str,
+        _username: &str,
+        _password: &[u8],
+    ) -> Task<Result<bool>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "this platform does not support atomic credential writes"
+        )))
+    }
+
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
     fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
 
@@ -561,6 +614,13 @@ pub trait Platform: 'static {
         self.keyboard_layout().mapper()
     }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
+
+    /// The platform's gesture recognition services, if it provides any
+    /// beyond gpui's portable recognizers. See
+    /// [`PlatformGestures`](crate::PlatformGestures).
+    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
+        None
+    }
 
     // endregion: Shared
 
@@ -573,45 +633,11 @@ pub trait Platform: 'static {
     fn hide_other_apps(&self) {}
     /// Shows hidden applications on platforms that support it.
     fn unhide_other_apps(&self) {}
-    fn on_reopen(&self, callback: Box<dyn FnMut()>);
-
-    /// Overrides the appearance (light/dark) applied to the app's windows, independent
-    /// of the OS-wide setting. Pass `None` to clear the override and follow the system
-    /// again. The override is reflected by [`Platform::window_appearance`].
-    ///
-    /// Currently only implemented on macOS, where it sets `NSApplication.appearance` so
-    /// the native window chrome (the window border and titlebar) of every window matches
-    /// a dark app theme even when the system is in light mode (or vice versa). A no-op on
-    /// other platforms.
-    fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
-
-    /// Installs the application's menu bar on platforms with native menus.
-    fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {}
-
-    fn add_recent_document(&self, _path: &Path) {}
-    fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
     #[cfg(target_os = "macos")]
     fn write_to_find_pasteboard(&self, item: ClipboardItem);
-
-    /// Atomically writes credentials unless an item with this URL and username exists.
-    ///
-    /// Returns `true` if written, or `false` if the existing item was left unchanged.
-    #[cfg(target_os = "macos")]
-    fn write_credentials_if_not_exists(
-        &self,
-        _url: &str,
-        _username: &str,
-        _password: &[u8],
-    ) -> Task<Result<bool>> {
-        Task::ready(Err(anyhow::anyhow!(
-            "this platform does not support atomic credential writes"
-        )))
-    }
 
     // endregion: macOS
 
@@ -630,52 +656,12 @@ pub trait Platform: 'static {
 
     // region: Linux and FreeBSD
 
-    /// Returns the window button layout configuration when supported.
-    fn button_layout(&self) -> Option<WindowButtonLayout> {
-        None
-    }
-
-    /// Returns the factor by which text should be scaled, on top of the window's scale factor.
-    fn text_scale_factor(&self) -> f32 {
-        1.0
-    }
-
-    fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
-
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
 
     // endregion: Linux and FreeBSD
-
-    // region: Mobile
-
-    /// Registers a callback invoked whenever the application's lifecycle
-    /// phase changes. See [`AppLifecyclePhase`] for the phase vocabulary and
-    /// its mapping onto iOS and Android.
-    ///
-    /// Desktop platforms never invoke this.
-    fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
-
-    /// Registers a callback invoked when the OS signals memory pressure
-    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`).
-    ///
-    /// Desktop platforms never invoke this.
-    fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
-
-    // endregion: Mobile
-
-    // region: Web
-
-    /// The platform's gesture recognition services, if it provides any
-    /// beyond gpui's portable recognizers. See
-    /// [`PlatformGestures`](crate::PlatformGestures).
-    fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
-        None
-    }
-
-    // endregion: Web
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
@@ -1208,7 +1194,7 @@ impl PlatformFrameSignal {
     }
 }
 
-/// The application's lifecycle phase, as owned and reported by a mobile OS.
+/// The application's lifecycle phase, as reported by the operating system.
 ///
 /// `Inactive` means visible but not receiving input (a system dialog on
 /// top), while `Background` means not visible at all, with process death
@@ -1307,6 +1293,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
     fn window_bounds(&self) -> WindowBounds;
+    fn inner_window_bounds(&self) -> WindowBounds {
+        self.window_bounds()
+    }
     /// Returns the size of the area GPUI lays out and draws into.
     ///
     /// This differs from the size of [`Self::bounds`] when the bounds include a
@@ -1367,8 +1356,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn visibility(&self) -> WindowVisibility;
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
-    fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    fn get_title(&self) -> String {
+        String::new()
+    }
+    fn set_title(&mut self, title: &str);
+    fn set_native_titlebar_visibility(&self, _visible: bool) {}
+    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
@@ -1409,6 +1403,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn start_window_move(&self) {}
+    fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn can_start_external_drag(&self) -> bool {
         false
     }
@@ -1427,10 +1422,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}
-
-    // endregion: Shared
-
-    // region: macOS
 
     /// Adds a platform view beneath the window's rendered content, hidden
     /// until a drawn scene contains a [`PaintNativeView`](crate::PaintNativeView)
@@ -1472,92 +1463,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) {
     }
 
-    fn get_title(&self) -> String {
-        String::new()
-    }
-    fn set_edited(&mut self, _edited: bool) {}
-    fn set_document_path(&self, _path: Option<&std::path::Path>) {}
     fn can_preview_files(&self) -> bool {
         false
     }
     fn preview_file(&self, _path: &Path, _dismiss_keystrokes: Vec<KeybindingKeystroke>) {}
-    fn toggle_simple_fullscreen(&self) {}
-    fn is_simple_fullscreen(&self) -> bool {
-        false
-    }
-    #[cfg(target_os = "macos")]
-    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
-    #[cfg(target_os = "macos")]
-    fn set_native_titlebar_visibility(&self, _visible: bool) {}
-    fn show_character_palette(&self) {}
-    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
-
-    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
-        None
-    }
-    fn tab_bar_visible(&self) -> bool {
-        false
-    }
-    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
-    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
-    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
-    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
-    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
-    fn merge_all_windows(&self) {}
-    fn move_tab_to_new_window(&self) {}
-    fn toggle_window_tab_overview(&self) {}
-    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
 
     fn native_window_state(&self) -> Option<Vec<u8>> {
         None
     }
     fn restore_native_window_state(&self, _state: &[u8]) {}
 
-    // endregion: macOS
-
-    // region: Windows
-
-    #[cfg(target_os = "windows")]
-    fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
-
-    // endregion: Windows
-
-    // region: Linux and FreeBSD
-
-    fn inner_window_bounds(&self) -> WindowBounds {
-        self.window_bounds()
-    }
-    fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn set_client_inset(&self, _inset: Pixels) {}
-    fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_app_id(&mut self, _app_id: &str) {}
-
-    // endregion: Linux and FreeBSD
-
-    // region: X11
-
-    fn map_window(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    // endregion: X11
-
-    // region: Wayland
-
-    fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
-    fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
-    fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
-
-    // endregion: Wayland
-
-    // region: Mobile and Web
 
     /// The regions of this window currently obscured or reserved by the
     /// system. Zero on platforms without such regions.
@@ -1587,10 +1509,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Inform the operating system that the text input state has changed
     fn text_input_state_changed(&self, _change: TextInputStateChange) {}
 
-    // endregion: Mobile and Web
-
-    // region: Android
-
     /// Sets the handler for the system back action (Android back
     /// button/gesture; no source on iOS or desktop).
     fn set_back_handler(&self, _callback: Box<dyn FnMut()>) {}
@@ -1598,10 +1516,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Declares whether the application would currently handle the system
     /// back action (e.g. navigation depth > 0).
     fn set_back_enabled(&self, _enabled: bool) {}
-
-    // endregion: Android
-
-    // region: Web
 
     /// Returns the visible viewport in logical pixels relative to the content origin.
     ///
@@ -1624,7 +1538,68 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
 
-    // endregion: Web
+    // endregion: Shared
+
+    // region: macOS
+
+    fn set_edited(&mut self, _edited: bool) {}
+    fn set_document_path(&self, _path: Option<&std::path::Path>) {}
+    fn toggle_simple_fullscreen(&self) {}
+    fn is_simple_fullscreen(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "macos")]
+    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+    fn show_character_palette(&self) {}
+
+    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
+        None
+    }
+    fn tab_bar_visible(&self) -> bool {
+        false
+    }
+    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+    fn merge_all_windows(&self) {}
+    fn move_tab_to_new_window(&self) {}
+    fn toggle_window_tab_overview(&self) {}
+    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
+
+    // endregion: macOS
+
+    // region: Windows
+
+    #[cfg(target_os = "windows")]
+    fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
+    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+
+    // endregion: Windows
+
+    // region: Linux and FreeBSD
+
+    fn request_decorations(&self, _decorations: WindowDecorations) {}
+
+    // endregion: Linux and FreeBSD
+
+    // region: X11
+
+    fn map_window(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    // endregion: X11
+
+    // region: Wayland
+
+    fn set_exclusive_zone(&self, _zone: Pixels) {}
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
+    fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
+
+    // endregion: Wayland
 
     // region: Testing
 

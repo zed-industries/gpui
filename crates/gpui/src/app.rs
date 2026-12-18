@@ -2017,7 +2017,7 @@ impl App {
         }))
     }
 
-    /// Observes mobile application lifecycle changes. Desktop platforms do not
+    /// Observes OS-managed application lifecycle changes. Desktop platforms do not
     /// emit these events. On iOS these currently describe the single connected
     /// scene, not individual windows.
     ///
@@ -2035,7 +2035,7 @@ impl App {
             }))
     }
 
-    /// Observes mobile memory-pressure warnings so applications can release
+    /// Observes system memory-pressure warnings so applications can release
     /// expendable caches. Dropping the subscription removes the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
@@ -2162,8 +2162,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns an error if Keychain access fails or the platform lacks support.
-    #[cfg(target_os = "macos")]
+    /// Returns an error if the credential store fails or the platform does not
+    /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
         url: &str,
@@ -3196,10 +3196,8 @@ impl App {
         self.platform.perform_dock_menu_action(action);
     }
 
-    /// Adds given path to the bottom of the list of recent paths for the application.
-    /// The list is usually shown on the application icon's context menu in the dock,
-    /// and allows to open the recent files via that context menu.
-    /// If the path is already in the list, it will be moved to the bottom of the list.
+    /// Adds a path to the application's recent documents where supported.
+    /// The operating system controls how the list is ordered and displayed.
     pub fn add_recent_document(&self, path: &Path) {
         self.platform.add_recent_document(path);
     }
