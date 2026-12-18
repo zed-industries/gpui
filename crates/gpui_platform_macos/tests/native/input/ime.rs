@@ -3,11 +3,15 @@
 use super::{driver, input_window, test};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    canvas, div, prelude::*,
+    App, AsyncApp, Bounds, FocusHandle, InputHandler, Modifiers, Pixels, Point, UTF16Selection,
+    Window, canvas, div, prelude::*,
 };
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Edit {
@@ -109,21 +113,33 @@ impl InputHandler for Client {
 pub(crate) struct TextField {
     focus: FocusHandle,
     client: Client,
+    /// A key the view handles itself, as an application shortcut would.
+    handled_key: Rc<Cell<Option<(Modifiers, &'static str)>>>,
 }
 
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let client = self.client.clone();
-        div().size_full().track_focus(&self.focus).child(
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, cx| {
-                    window.handle_input(&focus, client, cx);
-                },
+        let handled_key = self.handled_key.clone();
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if Some((keystroke.modifiers, keystroke.key.as_str())) == handled_key.get() {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        window.handle_input(&focus, client, cx);
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
     }
 }
 
@@ -137,6 +153,7 @@ pub(crate) async fn field(
             edits,
             marked: Rc::default(),
         },
+        handled_key: Rc::default(),
     })
     .await;
     (handle, received)
@@ -163,5 +180,45 @@ async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
         handle
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())
             .unwrap()
+    );
+}
+
+/// Some layouts type characters with Control+Option, such as the comma on the
+/// Russian and Ukrainian layouts. Native text views insert the characters
+/// AppKit reports for a press that no shortcut handles.
+#[test]
+async fn control_option_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
+    use objc2_app_kit::NSEventModifierFlags;
+    // The key labelled `,` on a US keyboard, as the Ukrainian layout reports it.
+    const COMMA_KEY: u16 = 43;
+    let (handle, mut edits) = field(cx).await;
+
+    let control = NSEventModifierFlags::Control;
+    driver::press_key(handle, COMMA_KEY, ",", "б", control, cx).await;
+    assert!(
+        edits.try_recv().is_err(),
+        "a Control press without Option is a shortcut, not text"
+    );
+
+    let control_option = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+    driver::press_key(handle, COMMA_KEY, ",", "б", control_option, cx).await;
+    assert_eq!(edits.try_recv().ok(), Some(Edit::Commit(None, ",".into())));
+    assert!(edits.try_recv().is_err(), "the comma is inserted once");
+
+    // A shortcut the application handles takes the press instead.
+    let shortcut = Modifiers {
+        control: true,
+        alt: true,
+        ..Modifiers::default()
+    };
+    handle
+        .update(cx, |field, _, _| {
+            field.handled_key.set(Some((shortcut, ",")))
+        })
+        .unwrap();
+    driver::press_key(handle, COMMA_KEY, ",", "б", control_option, cx).await;
+    assert!(
+        edits.try_recv().is_err(),
+        "the application handled ctrl-alt-,"
     );
 }

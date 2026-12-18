@@ -3130,6 +3130,25 @@ fn should_send_key_to_ime_first(
     }
 }
 
+/// The text a keyboard layout types with Control+Option, which native text
+/// views insert when no shortcut takes the press.
+fn control_option_text(keystroke: &Keystroke) -> Option<&str> {
+    let Modifiers {
+        control,
+        alt,
+        platform,
+        function,
+        shift: _,
+    } = keystroke.modifiers;
+    if !control || !alt || platform || function {
+        return None;
+    }
+    keystroke
+        .key_char
+        .as_deref()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3228,6 +3247,18 @@ extern "C" fn handle_key_event(
                 if handled == Some(Bool::YES) {
                     return Bool::YES;
                 }
+            }
+
+            // AppKit offers Control+Option presses as key equivalents first, and
+            // the key down that follows is ignored above, so insert the text a
+            // layout types with them here.
+            if let Some(text) = control_option_text(&key_down_event.keystroke)
+                && with_input_handler(this, |input_handler| {
+                    input_handler.replace_text_in_range(None, text)
+                })
+                .is_some()
+            {
+                return Bool::YES;
             }
 
             // Don't send key equivalents to the input handler if there are key modifiers other
