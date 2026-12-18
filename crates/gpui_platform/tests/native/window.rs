@@ -1,4 +1,8 @@
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use crate::{desktop::window_options, test, transition::open_window};
 use futures::channel::oneshot;
@@ -131,4 +135,51 @@ async fn refresh_in_a_frame_redraws_before_the_follow_up(cx: &mut AsyncApp) {
         .unwrap();
     let (before, after) = redrawn.await.unwrap();
     assert!(after > before, "refresh did not redraw the root view");
+}
+
+struct SignalRender(Rc<RefCell<Option<oneshot::Sender<()>>>>);
+
+impl Render for SignalRender {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if let Some(send) = self.0.borrow_mut().take() {
+            let _ = send.send(());
+        }
+        Empty
+    }
+}
+
+#[test]
+async fn an_idle_window_draws_when_its_view_is_notified(cx: &mut AsyncApp) {
+    let signal = Rc::new(RefCell::new(None));
+    let next_render = || {
+        let (send, render) = oneshot::channel();
+        *signal.borrow_mut() = Some(send);
+        render
+    };
+    let first = next_render();
+    // Use a non-focusing popup so other windows don't occlude the frame source.
+    let options = WindowOptions {
+        show: true,
+        kind: gpui::WindowKind::PopUp,
+        ..window_options()
+    };
+    let handle = cx
+        .open_window(options, {
+            let signal = signal.clone();
+            move |_, cx| cx.new(|_| SignalRender(signal))
+        })
+        .await
+        .unwrap();
+    first.await.unwrap();
+    // A backend may stop its frame source while nothing changes, as X11 does
+    // after a few idle refresh ticks. Elapsed time is what makes it idle.
+    cx.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+    let redrawn = next_render();
+    handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+    redrawn.await.unwrap();
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
