@@ -2175,3 +2175,57 @@ mod display_mode_tests {
         );
     }
 }
+
+/// The `text/uri-list` an outbound file drag offers: a `file://` URL for
+/// each path, each line ended with CRLF.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn file_uri_list(paths: &gpui::FileDragPaths) -> String {
+    paths
+        .entries()
+        .iter()
+        .filter_map(|(path, _)| http_client::Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod file_uri_list_tests {
+    use super::file_uri_list;
+    use gpui::FileDragPaths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn builds_terminated_uri_list_for_each_dragged_path() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from("/tmp/first"), false),
+            (PathBuf::from("/tmp/nested directory"), true),
+        ]);
+
+        assert_eq!(
+            file_uri_list(&paths),
+            "file:///tmp/first\r\nfile:///tmp/nested%20directory\r\n"
+        );
+    }
+
+    #[test]
+    fn lists_relative_paths_as_resolved_by_file_drag_paths() {
+        let paths = FileDragPaths::new([(PathBuf::from("relative/path"), false)]);
+        let resolved = std::path::absolute("relative/path").unwrap();
+
+        assert_eq!(
+            file_uri_list(&paths),
+            format!(
+                "{}\r\n",
+                http_client::Url::from_file_path(resolved).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn builds_empty_uri_list_without_paths() {
+        assert!(file_uri_list(&FileDragPaths::default()).is_empty());
+    }
+}
