@@ -2149,6 +2149,7 @@ dependencies = [
  "async-tungstenite",
  "backtrace",
  "bitflags",
+ "blocking",
  "criterion",
  "derive_more",
  "dioxus-cli-config",
@@ -2566,6 +2567,7 @@ version = "0.3.0"
 dependencies = [
  "async-task",
  "backtrace",
+ "blocking",
  "flume",
  "futures",
  "libc",
