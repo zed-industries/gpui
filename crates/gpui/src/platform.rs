@@ -2880,6 +2880,10 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// What the text region holds, such as a user name or a password, so the
+    /// platform can offer matching assistance like password AutoFill and hide
+    /// secure entry from the keyboard's learning.
+    pub content_type: TextContentType,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -2924,6 +2928,48 @@ pub enum TextInputAction {
     Search,
     /// Sending a message.
     Send,
+}
+
+/// What a text region holds, for platform text assistance such as AutoFill.
+///
+/// The variants follow the HTML `autocomplete` attribute's tokens
+/// (<https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill>),
+/// which also map onto iOS's `UITextContentType` and Android's autofill hints;
+/// [`TextContentType::Unspecified`] means "give no hint".
+///
+/// [`TextContentType::Password`] and [`TextContentType::NewPassword`] also
+/// ask for secure entry: on iOS the keyboard does not learn or suggest what is
+/// typed. Drawing the text masked is still up to the input handler.
+///
+/// Platforms without such assistance ignore this. The iOS backend applies it;
+/// the others don't yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextContentType {
+    /// No particular content.
+    #[default]
+    Unspecified,
+    /// An account name or user name (`username`).
+    Username,
+    /// An existing password (`current-password`).
+    Password,
+    /// A new password being chosen (`new-password`).
+    NewPassword,
+    /// A one-time code, such as one received by text message (`one-time-code`).
+    OneTimeCode,
+    /// An email address (`email`).
+    Email,
+    /// A URL (`url`).
+    Url,
+}
+
+impl TextContentType {
+    /// Whether the platform should treat entry as secure, as for a password.
+    pub fn is_secure(self) -> bool {
+        matches!(
+            self,
+            TextContentType::Password | TextContentType::NewPassword
+        )
+    }
 }
 
 /// The variables that can be configured when creating a new window

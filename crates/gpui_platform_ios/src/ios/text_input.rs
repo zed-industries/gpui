@@ -1,6 +1,6 @@
 use super::window::{IosWindowState, WindowReference};
 use gpui::{
-    Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration,
+    Autocapitalize, PlatformInputHandler, TextContentType, TextInputAction, TextInputConfiguration,
     TextInputStateChange, px,
 };
 use objc2::rc::{Retained, Weak};
@@ -124,6 +124,11 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// The content type UIKit saw when this view last became first responder. AutoFill sets up
+    /// its idea of the field (user name or password) then, and `reloadInputViews` does not
+    /// change it: moving from a user name field to a password field without a new responder
+    /// session made AutoFill put the user name into the password field.
+    responder_content_type: Cell<TextContentType>,
 }
 
 define_class!(
@@ -166,8 +171,20 @@ define_class!(
                         .is_some_and(|selection| contains_range(&document, &selection.range))
                 }).unwrap_or(false);
             self.ivars().keyboard_eligible.set(eligible);
+            let content_type = self.ivars().configuration.borrow().content_type;
             if self.canBecomeFirstResponder() {
-                if !self.isFirstResponder() { self.becomeFirstResponder(); }
+                if self.isFirstResponder()
+                    && self.ivars().responder_content_type.get() != content_type
+                {
+                    // A new responder session, so AutoFill sees the field's new kind.
+                    let previous = self.ivars().reconciling_responder.replace(true);
+                    self.resignFirstResponder();
+                    self.ivars().reconciling_responder.set(previous);
+                }
+                if !self.isFirstResponder() {
+                    self.ivars().responder_content_type.set(content_type);
+                    self.becomeFirstResponder();
+                }
             } else if self.isFirstResponder() {
                 let previous = self.ivars().reconciling_responder.replace(true);
                 self.resignFirstResponder();
@@ -244,6 +261,25 @@ define_class!(
         #[unsafe(method(inlinePredictionType))]
         fn inline_prediction_type(&self) -> UITextInlinePredictionType {
             if self.ivars().configuration.borrow().suggestions { UITextInlinePredictionType::Yes } else { UITextInlinePredictionType::No }
+        }
+        #[unsafe(method(isSecureTextEntry))]
+        fn is_secure_text_entry(&self) -> bool {
+            self.ivars().configuration.borrow().content_type.is_secure()
+        }
+        #[unsafe(method_id(textContentType))]
+        fn text_content_type(&self) -> Option<Retained<NSString>> {
+            let content_type: Option<&NSString> = unsafe {
+                match self.ivars().configuration.borrow().content_type {
+                    TextContentType::Unspecified => None,
+                    TextContentType::Username => Some(UITextContentTypeUsername),
+                    TextContentType::Password => Some(UITextContentTypePassword),
+                    TextContentType::NewPassword => Some(UITextContentTypeNewPassword),
+                    TextContentType::OneTimeCode => Some(UITextContentTypeOneTimeCode),
+                    TextContentType::Email => Some(UITextContentTypeEmailAddress),
+                    TextContentType::Url => Some(UITextContentTypeURL),
+                }
+            };
+            content_type.map(|content_type| content_type.copy())
         }
         #[unsafe(method(returnKeyType))]
         fn return_key_type(&self) -> UIReturnKeyType {
@@ -494,6 +530,7 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            responder_content_type: Cell::new(TextContentType::Unspecified),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -882,14 +919,39 @@ pub(super) mod tests {
             autocapitalize: Autocapitalize::Sentences,
             suggestions: true,
             input_action: TextInputAction::Search,
+            content_type: TextContentType::Unspecified,
         });
         assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
+        assert!(!view.isSecureTextEntry());
+        // objc2-ui-kit declares `textContentType` as non-null, but UIKit allows nil.
+        let content_type = |view: &TextInputView| -> Option<Retained<NSString>> {
+            unsafe { msg_send![view, textContentType] }
+        };
+        assert!(content_type(&view).is_none());
         assert_eq!(
             view.autocapitalizationType(),
             UITextAutocapitalizationType::Sentences
         );
         assert_eq!(view.spellCheckingType(), UITextSpellCheckingType::Yes);
         assert_eq!(view.returnKeyType(), UIReturnKeyType::Search);
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Password,
+            ..Default::default()
+        });
+        assert!(view.isSecureTextEntry());
+        assert_eq!(
+            content_type(&view).as_deref(),
+            Some(unsafe { UITextContentTypePassword })
+        );
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Username,
+            ..Default::default()
+        });
+        assert!(!view.isSecureTextEntry());
+        assert_eq!(
+            content_type(&view).as_deref(),
+            Some(unsafe { UITextContentTypeUsername })
+        );
         view.set_keyboard_visible(false);
         view.reconcile_text_input(sel!(reconcileTextInput));
         assert!(!view.canBecomeFirstResponder());
