@@ -475,6 +475,7 @@ impl Platform for TestPlatform {
         //
     }
 
+    #[cfg(target_os = "macos")]
     fn hide(&self) {
         unimplemented!()
     }

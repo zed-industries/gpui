@@ -1,10 +1,12 @@
+#[cfg(any(target_os = "windows", test, feature = "test-support"))]
+use crate::WindowControlArea;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
     DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
     PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets,
+    WindowParams, WindowVisibility,
     platform::test::{TestDisplay, TestPlatform},
 };
 use gpui_util::ResultExt as _;
@@ -22,6 +24,7 @@ pub(crate) struct TestWindowState {
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
+    #[cfg(target_os = "macos")]
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
@@ -30,6 +33,7 @@ pub(crate) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
+    #[cfg(any(target_os = "windows", test, feature = "test-support"))]
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
@@ -127,11 +131,13 @@ impl TestWindow {
             sprite_atlas,
             renderer,
             title: Default::default(),
+            #[cfg(target_os = "macos")]
             edited: false,
             document_path: None,
             previewed_file: None,
             should_close_handler: None,
             close_callback: None,
+            #[cfg(any(target_os = "windows", test, feature = "test-support"))]
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
@@ -401,6 +407,14 @@ impl TestWindow {
         !result.propagate
     }
 
+    #[cfg(any(target_os = "windows", test, feature = "test-support"))]
+    pub(crate) fn set_window_control_hit_test(
+        &self,
+        callback: Box<dyn FnMut() -> Option<WindowControlArea>>,
+    ) {
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+    }
+
     /// Returns the window control under the pointer using the platform hit-test callback.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
@@ -641,10 +655,12 @@ impl PlatformWindow for TestWindow {
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
 
+    #[cfg(target_os = "macos")]
     fn set_edited(&mut self, edited: bool) {
         self.0.lock().edited = edited;
     }
 
+    #[cfg(target_os = "macos")]
     fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
     }
@@ -661,6 +677,7 @@ impl PlatformWindow for TestWindow {
         self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(&self) {
         unimplemented!()
     }
@@ -756,8 +773,9 @@ impl PlatformWindow for TestWindow {
         self.0.lock().close_callback = Some(callback);
     }
 
+    #[cfg(target_os = "windows")]
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.0.lock().hit_test_window_control_callback = Some(callback);
+        self.set_window_control_hit_test(callback);
     }
 
     /// Counts the view as attached without ever reading `_view`, so tests may

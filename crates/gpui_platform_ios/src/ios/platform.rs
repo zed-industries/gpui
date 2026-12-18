@@ -219,10 +219,6 @@ impl Platform for IosPlatform {
         self.dismiss_presented_browser();
     }
 
-    fn hide(&self) {
-        // iOS apps cannot hide themselves
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         IosDisplay::all()
             .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)

@@ -1,4 +1,5 @@
 mod app_menu;
+mod deprecated;
 mod keyboard;
 mod keystroke;
 mod platform_info;
@@ -25,8 +26,7 @@ use crate::{
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, SystemWindowTab, Task, TileId, Window,
-    WindowControlArea, point, px, size,
+    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -42,6 +42,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "windows")]
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -143,13 +144,23 @@ pub fn refresh_interval_from_hz(hertz: f64) -> Option<Duration> {
 /// [`App::request_windowing`] sets it: `Accessory` while headless and `Regular` while windowed.
 /// Set it directly with [`App::set_activation_policy`] for the one case that doesn't cover: an
 /// accessory app that shows windows, such as a menu bar utility.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use ActivationPolicy only on macOS instead")
+)]
 pub enum ActivationPolicy {
     /// Participate in foreground application UI, such as the Dock and menu bar on macOS.
-    #[default]
     Regular,
     /// Run without foreground application UI while retaining the ability to open windows.
     Accessory,
+}
+
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+impl Default for ActivationPolicy {
+    fn default() -> Self {
+        Self::Regular
+    }
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -627,11 +638,15 @@ pub trait Platform: 'static {
     // region: macOS
 
     /// Sets the initial or current activation policy. Has no effect outside macOS.
+    #[cfg(target_os = "macos")]
     fn set_activation_policy(&self, _policy: ActivationPolicy) {}
+    #[cfg(target_os = "macos")]
     fn hide(&self);
     /// Hides other applications on platforms that support it.
+    #[cfg(target_os = "macos")]
     fn hide_other_apps(&self) {}
     /// Shows hidden applications on platforms that support it.
+    #[cfg(target_os = "macos")]
     fn unhide_other_apps(&self) {}
 
     #[cfg(target_os = "macos")]
@@ -643,7 +658,9 @@ pub trait Platform: 'static {
 
     // region: Windows
 
+    #[cfg(target_os = "windows")]
     fn perform_dock_menu_action(&self, _action: usize) {}
+    #[cfg(target_os = "windows")]
     fn update_jump_list(
         &self,
         _menus: Vec<MenuItem>,
@@ -1542,30 +1559,46 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // region: macOS
 
+    #[cfg(target_os = "macos")]
     fn set_edited(&mut self, _edited: bool) {}
+    #[cfg(target_os = "macos")]
     fn set_document_path(&self, _path: Option<&std::path::Path>) {}
+    #[cfg(target_os = "macos")]
     fn toggle_simple_fullscreen(&self) {}
+    #[cfg(target_os = "macos")]
     fn is_simple_fullscreen(&self) -> bool {
         false
     }
     #[cfg(target_os = "macos")]
     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+    #[cfg(target_os = "macos")]
     fn show_character_palette(&self) {}
 
-    fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
+    #[cfg(target_os = "macos")]
+    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>> {
         None
     }
+    #[cfg(target_os = "macos")]
     fn tab_bar_visible(&self) -> bool {
         false
     }
+    #[cfg(target_os = "macos")]
     fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+    #[cfg(target_os = "macos")]
     fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+    #[cfg(target_os = "macos")]
     fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+    #[cfg(target_os = "macos")]
     fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+    #[cfg(target_os = "macos")]
     fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+    #[cfg(target_os = "macos")]
     fn merge_all_windows(&self) {}
+    #[cfg(target_os = "macos")]
     fn move_tab_to_new_window(&self) {}
+    #[cfg(target_os = "macos")]
     fn toggle_window_tab_overview(&self) {}
+    #[cfg(target_os = "macos")]
     fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
 
     // endregion: macOS
@@ -1574,18 +1607,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    #[cfg(target_os = "windows")]
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    );
 
     // endregion: Windows
 
     // region: Linux and FreeBSD
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 
     // endregion: Linux and FreeBSD
 
     // region: X11
 
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1594,9 +1633,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // region: Wayland
 
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_zone(&self, _zone: Pixels) {}
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
 
     // endregion: Wayland
