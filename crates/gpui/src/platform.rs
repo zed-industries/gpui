@@ -2445,6 +2445,12 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    pub fn autofill_companion(&mut self, text: &str) {
+        self.cx
+            .update(|window, cx| self.handler.autofill_companion(text, window, cx))
+            .ok();
+    }
+
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
@@ -2735,6 +2741,13 @@ pub trait InputHandler: 'static {
         }
     }
 
+    /// Receive text the platform filled in for the field named by
+    /// [`TextInputConfiguration::autofill_companion`], such as the password of
+    /// a saved login picked while the user name field had focus.
+    ///
+    /// The default implementation ignores it.
+    fn autofill_companion(&mut self, _text: &str, _window: &mut Window, _cx: &mut App) {}
+
     /// Get the bounds of the given document range in window coordinates.
     /// Corresponds to [firstRect(forCharacterRange:actualRange:)](https://developer.apple.com/documentation/appkit/nstextinputclient/1438240-firstrect)
     ///
@@ -2880,6 +2893,18 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// What the text region holds, such as a user name or a password, so the
+    /// platform can offer matching assistance like password AutoFill and hide
+    /// secure entry from the keyboard's learning.
+    pub content_type: TextContentType,
+    /// What another field of the same form holds, such as the password that
+    /// goes with a user name field, so the platform can fill both from one
+    /// saved login while only this field has focus.
+    ///
+    /// Text the platform fills in for that field arrives through
+    /// [`InputHandler::autofill_companion`]; the handler passes it on to the
+    /// field it belongs to. The iOS backend applies this; the others don't yet.
+    pub autofill_companion: TextContentType,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -2924,6 +2949,48 @@ pub enum TextInputAction {
     Search,
     /// Sending a message.
     Send,
+}
+
+/// What a text region holds, for platform text assistance such as AutoFill.
+///
+/// The variants follow the HTML `autocomplete` attribute's tokens
+/// (<https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#autofill>),
+/// which also map onto iOS's `UITextContentType` and Android's autofill hints;
+/// [`TextContentType::Unspecified`] means "give no hint".
+///
+/// [`TextContentType::Password`] and [`TextContentType::NewPassword`] also
+/// ask for secure entry: on iOS the keyboard does not learn or suggest what is
+/// typed. Drawing the text masked is still up to the input handler.
+///
+/// Platforms without such assistance ignore this. The iOS backend applies it;
+/// the others don't yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextContentType {
+    /// No particular content.
+    #[default]
+    Unspecified,
+    /// An account name or user name (`username`).
+    Username,
+    /// An existing password (`current-password`).
+    Password,
+    /// A new password being chosen (`new-password`).
+    NewPassword,
+    /// A one-time code, such as one received by text message (`one-time-code`).
+    OneTimeCode,
+    /// An email address (`email`).
+    Email,
+    /// A URL (`url`).
+    Url,
+}
+
+impl TextContentType {
+    /// Whether the platform should treat entry as secure, as for a password.
+    pub fn is_secure(self) -> bool {
+        matches!(
+            self,
+            TextContentType::Password | TextContentType::NewPassword
+        )
+    }
 }
 
 /// The variables that can be configured when creating a new window

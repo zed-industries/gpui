@@ -1,6 +1,6 @@
 use super::window::{IosWindowState, WindowReference};
 use gpui::{
-    Autocapitalize, PlatformInputHandler, TextInputAction, TextInputConfiguration,
+    Autocapitalize, PlatformInputHandler, TextContentType, TextInputAction, TextInputConfiguration,
     TextInputStateChange, px,
 };
 use objc2::rc::{Retained, Weak};
@@ -124,7 +124,27 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    /// A hidden native field for [`TextInputConfiguration::autofill_companion`],
+    /// so AutoFill finds the second field of a login form.
+    companion: RefCell<Option<Retained<UITextField>>>,
+    /// Whether a check of the companion field is scheduled. AutoFill can fill it some time after
+    /// the focused field, or without editing the focused field at all (when the user name it
+    /// would type is already there), so it is checked while it exists, not only after edits.
+    companion_polling: Cell<bool>,
+    /// What the companion field holds.
+    companion_kind: Cell<TextContentType>,
+    /// Text AutoFill left in the companion field when focus moved on, with the kind of field it
+    /// belongs in: put into the next focused field of that kind.
+    companion_left: RefCell<Option<(TextContentType, String)>>,
+    /// The content type UIKit saw when this view last became first responder. AutoFill sets up
+    /// its idea of the field (user name or password) then, and `reloadInputViews` does not
+    /// change it: moving from a user name field to a password field without a new responder
+    /// session made AutoFill put the user name into the password field.
+    responder_content_type: Cell<TextContentType>,
 }
+
+/// How often the companion field is checked while it exists, in seconds.
+const COMPANION_POLL: f64 = 0.25;
 
 define_class!(
     #[unsafe(super = UIView)]
@@ -155,9 +175,29 @@ define_class!(
             resigned
         }
 
+        /// Hands text that AutoFill put in the hidden companion field to the
+        /// focused field's handler. AutoFill fills it next to the focused field,
+        /// so this runs after each native edit.
+        #[unsafe(method(collectAutofillCompanion))]
+        fn collect_autofill_companion(&self) {
+            self.deliver_companion();
+        }
+
+        /// Checks the companion field again while it exists.
+        #[unsafe(method(pollAutofillCompanion))]
+        fn poll_autofill_companion(&self) {
+            self.ivars().companion_polling.set(false);
+            if self.ivars().companion.borrow().is_none() {
+                return;
+            }
+            self.deliver_companion();
+            self.schedule_companion_poll();
+        }
+
         #[unsafe(method(reconcileTextInput))]
         fn reconcile_text_input(&self) {
             self.ivars().update_pending.set(false);
+            self.place_companion_left();
             let eligible = self.ivars().keyboard_desired.get()
                 && self.with_handler(|handler| {
                     if !handler.query_accepts_focused_text_input() { return false; }
@@ -166,8 +206,20 @@ define_class!(
                         .is_some_and(|selection| contains_range(&document, &selection.range))
                 }).unwrap_or(false);
             self.ivars().keyboard_eligible.set(eligible);
+            let content_type = self.ivars().configuration.borrow().content_type;
             if self.canBecomeFirstResponder() {
-                if !self.isFirstResponder() { self.becomeFirstResponder(); }
+                if self.isFirstResponder()
+                    && self.ivars().responder_content_type.get() != content_type
+                {
+                    // A new responder session, so AutoFill sees the field's new kind.
+                    let previous = self.ivars().reconciling_responder.replace(true);
+                    self.resignFirstResponder();
+                    self.ivars().reconciling_responder.set(previous);
+                }
+                if !self.isFirstResponder() {
+                    self.ivars().responder_content_type.set(content_type);
+                    self.becomeFirstResponder();
+                }
             } else if self.isFirstResponder() {
                 let previous = self.ivars().reconciling_responder.replace(true);
                 self.resignFirstResponder();
@@ -244,6 +296,15 @@ define_class!(
         #[unsafe(method(inlinePredictionType))]
         fn inline_prediction_type(&self) -> UITextInlinePredictionType {
             if self.ivars().configuration.borrow().suggestions { UITextInlinePredictionType::Yes } else { UITextInlinePredictionType::No }
+        }
+        #[unsafe(method(isSecureTextEntry))]
+        fn is_secure_text_entry(&self) -> bool {
+            self.ivars().configuration.borrow().content_type.is_secure()
+        }
+        #[unsafe(method_id(textContentType))]
+        fn text_content_type(&self) -> Option<Retained<NSString>> {
+            native_content_type(self.ivars().configuration.borrow().content_type)
+                .map(|content_type| content_type.copy())
         }
         #[unsafe(method(returnKeyType))]
         fn return_key_type(&self) -> UIReturnKeyType {
@@ -494,6 +555,11 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            companion: RefCell::new(None),
+            companion_kind: Cell::new(TextContentType::Unspecified),
+            companion_polling: Cell::new(false),
+            companion_left: RefCell::new(None),
+            responder_content_type: Cell::new(TextContentType::Unspecified),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -548,6 +614,132 @@ impl TextInputView {
             }
         });
         self.ivars().native_edit.set(previous);
+        if self.ivars().companion.borrow().is_some() {
+            unsafe {
+                self.performSelector_withObject_afterDelay(
+                    sel!(collectAutofillCompanion),
+                    None,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    fn update_companion(&self) {
+        let content_type = self.ivars().configuration.borrow().autofill_companion;
+        let Some(native_type) = native_content_type(content_type) else {
+            // Focus moved on (to the password field, say) before the text was collected: keep
+            // it for the field it belongs in.
+            self.take_companion_text(None);
+            if let Some(field) = self.ivars().companion.borrow_mut().take() {
+                field.removeFromSuperview();
+            }
+            return;
+        };
+        self.take_companion_text(None);
+        let mut companion = self.ivars().companion.borrow_mut();
+        let field = companion.get_or_insert_with(|| {
+            let field = UITextField::initWithFrame(UITextField::alloc(self.mtm()), self.frame());
+            field.setAlpha(0.01);
+            field.setUserInteractionEnabled(false);
+            field
+        });
+        field.setText(None);
+        // UITextField forwards its text input traits to an internal object instead of
+        // implementing the setters itself, which objc2's debug checks reject. Message that
+        // object directly; it is what a forwarded call would reach.
+        let traits: Option<&AnyObject> =
+            unsafe { msg_send![&**field, forwardingTargetForSelector: sel!(setTextContentType:)] };
+        let traits = traits.unwrap_or(field.as_ref());
+        unsafe {
+            let _: () = msg_send![traits, setTextContentType: native_type];
+            let _: () = msg_send![traits, setSecureTextEntry: content_type.is_secure()];
+        }
+        if field.superview().is_none()
+            && let Some(superview) = self.superview()
+        {
+            superview.addSubview(field);
+        }
+        let kind = content_type;
+        drop(companion);
+        self.ivars().companion_kind.set(kind);
+        self.schedule_companion_poll();
+    }
+
+    fn schedule_companion_poll(&self) {
+        if self.ivars().companion_polling.replace(true) {
+            return;
+        }
+        unsafe {
+            self.performSelector_withObject_afterDelay(
+                sel!(pollAutofillCompanion),
+                None,
+                COMPANION_POLL,
+            );
+        }
+    }
+
+    /// Moves what AutoFill put in the companion field out of it: to `deliver` when given (the
+    /// focused field's handler, as [`PlatformInputHandler::autofill_companion`]), else to
+    /// `companion_left` for the next field of its kind. The field is cleared only once the text
+    /// has somewhere to go, so a fill that lands while GPUI is drawing is not lost.
+    fn take_companion_text(&self, deliver: Option<&dyn Fn(&str) -> bool>) -> bool {
+        let text = self
+            .ivars()
+            .companion
+            .borrow()
+            .as_ref()
+            .and_then(|field| field.text().filter(|text| text.length() > 0))
+            .map(|text| text.to_string());
+        let Some(text) = text else { return false };
+        let delivered = match deliver {
+            Some(deliver) => deliver(&text),
+            None => {
+                let kind = self.ivars().companion_kind.get();
+                *self.ivars().companion_left.borrow_mut() = Some((kind, text));
+                true
+            }
+        };
+        if delivered && let Some(field) = self.ivars().companion.borrow().as_ref() {
+            field.setText(None);
+        }
+        delivered
+    }
+
+    /// Hands the companion field's text to the focused field's handler.
+    fn deliver_companion(&self) {
+        self.take_companion_text(Some(&|text| {
+            self.with_handler(|handler| handler.autofill_companion(text))
+                .is_some()
+        }));
+    }
+
+    /// Puts text AutoFill left in the companion field into the focused field, when that field is
+    /// the kind it belongs in and is still empty.
+    fn place_companion_left(&self) {
+        let content_type = self.ivars().configuration.borrow().content_type;
+        let matches = matches!(
+            &*self.ivars().companion_left.borrow(),
+            Some((kind, _)) if *kind == content_type
+        );
+        if !matches {
+            return;
+        }
+        let placed = self
+            .with_handler(|handler| {
+                let document = document_range(handler).unwrap_or_default();
+                if !document.is_empty() {
+                    return true;
+                }
+                if let Some((_, text)) = &*self.ivars().companion_left.borrow() {
+                    handler.replace_text_in_range(Some(document), text);
+                }
+                true
+            })
+            .unwrap_or(false);
+        if placed {
+            self.ivars().companion_left.replace(None);
+        }
     }
 
     fn document_range(&self) -> Option<Range<usize>> {
@@ -617,6 +809,7 @@ impl TextInputView {
             return;
         }
         *self.ivars().configuration.borrow_mut() = configuration.clone();
+        self.update_companion();
         self.ivars().configuration_changed.set(true);
         self.refresh_keyboard();
     }
@@ -643,6 +836,20 @@ impl TextInputView {
                 }
                 self.refresh_keyboard();
             }
+        }
+    }
+}
+
+fn native_content_type(content_type: TextContentType) -> Option<&'static NSString> {
+    unsafe {
+        match content_type {
+            TextContentType::Unspecified => None,
+            TextContentType::Username => Some(UITextContentTypeUsername),
+            TextContentType::Password => Some(UITextContentTypePassword),
+            TextContentType::NewPassword => Some(UITextContentTypeNewPassword),
+            TextContentType::OneTimeCode => Some(UITextContentTypeOneTimeCode),
+            TextContentType::Email => Some(UITextContentTypeEmailAddress),
+            TextContentType::Url => Some(UITextContentTypeURL),
         }
     }
 }
@@ -882,14 +1089,77 @@ pub(super) mod tests {
             autocapitalize: Autocapitalize::Sentences,
             suggestions: true,
             input_action: TextInputAction::Search,
+            content_type: TextContentType::Unspecified,
+            autofill_companion: TextContentType::Unspecified,
         });
         assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
+        assert!(!view.isSecureTextEntry());
+        // objc2-ui-kit declares `textContentType` as non-null, but UIKit allows nil.
+        let content_type = |view: &TextInputView| -> Option<Retained<NSString>> {
+            unsafe { msg_send![view, textContentType] }
+        };
+        assert!(content_type(&view).is_none());
         assert_eq!(
             view.autocapitalizationType(),
             UITextAutocapitalizationType::Sentences
         );
         assert_eq!(view.spellCheckingType(), UITextSpellCheckingType::Yes);
         assert_eq!(view.returnKeyType(), UIReturnKeyType::Search);
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Password,
+            ..Default::default()
+        });
+        assert!(view.isSecureTextEntry());
+        assert_eq!(
+            content_type(&view).as_deref(),
+            Some(unsafe { UITextContentTypePassword })
+        );
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Username,
+            ..Default::default()
+        });
+        assert!(!view.isSecureTextEntry());
+        assert_eq!(
+            content_type(&view).as_deref(),
+            Some(unsafe { UITextContentTypeUsername })
+        );
+        // A companion field gets a hidden native field AutoFill can fill, and goes away again.
+        view.set_configuration(&TextInputConfiguration {
+            content_type: TextContentType::Username,
+            autofill_companion: TextContentType::Password,
+            ..Default::default()
+        });
+        {
+            let companion = view.ivars().companion.borrow();
+            let companion = companion.as_ref().expect("companion field");
+            // Read through UITextField's traits object, as `update_companion` writes them.
+            let traits: &AnyObject = unsafe {
+                msg_send![&**companion, forwardingTargetForSelector: sel!(isSecureTextEntry)]
+            };
+            let secure: bool = unsafe { msg_send![traits, isSecureTextEntry] };
+            assert!(secure);
+            let content_type: Option<Retained<NSString>> =
+                unsafe { msg_send![traits, textContentType] };
+            assert_eq!(
+                content_type.as_deref(),
+                Some(unsafe { UITextContentTypePassword })
+            );
+        }
+        // A password AutoFill leaves there when focus moves on is kept for the password field,
+        // not dropped with the companion field.
+        view.ivars()
+            .companion
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .setText(Some(&NSString::from_str("hunter2")));
+        view.set_configuration(&TextInputConfiguration::default());
+        assert!(view.ivars().companion.borrow().is_none());
+        assert_eq!(
+            view.ivars().companion_left.borrow().clone(),
+            Some((TextContentType::Password, "hunter2".to_string()))
+        );
+        view.ivars().companion_left.replace(None);
         view.set_keyboard_visible(false);
         view.reconcile_text_input(sel!(reconcileTextInput));
         assert!(!view.canBecomeFirstResponder());

@@ -58,6 +58,9 @@ pub trait EntityInputHandler: 'static + Sized {
         }
     }
 
+    /// See [`InputHandler::autofill_companion`] for details
+    fn autofill_companion(&mut self, _text: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// See [`InputHandler::replace_text_in_range`] for details
     fn replace_text_in_range(
         &mut self,
@@ -236,6 +239,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
             .update(cx, |view, cx| view.paste(item, window, cx));
     }
 
+    fn autofill_companion(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.autofill_companion(text, window, cx));
+    }
+
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -323,7 +331,7 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
+        ParentElement as _, Render, Styled as _, TestAppContext, TextContentType, TextInputAction,
         TextInputStateChange, canvas, div,
     };
 
@@ -340,6 +348,7 @@ mod tests {
                 focus_handle: cx.focus_handle(),
                 configuration: custom,
                 accepts_text_input: true,
+                autofill_companion_text: None,
             }
         });
         let view = window.root(cx).unwrap();
@@ -423,6 +432,7 @@ mod tests {
             focus_handle: cx.focus_handle(),
             configuration: TextInputConfiguration::default(),
             accepts_text_input: true,
+            autofill_companion_text: None,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.test_window(window.into());
@@ -502,10 +512,54 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn autofill_companion_text_reaches_the_focused_view(cx: &mut TestAppContext) {
+        let configuration = TextInputConfiguration {
+            content_type: TextContentType::Username,
+            autofill_companion: TextContentType::Password,
+            ..Default::default()
+        };
+        let window = cx.add_window({
+            let configuration = configuration.clone();
+            move |_, cx| ConfigurationTestView {
+                focus_handle: cx.focus_handle(),
+                configuration,
+                accepts_text_input: true,
+                autofill_companion_text: None,
+            }
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.test_window(window.into());
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        // The platform learns which companion field to offer AutoFill.
+        assert_eq!(
+            test_window.text_input_configurations().last(),
+            Some(&configuration)
+        );
+
+        // Text the platform filled in for the companion field goes to the focused view.
+        use crate::PlatformWindow as _;
+        let mut installed_handler = test_window.take_input_handler().unwrap();
+        installed_handler.autofill_companion("hunter2");
+        test_window.set_input_handler(installed_handler);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.autofill_companion_text.clone()),
+            Some("hunter2".to_string())
+        );
+    }
+
     struct ConfigurationTestView {
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
         accepts_text_input: bool,
+        autofill_companion_text: Option<String>,
     }
 
     impl Render for ConfigurationTestView {
@@ -531,6 +585,15 @@ mod tests {
     impl EntityInputHandler for ConfigurationTestView {
         fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
             self.accepts_text_input
+        }
+
+        fn autofill_companion(
+            &mut self,
+            text: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.autofill_companion_text = Some(text.to_string());
         }
 
         fn text_for_range(
