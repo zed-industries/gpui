@@ -326,10 +326,13 @@ impl TestWindow {
         self.0.lock().frame_wake_count.get()
     }
 
-    /// Returns the window control under the pointer using the platform hit-test callback.
-    pub(crate) fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
+    /// Queries the window control at a logical client point without moving the pointer.
+    pub(crate) fn simulate_window_control_hit_test(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
-        let area = callback();
+        let area = callback(position);
         self.0.lock().hit_test_window_control_callback = Some(callback);
         area
     }

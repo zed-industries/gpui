@@ -1470,10 +1470,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }
-    /// Registers the callback that identifies the window control under the pointer.
+    /// Registers the callback that identifies the window control at a point in
+    /// logical client coordinates.
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
     ) {
     }
     fn start_window_move(&self) {}
