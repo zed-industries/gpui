@@ -57,6 +57,22 @@ impl HeadlessWindow {
 }
 
 impl PlatformWindow for HeadlessWindow {
+    fn request_decorations(&self, _decorations: gpui::WindowDecorations) {}
+
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    gpui::if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: gpui::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: gpui::Corners<Pixels>) {}
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().bounds
     }

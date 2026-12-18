@@ -4,8 +4,9 @@ deprecated for one release. [Gate platform-specific calls](#migration).
 
 ## Gate platform-specific calls
 
-Custom backends must remove unsupported methods from their trait implementations
-or apply the same target and feature gates as GPUI. Applications can use the
+Custom backends must implement every platform-specific method available on
+their target. These methods no longer have defaults. Remove methods for other
+targets or gate them to match GPUI. Applications can use the
 same conditions around calls instead of relying on no-ops:
 
 ```rust
@@ -23,3 +24,9 @@ Cargo features belong to the crate being compiled. If your application supports
 multiple Linux backends, forward its features to the corresponding GPUI features
 and gate calls on your application's features. Enabling both still permits
 runtime selection of either backend.
+
+In a custom `PlatformWindow` implementation, wrap X11 methods in
+`gpui::if_x11! { ... }` and Wayland methods in `gpui::if_wayland! { ... }`.
+These macros follow GPUI's enabled features even when another dependency
+enables a protocol your backend doesn't use. Implement an explicit no-op for
+operations that don't apply to your window.

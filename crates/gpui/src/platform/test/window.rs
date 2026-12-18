@@ -665,6 +665,54 @@ impl PlatformWindow for TestWindow {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
     }
 
+    #[cfg(target_os = "macos")]
+    fn toggle_simple_fullscreen(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn is_simple_fullscreen(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+
+    #[cfg(target_os = "macos")]
+    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tab_bar_visible(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+
+    #[cfg(target_os = "macos")]
+    fn merge_all_windows(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn move_tab_to_new_window(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn toggle_window_tab_overview(&self) {}
+
+    #[cfg(target_os = "macos")]
+    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
+
     fn can_preview_files(&self) -> bool {
         true
     }
@@ -895,5 +943,22 @@ impl PlatformWindow for TestWindow {
 
     fn window_decorations(&self) -> Decorations {
         self.0.lock().decorations
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
+
+    if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
     }
 }

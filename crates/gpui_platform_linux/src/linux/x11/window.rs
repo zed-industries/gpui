@@ -1473,6 +1473,14 @@ impl X11WindowStatePtr {
 }
 
 impl PlatformWindow for X11Window {
+    gpui::if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+
+        fn set_exclusive_edge(&self, _edge: gpui::layer_shell::Anchor) {}
+
+        fn set_client_corner_radii(&self, _radii: gpui::Corners<Pixels>) {}
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
     }

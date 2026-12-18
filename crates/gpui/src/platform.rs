@@ -4,6 +4,42 @@ mod keyboard;
 mod keystroke;
 mod platform_info;
 
+cfg_select! {
+    all(any(target_os = "linux", target_os = "freebsd"), feature = "x11") => {
+        /// Includes items when GPUI requires X11 methods on [`PlatformWindow`].
+        /// Cargo can enable GPUI's `x11` feature through another dependency.
+        #[macro_export]
+        macro_rules! if_x11 {
+            ($($item:item)*) => { $($item)* };
+        }
+    }
+    _ => {
+        /// Includes items when GPUI requires X11 methods on [`PlatformWindow`].
+        #[macro_export]
+        macro_rules! if_x11 {
+            ($($item:item)*) => {};
+        }
+    }
+}
+
+cfg_select! {
+    all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland") => {
+        /// Includes items when GPUI requires Wayland methods on [`PlatformWindow`].
+        /// Cargo can enable GPUI's `wayland` feature through another dependency.
+        #[macro_export]
+        macro_rules! if_wayland {
+            ($($item:item)*) => { $($item)* };
+        }
+    }
+    _ => {
+        /// Includes items when GPUI requires Wayland methods on [`PlatformWindow`].
+        #[macro_export]
+        macro_rules! if_wayland {
+            ($($item:item)*) => {};
+        }
+    }
+}
+
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
 pub mod layer_shell;
@@ -639,15 +675,15 @@ pub trait Platform: 'static {
 
     /// Sets the initial or current activation policy. Has no effect outside macOS.
     #[cfg(target_os = "macos")]
-    fn set_activation_policy(&self, _policy: ActivationPolicy) {}
+    fn set_activation_policy(&self, policy: ActivationPolicy);
     #[cfg(target_os = "macos")]
     fn hide(&self);
     /// Hides other applications on platforms that support it.
     #[cfg(target_os = "macos")]
-    fn hide_other_apps(&self) {}
+    fn hide_other_apps(&self);
     /// Shows hidden applications on platforms that support it.
     #[cfg(target_os = "macos")]
-    fn unhide_other_apps(&self) {}
+    fn unhide_other_apps(&self);
 
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
@@ -659,15 +695,13 @@ pub trait Platform: 'static {
     // region: Windows
 
     #[cfg(target_os = "windows")]
-    fn perform_dock_menu_action(&self, _action: usize) {}
+    fn perform_dock_menu_action(&self, action: usize);
     #[cfg(target_os = "windows")]
     fn update_jump_list(
         &self,
-        _menus: Vec<MenuItem>,
-        _entries: Vec<SmallVec<[PathBuf; 2]>>,
-    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
-        Task::ready(Vec::new())
-    }
+        menus: Vec<MenuItem>,
+        entries: Vec<SmallVec<[PathBuf; 2]>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>>;
 
     // endregion: Windows
 
@@ -1560,46 +1594,40 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: macOS
 
     #[cfg(target_os = "macos")]
-    fn set_edited(&mut self, _edited: bool) {}
+    fn set_edited(&mut self, edited: bool);
     #[cfg(target_os = "macos")]
-    fn set_document_path(&self, _path: Option<&std::path::Path>) {}
+    fn set_document_path(&self, path: Option<&std::path::Path>);
     #[cfg(target_os = "macos")]
-    fn toggle_simple_fullscreen(&self) {}
+    fn toggle_simple_fullscreen(&self);
     #[cfg(target_os = "macos")]
-    fn is_simple_fullscreen(&self) -> bool {
-        false
-    }
+    fn is_simple_fullscreen(&self) -> bool;
     #[cfg(target_os = "macos")]
-    fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+    fn set_traffic_light_position(&self, position: Point<Pixels>);
     #[cfg(target_os = "macos")]
-    fn show_character_palette(&self) {}
+    fn show_character_palette(&self);
 
     #[cfg(target_os = "macos")]
-    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>> {
-        None
-    }
+    fn tabbed_windows(&self) -> Option<Vec<crate::SystemWindowTab>>;
     #[cfg(target_os = "macos")]
-    fn tab_bar_visible(&self) -> bool {
-        false
-    }
+    fn tab_bar_visible(&self) -> bool;
     #[cfg(target_os = "macos")]
-    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>);
     #[cfg(target_os = "macos")]
-    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>);
     #[cfg(target_os = "macos")]
-    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>);
     #[cfg(target_os = "macos")]
-    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>);
     #[cfg(target_os = "macos")]
-    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>);
     #[cfg(target_os = "macos")]
-    fn merge_all_windows(&self) {}
+    fn merge_all_windows(&self);
     #[cfg(target_os = "macos")]
-    fn move_tab_to_new_window(&self) {}
+    fn move_tab_to_new_window(&self);
     #[cfg(target_os = "macos")]
-    fn toggle_window_tab_overview(&self) {}
+    fn toggle_window_tab_overview(&self);
     #[cfg(target_os = "macos")]
-    fn set_tabbing_identifier(&self, _identifier: Option<String>) {}
+    fn set_tabbing_identifier(&self, identifier: Option<String>);
 
     // endregion: macOS
 
@@ -1618,27 +1646,25 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // region: Linux and FreeBSD
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn request_decorations(&self, _decorations: WindowDecorations) {}
+    fn request_decorations(&self, decorations: WindowDecorations);
 
     // endregion: Linux and FreeBSD
 
     // region: X11
 
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "x11"))]
-    fn map_window(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
+    fn map_window(&mut self) -> anyhow::Result<()>;
 
     // endregion: X11
 
     // region: Wayland
 
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
-    fn set_exclusive_zone(&self, _zone: Pixels) {}
+    fn set_exclusive_zone(&self, zone: Pixels);
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
-    fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
+    fn set_exclusive_edge(&self, edge: layer_shell::Anchor);
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
-    fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
+    fn set_client_corner_radii(&self, radii: Corners<Pixels>);
 
     // endregion: Wayland
 
