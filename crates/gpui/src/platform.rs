@@ -193,6 +193,10 @@ pub enum ActivationPolicy {
 }
 
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+#[expect(
+    clippy::derivable_impls,
+    reason = "derive(Default) references the deprecated Regular variant outside the enum's lint scope on non-macOS targets"
+)]
 impl Default for ActivationPolicy {
     fn default() -> Self {
         Self::Regular
