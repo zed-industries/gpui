@@ -3,15 +3,11 @@
 use super::{driver, input_window, test};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Modifiers, Pixels, Point, UTF16Selection,
+    App, AsyncApp, Bounds, FocusHandle, InputHandler, Keystroke, Pixels, Point, UTF16Selection,
     Window, canvas, div, prelude::*,
 };
 
-use std::{
-    cell::{Cell, RefCell},
-    ops::Range,
-    rc::Rc,
-};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Edit {
@@ -113,21 +109,24 @@ impl InputHandler for Client {
 pub(crate) struct TextField {
     focus: FocusHandle,
     client: Client,
-    /// A key the view handles itself, as an application shortcut would.
-    handled_key: Rc<Cell<Option<(Modifiers, &'static str)>>>,
+    /// The keystroke of the last key down the view received.
+    last_keystroke: Rc<RefCell<Option<Keystroke>>>,
+    /// A keystroke the view handles itself, as an application shortcut would.
+    handled_keystroke: Rc<RefCell<Option<Keystroke>>>,
 }
 
 impl Render for TextField {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let client = self.client.clone();
-        let handled_key = self.handled_key.clone();
+        let last_keystroke = self.last_keystroke.clone();
+        let handled_keystroke = self.handled_keystroke.clone();
         div()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
-                let keystroke = &event.keystroke;
-                if Some((keystroke.modifiers, keystroke.key.as_str())) == handled_key.get() {
+                last_keystroke.replace(Some(event.keystroke.clone()));
+                if handled_keystroke.borrow().as_ref() == Some(&event.keystroke) {
                     cx.stop_propagation();
                 }
             })
@@ -153,7 +152,8 @@ pub(crate) async fn field(
             edits,
             marked: Rc::default(),
         },
-        handled_key: Rc::default(),
+        last_keystroke: Rc::default(),
+        handled_keystroke: Rc::default(),
     })
     .await;
     (handle, received)
@@ -205,20 +205,18 @@ async fn control_option_character_reaches_the_focused_text_client(cx: &mut Async
     assert_eq!(edits.try_recv().ok(), Some(Edit::Commit(None, ",".into())));
     assert!(edits.try_recv().is_err(), "the comma is inserted once");
 
-    // A shortcut the application handles takes the press instead.
-    let shortcut = Modifiers {
-        control: true,
-        alt: true,
-        ..Modifiers::default()
-    };
-    handle
+    // A shortcut the application handles takes the press instead. GPUI names
+    // the key after the active layout, so bind the keystroke it reported.
+    let shortcut = handle
         .update(cx, |field, _, _| {
-            field.handled_key.set(Some((shortcut, ",")))
+            let shortcut = field.last_keystroke.borrow().clone();
+            field.handled_keystroke.replace(shortcut.clone());
+            shortcut.expect("the view saw the Control+Option press")
         })
         .unwrap();
     driver::press_key(handle, COMMA_KEY, ",", "б", control_option, cx).await;
     assert!(
         edits.try_recv().is_err(),
-        "the application handled ctrl-alt-,"
+        "the application handled {shortcut:?}"
     );
 }
