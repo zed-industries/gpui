@@ -18,7 +18,7 @@ use crate::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    Scene, SceneDamage, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
@@ -1314,6 +1314,9 @@ pub struct Window {
     image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    /// Damage from draws since the last present.
+    render_damage: Option<SceneDamage>,
+    presented_animation_bounds: Bounds<ScaledPixels>,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
@@ -2538,6 +2541,8 @@ impl Window {
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            render_damage: None,
+            presented_animation_bounds: Bounds::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
@@ -4028,6 +4033,13 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
+        if self.platform_window.wants_render_damage() {
+            let damage = SceneDamage::between(&self.rendered_frame.scene, &self.next_frame.scene);
+            self.render_damage = Some(
+                self.render_damage
+                    .map_or(damage, |pending| pending.union(damage)),
+            );
+        }
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -4110,7 +4122,21 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        // Animated sprites move without the scene changing, so damage their old and new bounds.
+        let damage = self.platform_window.wants_render_damage().then(|| {
+            let animated = self.rendered_frame.scene.animated_sprite_bounds();
+            let damage = self
+                .render_damage
+                .take()
+                .unwrap_or(SceneDamage::Unchanged)
+                .with_bounds(self.presented_animation_bounds)
+                .with_bounds(animated);
+            self.presented_animation_bounds = animated;
+            damage
+        });
+        let outcome = self
+            .platform_window
+            .draw_with_damage(&self.rendered_frame.scene, damage);
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]

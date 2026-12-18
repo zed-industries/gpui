@@ -58,6 +58,7 @@ mod path;
 mod platform;
 mod platform_scheduler;
 mod scene;
+mod scene_damage;
 mod shared_uri;
 mod spring;
 mod style;
@@ -286,6 +287,7 @@ pub use scene::{
     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
     quad_depth_scale,
 };
+pub use scene_damage::SceneDamage;
 pub use shared_uri::SharedUri;
 pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,
