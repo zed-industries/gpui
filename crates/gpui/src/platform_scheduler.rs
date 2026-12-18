@@ -2,8 +2,8 @@ use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedOptions, LocalExecutor, Priority, Scheduler, SessionId, Task, ThreadPriority,
-    Timer, spawn_dedicated_thread_with,
+    Clock, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler, SessionId, Task,
+    ThreadPriority, Timer, spawn_dedicated_thread_with,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
@@ -96,23 +96,22 @@ impl Scheduler for PlatformScheduler {
         }
     }
 
-    fn schedule_local(&self, _session_id: SessionId, runnable: Runnable<RunnableMeta>) {
-        #[cfg(feature = "profiler")]
-        self.foreground_runnables.queued();
-        self.dispatcher
-            .dispatch_on_main_thread(runnable, Priority::default());
-    }
-
-    fn schedule_local_when_idle(
+    fn schedule_local(
         &self,
         _session_id: SessionId,
         runnable: Runnable<RunnableMeta>,
-        timeout: Option<Duration>,
+        policy: LocalDispatch,
     ) {
         #[cfg(feature = "profiler")]
         self.foreground_runnables.queued();
-        self.dispatcher
-            .dispatch_on_main_thread_when_idle(runnable, timeout);
+        match policy {
+            LocalDispatch::Normal => self
+                .dispatcher
+                .dispatch_on_main_thread(runnable, Priority::default()),
+            LocalDispatch::WhenIdle { timeout } => self
+                .dispatcher
+                .dispatch_on_main_thread_when_idle(runnable, timeout),
+        }
     }
 
     fn idle_time_remaining(&self) -> Option<Duration> {
@@ -309,6 +308,10 @@ mod tests {
             .spawn_dedicated_with_priority(ThreadPriority::High, |local| async move {
                 let thread = std::thread::current().id();
                 let child = local.spawn(async { std::thread::current().id() }).await;
+                let idle = local
+                    .spawn_when_idle(None, async { std::thread::current().id() })
+                    .await;
+                assert_eq!(idle, thread);
                 (thread, child)
             });
         let (thread, child) = futures::executor::block_on(task);

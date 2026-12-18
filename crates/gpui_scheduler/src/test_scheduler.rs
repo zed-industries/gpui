@@ -1,6 +1,6 @@
 use crate::{
-    BackgroundExecutor, Clock, Instant, LocalExecutor, Priority, RunnableMeta, Scheduler,
-    SessionId, Task, TestClock, ThreadPriority, Timer,
+    BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
+    Scheduler, SessionId, Task, TestClock, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use backtrace::{Backtrace, BacktraceFrame};
@@ -638,7 +638,12 @@ impl Scheduler for TestScheduler {
         self.block_until(session_id, future, timeout)
     }
 
-    fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>) {
+    fn schedule_local(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        _policy: LocalDispatch,
+    ) {
         assert_correct_thread(&self.thread, &self.state);
         let mut state = self.state.lock();
         let ix = if state.randomize_order {
@@ -733,7 +738,7 @@ impl Scheduler for TestScheduler {
             .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| async move { f() }, |runnable| drop(runnable));
         task.detach();
-        self.schedule_local(self.allocate_session_id(), runnable);
+        self.schedule_local(self.allocate_session_id(), runnable, LocalDispatch::Normal);
     }
 
     #[track_caller]

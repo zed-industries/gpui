@@ -413,12 +413,7 @@ impl ForegroundExecutor {
     where
         R: 'static,
     {
-        let scheduler = self.scheduler().clone();
-        let session_id = self.inner.session_id();
-        self.inner
-            .spawn_with_dispatch(future.boxed_local(), move |runnable| {
-                scheduler.schedule_local_when_idle(session_id, runnable, timeout);
-            })
+        self.inner.spawn_when_idle(timeout, future.boxed_local())
     }
 
     /// The time remaining in the current idle slice, when called from a task

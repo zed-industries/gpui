@@ -36,6 +36,18 @@ use std::{
     time::Duration,
 };
 
+/// When to poll a task on its local queue. The policy never changes its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalDispatch {
+    /// Enqueue each poll as ordinary local work.
+    Normal,
+    /// Prefer idle time where supported. The timeout applies separately to each poll.
+    WhenIdle {
+        /// Maximum deferral before requesting an ordinary poll, if any.
+        timeout: Option<Duration>,
+    },
+}
+
 /// Task priority for background tasks.
 ///
 /// Higher priority tasks are more likely to be scheduled before lower priority tasks,
@@ -146,18 +158,13 @@ pub trait Scheduler: Send + Sync {
     /// Runnables scheduled here run in order on whichever thread drains the
     /// session — the main thread for ordinary sessions, or a dedicated OS
     /// thread for sessions created via `spawn_dedicated_thread`.
-    fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>);
-
-    /// Schedule one local poll during idle time, falling back to ordinary local
-    /// work when idle scheduling is unsupported or the timeout expires.
-    fn schedule_local_when_idle(
+    /// Queues without idle scheduling can treat both policies as ordinary work.
+    fn schedule_local(
         &self,
         session_id: SessionId,
         runnable: Runnable<RunnableMeta>,
-        _timeout: Option<Duration>,
-    ) {
-        self.schedule_local(session_id, runnable);
-    }
+        policy: LocalDispatch,
+    );
 
     /// Remaining time in the current idle slice, if metered.
     fn idle_time_remaining(&self) -> Option<Duration> {
