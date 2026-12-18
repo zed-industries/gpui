@@ -40,9 +40,17 @@ impl TestDispatcher {
         self.session_id
     }
 
-    /// Bind an executor to this session. Clone the dispatcher for a new session.
+    /// Bind an executor to this session.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
         ForegroundExecutor::for_session(self.scheduler.clone(), self.session_id)
+    }
+
+    /// Create an independent foreground session on the same scheduler.
+    pub fn new_session_executor(&self) -> ForegroundExecutor {
+        ForegroundExecutor::for_session(
+            self.scheduler.clone(),
+            self.scheduler.allocate_session_id(),
+        )
     }
 
     pub fn drain_tasks(&self) {

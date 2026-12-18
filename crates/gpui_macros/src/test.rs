@@ -177,7 +177,7 @@ impl TestHarness {
         let needs_executor = needs_executor || asyncness.is_some();
         let executor = needs_executor.then(|| {
             quote! {
-                let foreground_executor = dispatcher.clone().foreground_executor();
+                let foreground_executor = dispatcher.new_session_executor();
             }
         });
         let call = match asyncness {

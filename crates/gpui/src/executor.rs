@@ -596,10 +596,7 @@ mod test {
     fn test_sessions_share_cpu_overrides_and_simulate_background_execution() {
         let dispatcher = TestDispatcher::new(0);
         let first = dispatcher.foreground_executor().background_executor();
-        let second = dispatcher
-            .clone()
-            .foreground_executor()
-            .background_executor();
+        let second = dispatcher.new_session_executor().background_executor();
         assert_eq!(first.num_cpus(), 4);
         first.set_num_cpus(8);
         assert_eq!(second.num_cpus(), 8);
@@ -618,7 +615,7 @@ mod test {
     fn idle_polls_respect_blocked_sessions() {
         let dispatcher = TestDispatcher::new(0);
         let first = dispatcher.foreground_executor();
-        let second = dispatcher.clone().foreground_executor();
+        let second = dispatcher.new_session_executor();
         let pending = first.spawn_when_idle(None, async {});
         let other = second.spawn_when_idle(Some(Duration::from_secs(1)), async {});
         first.block_on(other);
@@ -648,7 +645,7 @@ mod test {
     #[test]
     fn send_foreground_executor_submits_from_worker() {
         let dispatcher = TestDispatcher::new(0);
-        let foreground_executor = dispatcher.clone().foreground_executor();
+        let foreground_executor = dispatcher.new_session_executor();
         let main_thread = std::thread::current().id();
         let foreground_executor = foreground_executor.to_send();
         let task = std::thread::spawn(move || {
