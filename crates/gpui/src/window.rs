@@ -2374,6 +2374,20 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
+        platform_window.on_cancel_pending_modifier({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, _| window.cancel_pending_modifier())
+                    .with_context(|| {
+                        format!(
+                            "canceling pending modifier for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
             Box::new(move || {
@@ -6799,6 +6813,10 @@ impl Window {
         } else {
             InputPreference::KeyBindings
         }
+    }
+
+    fn cancel_pending_modifier(&mut self) {
+        self.pending_modifier.saw_other_input = true;
     }
 
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {

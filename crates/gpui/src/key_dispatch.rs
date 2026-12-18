@@ -2485,4 +2485,96 @@ mod tests {
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
     }
+
+    #[crate::test]
+    fn test_cancel_pending_modifier_prevents_standalone_tap(cx: &mut TestAppContext) {
+        struct CancelModifierTestView {
+            focus_handle: FocusHandle,
+            action_count: Rc<Cell<usize>>,
+            observed_modifiers: Rc<RefCell<Vec<Modifiers>>>,
+        }
+
+        impl Render for CancelModifierTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, Styled as _};
+                let action_count = self.action_count.clone();
+                let observed_modifiers = self.observed_modifiers.clone();
+                crate::div()
+                    .key_context("Terminal")
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .on_action(move |_: &TestAction, _, _| {
+                        action_count.set(action_count.get() + 1);
+                    })
+                    .on_modifiers_changed(move |event, _, _| {
+                        observed_modifiers.borrow_mut().push(event.modifiers);
+                    })
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("alt", TestAction, Some("Terminal"))]);
+        });
+        let action_count = Rc::new(Cell::new(0));
+        let observed_modifiers = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, cx| CancelModifierTestView {
+            focus_handle: cx.focus_handle(),
+            action_count: action_count.clone(),
+            observed_modifiers: observed_modifiers.clone(),
+        });
+        let focus_handle = cx.update(|_, cx| view.read(cx).focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+        });
+
+        let intercepted_keystrokes = Rc::new(RefCell::new(Vec::new()));
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+        let _interceptor = cx.update(|_, cx| {
+            cx.intercept_keystrokes({
+                let intercepted_keystrokes = intercepted_keystrokes.clone();
+                move |event, _, _| {
+                    intercepted_keystrokes
+                        .borrow_mut()
+                        .push(event.keystroke.clone());
+                }
+            })
+        });
+        let alt = Keystroke::parse("alt").expect("valid keystroke");
+
+        cx.simulate_modifiers_change(Modifiers::alt());
+        cx.test_window(cx.window_handle())
+            .simulate_cancel_pending_modifier();
+        cx.simulate_modifiers_change(Modifiers::none());
+
+        assert_eq!(action_count.get(), 0);
+        assert!(intercepted_keystrokes.borrow().is_empty());
+        assert!(observed_keystrokes.borrow().is_empty());
+        assert_eq!(
+            observed_modifiers.borrow().as_slice(),
+            &[Modifiers::alt(), Modifiers::none()]
+        );
+        cx.update(|window, _| assert_eq!(window.modifiers(), Modifiers::none()));
+
+        // Cancelling while no modifier is held does not suppress a subsequent standalone tap.
+        cx.test_window(cx.window_handle())
+            .simulate_cancel_pending_modifier();
+        cx.simulate_modifiers_change(Modifiers::alt());
+        cx.simulate_modifiers_change(Modifiers::none());
+
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(
+            intercepted_keystrokes.borrow().as_slice(),
+            std::slice::from_ref(&alt)
+        );
+        assert_eq!(
+            observed_keystrokes.borrow().as_slice(),
+            &[ObservedKeystroke {
+                keystroke: alt,
+                action_name: Some(TestAction.name()),
+                context_stack: vec![terminal_context()],
+            }]
+        );
+        cx.update(|window, _| assert_eq!(window.modifiers(), Modifiers::none()));
+    }
 }

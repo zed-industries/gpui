@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -29,8 +30,7 @@ use crate::messages::{
 };
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    CaptionButton, CaptionButtonPress, WindowsWindowInner, is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
@@ -378,70 +378,56 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let virtual_key = VIRTUAL_KEY(wparam.loword());
-        let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+    fn cancel_pending_modifier(&self) {
+        if let Some(mut callback) = self.state.callbacks.cancel_pending_modifier.take() {
+            callback();
+            self.state
+                .callbacks
+                .cancel_pending_modifier
+                .set(Some(callback));
+        }
+    }
 
-        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        }) else {
-            return suppress_system_menu.then_some(0);
-        };
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return suppress_system_menu.then_some(0);
-        };
-
-        func(input);
+    fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
+        let mut func = self.state.callbacks.input.take()?;
+        let result = func(input);
         self.state.callbacks.input.set(Some(func));
+        Some(result)
+    }
 
-        // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
-        Some(0)
+    fn dispatch_key_msg(
+        &self,
+        kind: KeyMessageKind,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        dispatch_key_message(
+            kind,
+            wparam,
+            lparam,
+            KeyEventState {
+                modifiers: current_modifiers(),
+                capslock: current_capslock,
+                last_reported_modifiers: &self.state.last_reported_modifiers,
+                last_reported_capslock: &self.state.last_reported_capslock,
+            },
+            || self.cancel_pending_modifier(),
+            |input| self.dispatch_input(input),
+        )
+    }
+
+    fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.dispatch_key_msg(KeyMessageKind::SysKeyUp, wparam, lparam)
     }
 
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let Some(input) = handle_key_event(
-            wparam,
-            lparam,
-            &self.state,
-            |keystroke, prefer_character_input| {
-                PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke,
-                    is_held: lparam.0 & (0x1 << 30) > 0,
-                    prefer_character_input,
-                })
-            },
-        ) else {
-            return Some(1);
-        };
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
-        let handled = !func(input).propagate;
-
-        self.state.callbacks.input.set(Some(func));
-
-        if handled { Some(0) } else { Some(1) }
+        self.dispatch_key_msg(KeyMessageKind::KeyDown, wparam, lparam)
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        }) else {
-            return Some(1);
-        };
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
-
-        if handled { Some(0) } else { Some(1) }
+        self.dispatch_key_msg(KeyMessageKind::KeyUp, wparam, lparam)
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
@@ -1775,36 +1761,57 @@ impl Drop for ImeContext {
     }
 }
 
-fn handle_key_event<F>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyMessageKind {
+    KeyDown,
+    KeyUp,
+    SysKeyUp,
+}
+
+fn is_gpui_modifier_vkey(vkey: VIRTUAL_KEY) -> bool {
+    matches!(
+        vkey,
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+    )
+}
+
+struct KeyEventState<'a, C> {
+    modifiers: Modifiers,
+    capslock: C,
+    last_reported_modifiers: &'a Cell<Option<Modifiers>>,
+    last_reported_capslock: &'a Cell<Option<Capslock>>,
+}
+
+fn handle_key_event_with_state<C, F>(
     wparam: WPARAM,
     lparam: LPARAM,
-    state: &WindowsWindowState,
+    state: KeyEventState<'_, C>,
     f: F,
 ) -> Option<PlatformInput>
 where
+    C: FnOnce() -> Capslock,
     F: FnOnce(Keystroke, bool) -> PlatformInput,
 {
     let virtual_key = VIRTUAL_KEY(wparam.loword());
-    let modifiers = current_modifiers();
 
     match virtual_key {
-        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => {
+        vkey if is_gpui_modifier_vkey(vkey) => {
             if state
                 .last_reported_modifiers
                 .get()
-                .is_some_and(|prev_modifiers| prev_modifiers == modifiers)
+                .is_some_and(|prev_modifiers| prev_modifiers == state.modifiers)
             {
                 return None;
             }
-            state.last_reported_modifiers.set(Some(modifiers));
+            state.last_reported_modifiers.set(Some(state.modifiers));
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
-                capslock: current_capslock(),
+                modifiers: state.modifiers,
+                capslock: (state.capslock)(),
             }))
         }
         VK_PACKET => None,
         VK_CAPITAL => {
-            let capslock = current_capslock();
+            let capslock = (state.capslock)();
             if state
                 .last_reported_capslock
                 .get()
@@ -1814,13 +1821,83 @@ where
             }
             state.last_reported_capslock.set(Some(capslock));
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                modifiers,
+                modifiers: state.modifiers,
                 capslock,
             }))
         }
         vkey => {
-            let keystroke = parse_normal_key(vkey, lparam, modifiers)?;
+            let keystroke = parse_normal_key(vkey, lparam, state.modifiers)?;
             Some(f(keystroke.0, keystroke.1))
+        }
+    }
+}
+
+fn dispatch_key_message<C>(
+    kind: KeyMessageKind,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    state: KeyEventState<'_, C>,
+    mut cancel_pending_modifier: impl FnMut(),
+    mut dispatch_input: impl FnMut(PlatformInput) -> Option<DispatchEventResult>,
+) -> Option<isize>
+where
+    C: FnOnce() -> Capslock,
+{
+    let virtual_key = VIRTUAL_KEY(wparam.loword());
+    let suppress_system_menu = matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU | VK_F10);
+    // Compute before `handle_key_event_with_state`, which updates `last_reported_modifiers`
+    // to `Some(Modifiers::none())` when a modifier is released.
+    let may_have_pending_modifier = state.modifiers.modified()
+        || state.last_reported_modifiers.get() != Some(Modifiers::none());
+    let input = handle_key_event_with_state(
+        wparam,
+        lparam,
+        state,
+        |keystroke, prefer_character_input| match kind {
+            KeyMessageKind::KeyDown => PlatformInput::KeyDown(KeyDownEvent {
+                keystroke,
+                is_held: lparam.0 & (0x1 << 30) > 0,
+                prefer_character_input,
+            }),
+            KeyMessageKind::KeyUp | KeyMessageKind::SysKeyUp => {
+                PlatformInput::KeyUp(KeyUpEvent { keystroke })
+            }
+        },
+    );
+
+    let is_interrupted_alt_keyup =
+        kind == KeyMessageKind::KeyUp && matches!(virtual_key, VK_MENU | VK_LMENU | VK_RMENU);
+    if is_interrupted_alt_keyup && may_have_pending_modifier {
+        cancel_pending_modifier();
+    }
+
+    match input {
+        None => {
+            if may_have_pending_modifier && !is_gpui_modifier_vkey(virtual_key) {
+                cancel_pending_modifier();
+            }
+            match kind {
+                KeyMessageKind::SysKeyUp => suppress_system_menu.then_some(0),
+                KeyMessageKind::KeyDown | KeyMessageKind::KeyUp => Some(1),
+            }
+        }
+        Some(input) => {
+            let Some(result) = dispatch_input(input) else {
+                return match kind {
+                    KeyMessageKind::SysKeyUp => suppress_system_menu.then_some(0),
+                    KeyMessageKind::KeyDown | KeyMessageKind::KeyUp => Some(1),
+                };
+            };
+            match kind {
+                KeyMessageKind::SysKeyUp => Some(0),
+                KeyMessageKind::KeyDown | KeyMessageKind::KeyUp => {
+                    if !result.propagate {
+                        Some(0)
+                    } else {
+                        Some(1)
+                    }
+                }
+            }
         }
     }
 }
@@ -1914,11 +1991,99 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
-    use windows::Win32::{
-        Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+    use super::{
+        KeyEventState, KeyMessageKind, dispatch_key_message, hidden_titlebar_getobject_result,
     };
+    use gpui::{Capslock, DispatchEventResult, Modifiers, PlatformInput};
+    use std::cell::{Cell, RefCell};
+    use windows::Win32::{
+        Foundation::{E_NOINTERFACE, LPARAM, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::{
+                VIRTUAL_KEY, VK_CAPITAL, VK_F1, VK_F10, VK_LMENU, VK_LWIN, VK_MENU, VK_PACKET,
+                VK_PROCESSKEY, VK_RMENU, VK_SHIFT,
+            },
+            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        },
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DispatchedEvent {
+        CancelPendingModifier,
+        ModifiersChanged(Modifiers, Capslock),
+        KeyDown,
+        KeyUp,
+    }
+
+    struct TestKeyDispatcher {
+        last_reported_modifiers: Cell<Option<Modifiers>>,
+        last_reported_capslock: Cell<Option<Capslock>>,
+        capslock: Capslock,
+        capslock_queries: Cell<usize>,
+        dispatch_result: Option<DispatchEventResult>,
+        events: RefCell<Vec<DispatchedEvent>>,
+    }
+
+    impl TestKeyDispatcher {
+        fn new() -> Self {
+            Self {
+                last_reported_modifiers: Cell::new(None),
+                last_reported_capslock: Cell::new(None),
+                capslock: Capslock::default(),
+                capslock_queries: Cell::new(0),
+                dispatch_result: Some(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                }),
+                events: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn dispatch(
+            &self,
+            kind: KeyMessageKind,
+            vkey: VIRTUAL_KEY,
+            lparam: LPARAM,
+            modifiers: Modifiers,
+        ) -> Option<isize> {
+            dispatch_key_message(
+                kind,
+                WPARAM(vkey.0 as usize),
+                lparam,
+                KeyEventState {
+                    modifiers,
+                    capslock: || {
+                        self.capslock_queries.set(self.capslock_queries.get() + 1);
+                        self.capslock
+                    },
+                    last_reported_modifiers: &self.last_reported_modifiers,
+                    last_reported_capslock: &self.last_reported_capslock,
+                },
+                || {
+                    self.events
+                        .borrow_mut()
+                        .push(DispatchedEvent::CancelPendingModifier);
+                },
+                |input| {
+                    let result = self.dispatch_result.clone()?;
+                    let recorded = match input {
+                        PlatformInput::ModifiersChanged(event) => {
+                            DispatchedEvent::ModifiersChanged(event.modifiers, event.capslock)
+                        }
+                        PlatformInput::KeyDown(_) => DispatchedEvent::KeyDown,
+                        PlatformInput::KeyUp(_) => DispatchedEvent::KeyUp,
+                        other => panic!("unexpected platform input: {other:?}"),
+                    };
+                    self.events.borrow_mut().push(recorded);
+                    Some(result)
+                },
+            )
+        }
+
+        fn take_events(&self) -> Vec<DispatchedEvent> {
+            std::mem::take(&mut *self.events.borrow_mut())
+        }
+    }
 
     #[test]
     fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {
@@ -1944,5 +2109,411 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn standalone_alt_press_repeat_and_syskeyup_does_not_cancel() {
+        let dispatcher = TestKeyDispatcher::new();
+
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::alt()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_MENU,
+                LPARAM(1 << 30),
+                Modifiers::alt(),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            Some(0)
+        );
+
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::ModifiersChanged(Modifiers::alt(), dispatcher.capslock),
+                DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmapped_vkey_cancels_pending_modifier_before_release() {
+        let dispatcher = TestKeyDispatcher::new();
+        let vk_none = VIRTUAL_KEY(0xFF);
+
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::alt()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                vk_none,
+                LPARAM(0),
+                Modifiers::alt()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, vk_none, LPARAM(0), Modifiers::alt()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            Some(0)
+        );
+
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::ModifiersChanged(Modifiers::alt(), dispatcher.capslock),
+                DispatchedEvent::CancelPendingModifier,
+                DispatchedEvent::CancelPendingModifier,
+                DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupted_alt_keyup_cancels_before_modifiers_changed() {
+        let dispatcher = TestKeyDispatcher::new();
+
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::alt()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_MENU, LPARAM(0), Modifiers::none()),
+            Some(1)
+        );
+
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::ModifiersChanged(Modifiers::alt(), dispatcher.capslock),
+                DispatchedEvent::CancelPendingModifier,
+                DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+            ]
+        );
+
+        // Even when `last_reported_modifiers` already matches `modifiers` while `Alt` is still
+        // held, `WM_KEYUP` for `Alt` still cancels the pending modifier tap.
+        dispatcher
+            .last_reported_modifiers
+            .set(Some(Modifiers::alt()));
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_MENU, LPARAM(0), Modifiers::alt()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![DispatchedEvent::CancelPendingModifier]
+        );
+
+        // Immediately after `WM_ACTIVATE`, `last_reported_modifiers` is reset to `None`;
+        // an interrupted `WM_KEYUP` for `Alt` still cancels before dispatching `ModifiersChanged`.
+        dispatcher.last_reported_modifiers.set(None);
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_MENU, LPARAM(0), Modifiers::none()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::CancelPendingModifier,
+                DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+            ]
+        );
+    }
+
+    #[test]
+    fn vk_packet_and_unchanged_capslock_cancel_pending_modifier() {
+        let dispatcher = TestKeyDispatcher::new();
+        dispatcher
+            .last_reported_modifiers
+            .set(Some(Modifiers::alt()));
+        dispatcher
+            .last_reported_capslock
+            .set(Some(Capslock { on: false }));
+
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_PACKET,
+                LPARAM(0),
+                Modifiers::alt(),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyUp,
+                VK_CAPITAL,
+                LPARAM(0),
+                Modifiers::alt(),
+            ),
+            Some(1)
+        );
+
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::CancelPendingModifier,
+                DispatchedEvent::CancelPendingModifier,
+            ]
+        );
+    }
+
+    #[test]
+    fn mapped_normal_key_does_not_cancel_and_respects_propagate() {
+        let mut dispatcher = TestKeyDispatcher::new();
+        dispatcher
+            .last_reported_modifiers
+            .set(Some(Modifiers::alt()));
+
+        dispatcher.dispatch_result = Some(DispatchEventResult {
+            propagate: false,
+            default_prevented: false,
+        });
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyDown, VK_F1, LPARAM(0), Modifiers::alt()),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_F1, LPARAM(0), Modifiers::alt()),
+            Some(0)
+        );
+
+        dispatcher.dispatch_result = Some(DispatchEventResult {
+            propagate: true,
+            default_prevented: false,
+        });
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyDown, VK_F1, LPARAM(0), Modifiers::alt()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_F1, LPARAM(0), Modifiers::alt()),
+            Some(1)
+        );
+
+        assert_eq!(
+            dispatcher.take_events(),
+            vec![
+                DispatchedEvent::KeyDown,
+                DispatchedEvent::KeyUp,
+                DispatchedEvent::KeyDown,
+                DispatchedEvent::KeyUp,
+            ]
+        );
+        assert_eq!(dispatcher.capslock_queries.get(), 0);
+    }
+
+    #[test]
+    fn missing_input_callback_returns_expected_lresult() {
+        let mut dispatcher = TestKeyDispatcher::new();
+        dispatcher.dispatch_result = None;
+
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyDown, VK_F1, LPARAM(0), Modifiers::none()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(KeyMessageKind::KeyUp, VK_F1, LPARAM(0), Modifiers::none()),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_F1,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            None
+        );
+
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::KeyDown,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::alt()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            Some(0)
+        );
+        // Unchanged modifiers on `WM_SYSKEYUP(VK_MENU)` also return `Some(0)` to
+        // keep `DefWindowProcW` out of the system menu loop.
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_MENU,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            dispatcher.dispatch(
+                KeyMessageKind::SysKeyUp,
+                VK_F10,
+                LPARAM(0),
+                Modifiers::none(),
+            ),
+            Some(0)
+        );
+        assert!(dispatcher.take_events().is_empty());
+    }
+
+    #[test]
+    fn non_alt_modifiers_and_left_right_alt_follow_cancellation_rules() {
+        let dispatcher = TestKeyDispatcher::new();
+        let vk_none = VIRTUAL_KEY(0xFF);
+
+        for (vkey, modifier) in [
+            (VK_LWIN, Modifiers::windows()),
+            (VK_SHIFT, Modifiers::shift()),
+        ] {
+            assert_eq!(
+                dispatcher.dispatch(KeyMessageKind::KeyDown, vkey, LPARAM(0), modifier),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.dispatch(KeyMessageKind::KeyDown, vk_none, LPARAM(0), modifier),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.dispatch(KeyMessageKind::KeyUp, vkey, LPARAM(0), Modifiers::none()),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.take_events(),
+                vec![
+                    DispatchedEvent::ModifiersChanged(modifier, dispatcher.capslock),
+                    DispatchedEvent::CancelPendingModifier,
+                    DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+                ]
+            );
+        }
+
+        for alt_vkey in [VK_LMENU, VK_RMENU] {
+            assert_eq!(
+                dispatcher.dispatch(
+                    KeyMessageKind::KeyDown,
+                    alt_vkey,
+                    LPARAM(0),
+                    Modifiers::alt(),
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.dispatch(
+                    KeyMessageKind::KeyUp,
+                    alt_vkey,
+                    LPARAM(0),
+                    Modifiers::none(),
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.take_events(),
+                vec![
+                    DispatchedEvent::ModifiersChanged(Modifiers::alt(), dispatcher.capslock),
+                    DispatchedEvent::CancelPendingModifier,
+                    DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+                ]
+            );
+
+            assert_eq!(
+                dispatcher.dispatch(
+                    KeyMessageKind::KeyDown,
+                    alt_vkey,
+                    LPARAM(0),
+                    Modifiers::alt(),
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                dispatcher.dispatch(
+                    KeyMessageKind::SysKeyUp,
+                    alt_vkey,
+                    LPARAM(0),
+                    Modifiers::none(),
+                ),
+                Some(0)
+            );
+            assert_eq!(
+                dispatcher.take_events(),
+                vec![
+                    DispatchedEvent::ModifiersChanged(Modifiers::alt(), dispatcher.capslock),
+                    DispatchedEvent::ModifiersChanged(Modifiers::none(), dispatcher.capslock),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_key_and_vk_packet_skip_cancel_when_no_modifier_is_active() {
+        let dispatcher = TestKeyDispatcher::new();
+        dispatcher
+            .last_reported_modifiers
+            .set(Some(Modifiers::none()));
+        dispatcher
+            .last_reported_capslock
+            .set(Some(Capslock { on: false }));
+
+        for (kind, vkey) in [
+            (KeyMessageKind::KeyDown, VIRTUAL_KEY(0xFF)),
+            (KeyMessageKind::KeyDown, VK_PACKET),
+            (KeyMessageKind::KeyDown, VK_PROCESSKEY),
+            (KeyMessageKind::KeyUp, VK_CAPITAL),
+            (KeyMessageKind::KeyUp, VK_MENU),
+        ] {
+            assert_eq!(
+                dispatcher.dispatch(kind, vkey, LPARAM(0), Modifiers::none()),
+                Some(1)
+            );
+        }
+
+        assert!(dispatcher.take_events().is_empty());
     }
 }

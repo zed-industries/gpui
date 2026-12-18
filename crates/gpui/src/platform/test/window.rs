@@ -37,6 +37,7 @@ pub(crate) struct TestWindowState {
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    cancel_pending_modifier_callback: Option<Box<dyn FnMut()>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -134,6 +135,7 @@ impl TestWindow {
             close_callback: None,
             hit_test_window_control_callback: None,
             input_callback: None,
+            cancel_pending_modifier_callback: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
@@ -399,6 +401,17 @@ impl TestWindow {
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);
         !result.propagate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_cancel_pending_modifier(&self) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.cancel_pending_modifier_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback();
+        self.0.lock().cancel_pending_modifier_callback = Some(callback);
     }
 
     /// Returns the window control under the pointer using the platform hit-test callback.
@@ -722,6 +735,10 @@ impl PlatformWindow for TestWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
+    }
+
+    fn on_cancel_pending_modifier(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().cancel_pending_modifier_callback = Some(callback)
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

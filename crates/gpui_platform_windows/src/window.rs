@@ -700,6 +700,7 @@ impl WindowsWindowInner {
 struct Callbacks {
     request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+    cancel_pending_modifier: Cell<Option<Box<dyn FnMut()>>>,
     active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
     visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
     hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -1237,6 +1238,13 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
         self.state.callbacks.input.set(Some(callback));
+    }
+
+    fn on_cancel_pending_modifier(&self, callback: Box<dyn FnMut()>) {
+        self.state
+            .callbacks
+            .cancel_pending_modifier
+            .set(Some(callback));
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
