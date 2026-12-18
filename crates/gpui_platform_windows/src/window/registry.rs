@@ -133,6 +133,19 @@ impl VsyncWindows {
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
+        self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
+            // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
+            unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
+        })
+    }
+
+    pub(super) fn request_frames_with(
+        &self,
+        worker: &VsyncWorker,
+        signal_at: Option<gpui_scheduler::Instant>,
+        signal_source: FrameRequestSource,
+        mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
+    ) -> bool {
         let windows = self.windows.read();
         // A new graphics session may have registered windows while we waited.
         if worker.is_stopped() {
@@ -172,10 +185,9 @@ impl VsyncWindows {
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
             }
-            // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
-            unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }
-                .ok()
-                .log_err();
+            if invalidate(hwnd).log_err().is_none() {
+                window.frame_requested.store(true, Ordering::Release);
+            }
         }
         needs_vsync
     }
