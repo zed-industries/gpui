@@ -123,6 +123,12 @@ impl RunnableMeta {
 }
 
 pub trait Scheduler: Send + Sync {
+    /// Whether the current execution context is the scheduler's main thread.
+    fn is_main_thread(&self) -> bool;
+
+    /// Number of logical CPUs available for background work.
+    fn num_cpus(&self) -> usize;
+
     /// Block until the given future completes or timeout occurs.
     ///
     /// Returns `true` if the future completed, `false` if it timed out.
@@ -141,6 +147,22 @@ pub trait Scheduler: Send + Sync {
     /// session — the main thread for ordinary sessions, or a dedicated OS
     /// thread for sessions created via `spawn_dedicated_thread`.
     fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>);
+
+    /// Schedule one local poll during idle time, falling back to ordinary local
+    /// work when idle scheduling is unsupported or the timeout expires.
+    fn schedule_local_when_idle(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        _timeout: Option<Duration>,
+    ) {
+        self.schedule_local(session_id, runnable);
+    }
+
+    /// Remaining time in the current idle slice, if metered.
+    fn idle_time_remaining(&self) -> Option<Duration> {
+        None
+    }
 
     /// Schedule a background task with the given priority.
     fn schedule_background_with_priority(

@@ -170,6 +170,7 @@ impl TestScheduler {
                 pending_traces: BTreeMap::new(),
                 next_trace_id: TraceId(0),
                 is_main_thread: true,
+                num_cpus_override: None,
                 non_determinism_error: None,
                 finished: false,
                 parking_allowed_once: false,
@@ -236,6 +237,16 @@ impl TestScheduler {
 
     pub fn is_main_thread(&self) -> bool {
         self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
+    }
+
+    /// Override the CPU count for every session. Zero restores the default of four.
+    pub fn set_num_cpus(&self, count: usize) {
+        self.state.lock().num_cpus_override = std::num::NonZeroUsize::new(count);
+    }
+
+    /// The configured CPU count, if overridden.
+    pub fn num_cpus_override(&self) -> Option<usize> {
+        self.state.lock().num_cpus_override.map(|count| count.get())
     }
 
     pub fn allocate_session_id(&self) -> SessionId {
@@ -602,6 +613,14 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
 }
 
 impl Scheduler for TestScheduler {
+    fn is_main_thread(&self) -> bool {
+        self.is_main_thread()
+    }
+
+    fn num_cpus(&self) -> usize {
+        self.num_cpus_override().unwrap_or(4)
+    }
+
     /// Block until the given future completes, with an optional timeout. If the
     /// future is unable to make progress at any moment before the timeout and
     /// no other tasks or timers remain, we panic unless parking is allowed. If
@@ -849,6 +868,7 @@ struct SchedulerState {
     next_trace_id: TraceId,
     pending_traces: BTreeMap<TraceId, Backtrace>,
     is_main_thread: bool,
+    num_cpus_override: Option<std::num::NonZeroUsize>,
     non_determinism_error: Option<(String, Backtrace)>,
     parking_allowed_once: bool,
     finished: bool,
