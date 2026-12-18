@@ -2412,7 +2412,6 @@ dependencies = [
  "gpui_scheduler",
  "gpui_util",
  "inventory",
- "itertools 0.14.0",
  "libtest-mimic",
  "log",
  "objc2 0.6.5",
