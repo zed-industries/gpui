@@ -23,7 +23,20 @@ pub trait Styled: Sized {
     /// Returns a reference to the style memory of this element.
     fn style(&mut self) -> &mut StyleRefinement;
 
-    /// Apply style settings to self.
+    /// Applies a closure or named function to group styles in a builder chain.
+    ///
+    /// ```
+    /// use gpui::{Styled, div, white};
+    ///
+    /// let mut block = div().styled(|s| {
+    ///     s.size_8()
+    ///         .border_1()
+    ///         .border_dashed()
+    ///         .rounded_md()
+    ///         .border_color(white())
+    /// });
+    /// assert_eq!(block.style().border_color, Some(white()));
+    /// ```
     fn styled(self, apply: impl FnOnce(Self) -> Self) -> Self {
         apply(self)
     }
