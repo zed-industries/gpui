@@ -697,6 +697,7 @@ struct MacWindowState {
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
+    left_press_reported_as_right: bool,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
@@ -1225,6 +1226,7 @@ impl MacWindow {
                     input_handler: None,
                     last_key_equivalent: None,
                     last_left_mouse_down_event: None,
+                    left_press_reported_as_right: false,
                     synthetic_drag_counter: 0,
                     traffic_light_position: titlebar
                         .as_ref()
@@ -3291,6 +3293,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
             // be started later, once the pointer leaves the window.
             lock.last_left_mouse_down_event = unsafe { Retained::retain(native_event) };
+            lock.left_press_reported_as_right = false;
         }
         NSEventType::LeftMouseUp => {
             lock.last_left_mouse_down_event = None;
@@ -3326,6 +3329,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 },
             ) => {
                 // On mac, a ctrl-left click should be handled as a right click.
+                lock.left_press_reported_as_right = true;
                 *event = MouseDownEvent {
                     button: MouseButton::Right,
                     modifiers: Modifiers {
@@ -3351,16 +3355,14 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 lock.first_mouse = false;
             }
 
-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
-            // user is still holding ctrl when releasing the left mouse button
+            // Control can be pressed or released while the button is held, so the
+            // release has to follow how its press was reported.
             PlatformInput::MouseUp(
                 event @ MouseUpEvent {
                     button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
                     ..
                 },
-            ) => {
+            ) if lock.left_press_reported_as_right => {
                 *event = MouseUpEvent {
                     button: MouseButton::Right,
                     modifiers: Modifiers {

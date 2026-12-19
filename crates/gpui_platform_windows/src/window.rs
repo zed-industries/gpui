@@ -3516,6 +3516,40 @@ mod tests {
     }
 
     #[test]
+    fn capture_lasts_until_every_mouse_button_is_released() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            System::SystemServices::{MK_LBUTTON, MK_RBUTTON},
+            UI::{
+                Input::KeyboardAndMouse::GetCapture,
+                WindowsAndMessaging::{
+                    SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+                },
+            },
+        };
+
+        let captured = with_custom_title_bar(|_, hwnd, _, _| {
+            let left = MK_LBUTTON.0 as usize;
+            let both = left | MK_RBUTTON.0 as usize;
+            [
+                (WM_LBUTTONDOWN, left),
+                (WM_RBUTTONDOWN, both),
+                (WM_RBUTTONUP, left),
+                (WM_LBUTTONUP, 0),
+            ]
+            .map(|(message, held)| {
+                // SAFETY: The HWND is live on this UI thread and the messages carry no pointers.
+                unsafe {
+                    SendMessageW(hwnd, message, Some(WPARAM(held)), None);
+                    GetCapture() == hwnd
+                }
+            })
+        })?;
+        assert_eq!(captured, [true, true, true, false]);
+        Ok(())
+    }
+
+    #[test]
     fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
         use std::rc::Rc;

@@ -3,13 +3,15 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchEvent, TouchPhase, point, px,
+    ModifiersChangedEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchPhase, point,
+    px,
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::keystroke_modifiers;
+use crate::event_translation::{
+    dom_mouse_button_to_gpui, is_button_held, keystroke_modifiers, pressed_button,
+};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -83,40 +85,6 @@ impl Drop for EventListenerHandle {
                 self.closure.as_ref().unchecked_ref(),
             )
             .ok();
-    }
-}
-
-pub(crate) struct ClickState {
-    last_position: Point<Pixels>,
-    last_time: f64,
-    current_count: usize,
-}
-
-impl Default for ClickState {
-    fn default() -> Self {
-        Self {
-            last_position: Point::default(),
-            last_time: 0.0,
-            current_count: 0,
-        }
-    }
-}
-
-impl ClickState {
-    fn register_click(&mut self, position: Point<Pixels>, time: f64) -> usize {
-        let distance = ((f32::from(position.x) - f32::from(self.last_position.x)).powi(2)
-            + (f32::from(position.y) - f32::from(self.last_position.y)).powi(2))
-        .sqrt();
-
-        if (time - self.last_time) < 400.0 && distance < 5.0 {
-            self.current_count += 1;
-        } else {
-            self.current_count = 1;
-        }
-
-        self.last_position = position;
-        self.last_time = time;
-        self.current_count
     }
 }
 
@@ -261,29 +229,36 @@ impl WebWindowInner {
                 return;
             }
 
-            let button = dom_mouse_button_to_gpui(event.button());
-            let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-            let time = js_sys::Date::now();
-
-            this.pressed_button.set(Some(button));
-            let click_count = this.click_state.borrow_mut().register_click(position, time);
-
-            {
-                let mut current_state = this.state.borrow_mut();
-                current_state.mouse_position = position;
-                current_state.modifiers = modifiers;
-            }
-
-            this.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-                button,
-                position,
-                modifiers,
-                click_count,
-                first_mouse: false,
-            }));
-
-            this.ime_mirror.focus();
+            this.dispatch_mouse_down(&event, position);
         })
+    }
+
+    fn dispatch_mouse_down(&self, event: &web_sys::PointerEvent, position: Point<Pixels>) {
+        let button = dom_mouse_button_to_gpui(event.button());
+        let modifiers = modifiers_from_mouse_event(event, self.is_mac);
+        let time = js_sys::Date::now();
+
+        self.pressed_button.set(pressed_button(event.buttons()));
+        let click_count = self
+            .click_state
+            .borrow_mut()
+            .register_click(button, position, time);
+
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+
+        self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        }));
+
+        self.ime_mirror.focus();
     }
 
     fn pointer_targets_text_input(&self, position: Point<Pixels>) -> bool {
@@ -348,27 +323,31 @@ impl WebWindowInner {
                 return;
             }
 
-            let button = dom_mouse_button_to_gpui(event.button());
-            let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-
-            this.pressed_button.set(None);
-            let click_count = this.click_state.borrow().current_count;
-
-            {
-                let mut current_state = this.state.borrow_mut();
-                current_state.mouse_position = position;
-                current_state.modifiers = modifiers;
-            }
-
-            this.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position,
-                modifiers,
-                click_count,
-            }));
-
-            this.schedule_ime_mirror_sync();
+            this.dispatch_mouse_up(&event, position);
         })
+    }
+
+    fn dispatch_mouse_up(self: &Rc<Self>, event: &web_sys::PointerEvent, position: Point<Pixels>) {
+        let button = dom_mouse_button_to_gpui(event.button());
+        let modifiers = modifiers_from_mouse_event(event, self.is_mac);
+
+        self.pressed_button.set(pressed_button(event.buttons()));
+        let click_count = self.click_state.borrow().current_count;
+
+        {
+            let mut current_state = self.state.borrow_mut();
+            current_state.mouse_position = position;
+            current_state.modifiers = modifiers;
+        }
+
+        self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        }));
+
+        self.schedule_ime_mirror_sync();
     }
 
     /// The visual viewport's current height in layout pixels, or zero when
@@ -579,6 +558,18 @@ impl WebWindowInner {
                     force: None,
                     timestamp: event_sampled_at(&event),
                 }));
+                return;
+            }
+
+            // Pointer Events only fire pointerdown for the first button pressed and
+            // pointerup for the last one released. Changes in between arrive here.
+            let button = event.button();
+            if button >= 0 {
+                if is_button_held(button, event.buttons()) {
+                    this.dispatch_mouse_down(&event, position);
+                } else {
+                    this.dispatch_mouse_up(&event, position);
+                }
                 return;
             }
 
@@ -1232,17 +1223,6 @@ fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
             }
             other.to_lowercase()
         }
-    }
-}
-
-fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
-    match button {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        3 => MouseButton::Navigate(NavigationDirection::Back),
-        4 => MouseButton::Navigate(NavigationDirection::Forward),
-        _ => MouseButton::Left,
     }
 }
 
