@@ -5,8 +5,8 @@
 //! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
 //! on [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
 //! `cursor_styles`, `tab_stops`, `painted_images`, `window_control_hitboxes`,
-//! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
-//! pay zero bytes and absent lanes skip in O(1).
+//! `native_view_hitboxes`, `external_entities`, `debug_bounds`) live in
+//! [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
@@ -16,7 +16,7 @@ use super::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
@@ -180,6 +180,7 @@ pub(crate) struct FrameRecords {
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
+    external_entities: SparseMap<SmallVec<[EntityId; 2]>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
 }
@@ -212,6 +213,7 @@ impl Default for FrameRecords {
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
+            external_entities: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
         }
@@ -417,6 +419,30 @@ impl FrameRecords {
         }
     }
 
+    pub(crate) fn record_external_entities(&mut self, entities: &[EntityId]) {
+        if entities.is_empty() {
+            return;
+        }
+        let entry = Self::sparse_entry(&mut self.external_entities, self.current);
+        if entry.len() + entities.len() > 16 {
+            entry.extend_from_slice(entities);
+            entry.sort_unstable();
+            entry.dedup();
+        } else {
+            for &entity_id in entities {
+                if !entry.contains(&entity_id) {
+                    entry.push(entity_id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn external_entity_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.external_entities
+            .values()
+            .flat_map(|entities| entities.iter().copied())
+    }
+
     pub(crate) fn first_dispatch_node(&self, id: FrameRecordId) -> Option<DispatchNodeId> {
         let record = self.records.get(id)?;
         if let Some(&node) = record.dispatch_nodes.first() {
@@ -570,6 +596,9 @@ impl FrameRecords {
         }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(id);
+        }
+        if !self.external_entities.is_empty() {
+            self.external_entities.remove(id);
         }
         self.clear_paint_sparse_lanes(id);
 
