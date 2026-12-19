@@ -707,6 +707,16 @@ impl D3D11Renderer {
         }
     }
 
+    /// Returns the current DXGI swap-chain back-buffer dimensions, if a swap chain exists.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn swap_chain_size(&self) -> Option<(u32, u32)> {
+        let swap_chain = self.resources.as_ref()?.swap_chain.as_ref()?;
+        // SAFETY: `swap_chain` is a live `IDXGISwapChain1` owned by `self.resources`.
+        let desc = unsafe { swap_chain.GetDesc1() }.ok()?;
+        Some((desc.Width, desc.Height))
+    }
+
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;

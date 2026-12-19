@@ -187,35 +187,47 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
-        if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+        match wparam.0 as u32 {
+            SIZE_MINIMIZED => {
+                // Only save `request_frame` when present so a duplicate `SIZE_MINIMIZED`
+                // does not overwrite the saved callback with `None`.
+                if let Some(request_frame) = self.state.callbacks.request_frame.take() {
+                    self.state.restore_from_minimized.set(Some(request_frame));
+                }
+                return Some(0);
+            }
+            SIZE_RESTORED | SIZE_MAXIMIZED => {}
+            // SIZE_MAXHIDE and SIZE_MAXSHOW notify popup windows when another
+            // window is maximized or restored. Their client size hasn't changed.
+            _ => return Some(0),
+        }
+
+        // SAFETY: This window's HWND is live on the UI thread.
+        if unsafe { IsIconic(self.state.hwnd) }.as_bool() {
             return Some(0);
         }
 
-        let restore = self.state.restore_from_minimized.take();
-        let should_resize_renderer = restore.is_none();
-        if let Some(restore_from_minimized) = restore {
+        if let Some(saved) = self.state.restore_from_minimized.take() {
+            let current = self.state.callbacks.request_frame.take();
             self.state
                 .callbacks
                 .request_frame
-                .set(Some(restore_from_minimized));
+                .set(current.or(Some(saved)));
         }
 
-        self.handle_size_change(should_resize_renderer);
+        // Always forward to the renderer resize path on restore: `D3D11Renderer::try_resize`
+        // short-circuits when the physical size is unchanged, while restoring at a different
+        // size (such as maximizing from minimized or after a display/DPI change) must resize
+        // the swap chain to match the current client area.
+        self.handle_size_change();
         Some(0)
     }
 
-    fn handle_size_change(&self, should_resize_renderer: bool) {
+    fn handle_size_change(&self) {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
-        if should_resize_renderer {
-            self.state.renderer.borrow_mut().resize(device_size);
-        }
+        self.state.renderer.borrow_mut().resize(device_size);
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(self.state.content_size(), self.state.scale_factor.get());
             self.state.callbacks.resize.set(Some(callback));
@@ -1008,7 +1020,7 @@ impl WindowsWindowInner {
         // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
         // size or origin changed, but both logical values change with the scale
         // either way.
-        self.handle_size_change(true);
+        self.handle_size_change();
         self.reconcile_display(handle);
 
         Some(0)
@@ -1969,5 +1981,486 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[cfg(feature = "d3d11")]
+    mod minimize_restore {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        use gpui::{
+            AppContext, Application, Bounds, Context, IntoElement, Render, RequestFrameOptions,
+            Styled, Window, WindowBounds, WindowOptions, div, point, px, rgb, size,
+        };
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, RECT, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, GetWindowPlacement, IsIconic, IsWindow, IsZoomed, PostQuitMessage,
+                SIZE_MAXHIDE, SIZE_MAXSHOW, SIZE_MINIMIZED, SIZE_RESTORED, SW_MAXIMIZE,
+                SW_MINIMIZE, SW_RESTORE, SendMessageW, SetWindowPlacement, ShowWindow,
+                WINDOWPLACEMENT, WM_SIZE,
+            },
+        };
+
+        use crate::WindowsPlatform;
+        use crate::graphics::GraphicsRenderer;
+        use crate::window::WindowsWindowInner;
+
+        struct SolidView;
+
+        impl Render for SolidView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(rgb(0x243654))
+            }
+        }
+
+        struct QuitOnDrop;
+
+        impl Drop for QuitOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: Always safe to post `WM_QUIT` to the current UI thread's message queue.
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+
+        fn make_wm_size_lparam(width: u32, height: u32) -> LPARAM {
+            LPARAM((((height & 0xFFFF) << 16) | (width & 0xFFFF)) as usize as isize)
+        }
+
+        fn window_hwnd(window: &Window) -> Result<HWND, String> {
+            let handle = HasWindowHandle::window_handle(window)
+                .map_err(|error| format!("window handle failed: {error}"))?;
+            match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => Ok(HWND(win32.hwnd.get() as *mut _)),
+                other => Err(format!("expected Win32 handle, got {other:?}")),
+            }
+        }
+
+        fn client_size(hwnd: HWND) -> Result<(u32, u32), String> {
+            let mut rect = RECT::default();
+            // SAFETY: `hwnd` is a live window handle and `rect` is a valid out-pointer.
+            unsafe { GetClientRect(hwnd, &mut rect) }
+                .map_err(|error| format!("GetClientRect failed: {error}"))?;
+            let width = u32::try_from(rect.right - rect.left)
+                .map_err(|_| format!("negative client width: {}", rect.right - rect.left))?;
+            let height = u32::try_from(rect.bottom - rect.top)
+                .map_err(|_| format!("negative client height: {}", rect.bottom - rect.top))?;
+            Ok((width, height))
+        }
+
+        fn has_request_frame(inner: &WindowsWindowInner) -> bool {
+            let cb = inner.state.callbacks.request_frame.take();
+            let present = cb.is_some();
+            inner.state.callbacks.request_frame.set(cb);
+            present
+        }
+
+        fn has_saved_restore_callback(inner: &WindowsWindowInner) -> bool {
+            let cb = inner.state.restore_from_minimized.take();
+            let present = cb.is_some();
+            inner.state.restore_from_minimized.set(cb);
+            present
+        }
+
+        fn swap_chain_size(inner: &WindowsWindowInner) -> Option<(u32, u32)> {
+            match &*inner.state.renderer.borrow() {
+                GraphicsRenderer::D3D11(renderer) => renderer.swap_chain_size(),
+                GraphicsRenderer::Unrendered => None,
+            }
+        }
+
+        fn widen_restore_rect(hwnd: HWND, delta_width: i32) -> Result<(), String> {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `hwnd` is a live window handle and `placement.length` is initialized.
+            unsafe { GetWindowPlacement(hwnd, &mut placement) }
+                .map_err(|error| format!("GetWindowPlacement failed: {error}"))?;
+            placement.rcNormalPosition.right += delta_width;
+            // SAFETY: `hwnd` is a live window handle and `placement` came from `GetWindowPlacement`.
+            unsafe { SetWindowPlacement(hwnd, &placement) }
+                .map_err(|error| format!("SetWindowPlacement failed: {error}"))?;
+            Ok(())
+        }
+
+        /// Runs `body` against a real Windows GPUI window without panicking inside
+        /// the WndProc message loop (panicking across `extern "system"` aborts the
+        /// test process), and destroys the HWND cleanly before posting `WM_QUIT`.
+        fn with_test_window<T: 'static>(
+            body: impl FnOnce(HWND, Rc<WindowsWindowInner>, (u32, u32)) -> Result<T, String> + 'static,
+        ) -> T {
+            let _desktop = WindowsPlatform::lock_desktop_for_test();
+            let result: Rc<RefCell<Option<Result<T, String>>>> = Rc::new(RefCell::new(None));
+            let platform = Rc::new(WindowsPlatform::new(false).expect("WindowsPlatform::new"));
+            Application::with_platform(platform.clone()).run({
+                let result = result.clone();
+                move |cx| {
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(120.), px(120.)),
+                            size(px(320.), px(200.)),
+                        ))),
+                        focus: false,
+                        ..Default::default()
+                    };
+                    let window_task = cx.open_window(options, |_, cx| cx.new(|_| SolidView));
+                    cx.spawn(async move |cx| {
+                        let _quit = QuitOnDrop;
+                        let outcome = async {
+                            let window = window_task
+                                .await
+                                .map_err(|error| format!("open_window failed: {error:#}"))?;
+                            // Let the queued `show_initially` task finish presenting and showing.
+                            cx.foreground_executor().spawn(async {}).await;
+
+                            let hwnd = window
+                                .update(cx, |_, window, _| window_hwnd(window))
+                                .map_err(|error| format!("window update failed: {error:#}"))??;
+                            let inner = platform
+                                .window_for_test(hwnd)
+                                .ok_or_else(|| "window_for_test returned None".to_string())?;
+                            let initial_size = swap_chain_size(&inner)
+                                .filter(|sz| sz.0 > 1 && sz.1 > 1)
+                                .ok_or_else(|| "initial swap chain was not sized".to_string())?;
+
+                            let output = body(hwnd, inner, initial_size);
+                            *result.borrow_mut() = Some(output);
+
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            // Let `WindowsWindow::drop`'s deferred `DestroyWindow` task run.
+                            cx.foreground_executor().spawn(async {}).await;
+                            // SAFETY: `IsWindow` safely validates any HWND value.
+                            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                                *result.borrow_mut() =
+                                    Some(Err("test window HWND was not destroyed".to_string()));
+                            }
+
+                            Ok::<(), String>(())
+                        }
+                        .await;
+                        if let Err(error) = outcome {
+                            *result.borrow_mut() = Some(Err(error));
+                        }
+                    })
+                    .detach();
+                }
+            });
+
+            match result.borrow_mut().take() {
+                Some(Ok(value)) => value,
+                Some(Err(message)) => panic!("{message}"),
+                None => panic!("minimize/restore test exited without producing a result"),
+            }
+        }
+
+        #[test]
+        fn test_maximizing_from_minimized_resizes_the_renderer() {
+            let (initial_size, maximized_client_size, actual_swap_chain_size, has_frame, has_saved) =
+                with_test_window(|hwnd, inner, initial_size| {
+                    // SAFETY: `hwnd` is a live window owned by the current test thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    // SAFETY: `hwnd` is a live window handle.
+                    if !unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Err("ShowWindow(SW_MINIMIZE) did not make HWND iconic".to_string());
+                    }
+                    // SAFETY: `hwnd` is a live window owned by the current test thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                    // SAFETY: `hwnd` is a live window handle.
+                    if unsafe { IsIconic(hwnd) }.as_bool() || !unsafe { IsZoomed(hwnd) }.as_bool() {
+                        return Err("ShowWindow(SW_MAXIMIZE) did not maximize HWND".to_string());
+                    }
+
+                    let maximized_client_size = client_size(hwnd)?;
+                    let actual_swap_chain_size = swap_chain_size(&inner)
+                        .ok_or_else(|| "swap chain missing after maximize".to_string())?;
+                    Ok((
+                        initial_size,
+                        maximized_client_size,
+                        actual_swap_chain_size,
+                        has_request_frame(&inner),
+                        has_saved_restore_callback(&inner),
+                    ))
+                });
+
+            assert!(
+                maximized_client_size.0 > initial_size.0
+                    && maximized_client_size.1 > initial_size.1,
+                "expected maximized client size {maximized_client_size:?} to exceed initial {initial_size:?}"
+            );
+            assert!(has_frame, "request_frame callback must be restored");
+            assert!(
+                !has_saved,
+                "restore_from_minimized must be cleared after restore"
+            );
+            assert_eq!(
+                actual_swap_chain_size, maximized_client_size,
+                "swap chain stayed at pre-minimize size instead of resizing to maximized dimensions"
+            );
+        }
+
+        #[test]
+        fn test_restoring_at_a_different_size_resizes_the_renderer() {
+            let (initial_size, restored_client_size, actual_size, has_frame, has_saved) =
+                with_test_window(|hwnd, inner, initial_size| {
+                    // SAFETY: `hwnd` is a live window owned by the current test thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    // SAFETY: `hwnd` is a live window handle.
+                    if !unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Err("ShowWindow(SW_MINIMIZE) did not make HWND iconic".to_string());
+                    }
+                    widen_restore_rect(hwnd, 160)?;
+                    // SAFETY: `hwnd` is a live window owned by the current test thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    // SAFETY: `hwnd` is a live window handle.
+                    if unsafe { IsIconic(hwnd) }.as_bool() {
+                        return Err("ShowWindow(SW_RESTORE) left HWND iconic".to_string());
+                    }
+                    let restored_client_size = client_size(hwnd)?;
+                    let actual_size = swap_chain_size(&inner)
+                        .ok_or_else(|| "swap chain size missing after restore".to_string())?;
+                    Ok((
+                        initial_size,
+                        restored_client_size,
+                        actual_size,
+                        has_request_frame(&inner),
+                        has_saved_restore_callback(&inner),
+                    ))
+                });
+
+            assert!(
+                restored_client_size.0 > initial_size.0,
+                "expected restored client size {restored_client_size:?} to be wider than initial {initial_size:?}"
+            );
+            assert!(has_frame, "request_frame callback must be restored");
+            assert!(
+                !has_saved,
+                "restore_from_minimized must be cleared after restore"
+            );
+            assert_eq!(
+                actual_size, restored_client_size,
+                "swap chain stayed at pre-minimize size instead of resizing to restored dimensions"
+            );
+        }
+
+        #[test]
+        fn test_duplicate_size_minimized_preserves_request_frame_callback() {
+            let (
+                initial_size,
+                still_paused_while_iconic,
+                still_saved_while_iconic,
+                restored_client_size,
+                actual_size,
+                has_frame,
+                has_saved,
+            ) = with_test_window(|hwnd, inner, initial_size| {
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                // SAFETY: `hwnd` is a live window handle.
+                if !unsafe { IsIconic(hwnd) }.as_bool() {
+                    return Err("ShowWindow(SW_MINIMIZE) did not make HWND iconic".to_string());
+                }
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MINIMIZED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    // A synthetic SIZE_RESTORED while the HWND is still iconic must be
+                    // ignored by the IsIconic guard before sync_geometry().
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_RESTORED as usize)),
+                        Some(make_wm_size_lparam(initial_size.0, initial_size.1)),
+                    );
+                }
+                let still_paused_while_iconic = !has_request_frame(&inner);
+                let still_saved_while_iconic = has_saved_restore_callback(&inner);
+                widen_restore_rect(hwnd, 160)?;
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                // SAFETY: `hwnd` is a live window handle.
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    return Err("ShowWindow(SW_RESTORE) left HWND iconic".to_string());
+                }
+                let restored_client_size = client_size(hwnd)?;
+                let actual_size = swap_chain_size(&inner)
+                    .ok_or_else(|| "swap chain size missing after restore".to_string())?;
+                Ok((
+                    initial_size,
+                    still_paused_while_iconic,
+                    still_saved_while_iconic,
+                    restored_client_size,
+                    actual_size,
+                    has_request_frame(&inner),
+                    has_saved_restore_callback(&inner),
+                ))
+            });
+
+            assert!(
+                still_paused_while_iconic && still_saved_while_iconic,
+                "synthetic SIZE_RESTORED while IsIconic must not leave minimized state"
+            );
+            assert!(
+                restored_client_size.0 > initial_size.0,
+                "expected restored client size {restored_client_size:?} to be wider than initial {initial_size:?}"
+            );
+            assert!(
+                has_frame,
+                "duplicate SIZE_MINIMIZED must not overwrite restore_from_minimized with None"
+            );
+            assert!(
+                !has_saved,
+                "restore_from_minimized must be cleared after restore"
+            );
+            assert_eq!(actual_size, restored_client_size);
+        }
+
+        #[test]
+        fn test_size_maxhide_maxshow_and_replaced_callback_are_handled_safely() {
+            let (
+                initial_size,
+                resize_calls_on_maxhide_show,
+                size_after_visible_maxhide_show,
+                size_after_minimized_maxhide_show,
+                still_saved_while_minimized,
+                still_paused_while_minimized,
+                new_callback_ran,
+            ) = with_test_window(|hwnd, inner, initial_size| {
+                let resize_calls = Rc::new(Cell::new(0usize));
+                let resize_calls_cb = resize_calls.clone();
+                let mut prev_resize = inner.state.callbacks.resize.take();
+                inner
+                    .state
+                    .callbacks
+                    .resize
+                    .set(Some(Box::new(move |size, scale| {
+                        resize_calls_cb.set(resize_calls_cb.get() + 1);
+                        if let Some(callback) = prev_resize.as_mut() {
+                            callback(size, scale);
+                        }
+                    })));
+
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MAXHIDE as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MAXSHOW as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                let size_after_visible_maxhide_show = swap_chain_size(&inner).ok_or_else(|| {
+                    "swap chain missing after visible MAXHIDE/MAXSHOW".to_string()
+                })?;
+
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MINIMIZED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MAXHIDE as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MAXSHOW as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                let resize_calls_on_maxhide_show = resize_calls.get();
+                let size_after_minimized_maxhide_show =
+                    swap_chain_size(&inner).ok_or_else(|| {
+                        "swap chain missing after minimized MAXHIDE/MAXSHOW".to_string()
+                    })?;
+                let still_saved_while_minimized = has_saved_restore_callback(&inner);
+                let still_paused_while_minimized = !has_request_frame(&inner);
+
+                let called = Rc::new(Cell::new(false));
+                let called_flag = called.clone();
+                inner
+                    .state
+                    .callbacks
+                    .request_frame
+                    .set(Some(Box::new(move |_| {
+                        called_flag.set(true);
+                    })));
+                // SAFETY: `hwnd` is a live window owned by the current test thread.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_RESTORED as usize)),
+                        Some(make_wm_size_lparam(initial_size.0, initial_size.1)),
+                    );
+                }
+                if let Some(mut cb) = inner.state.callbacks.request_frame.take() {
+                    cb(RequestFrameOptions::default());
+                    inner.state.callbacks.request_frame.set(Some(cb));
+                }
+
+                Ok((
+                    initial_size,
+                    resize_calls_on_maxhide_show,
+                    size_after_visible_maxhide_show,
+                    size_after_minimized_maxhide_show,
+                    still_saved_while_minimized,
+                    still_paused_while_minimized,
+                    called.get(),
+                ))
+            });
+
+            assert_eq!(
+                resize_calls_on_maxhide_show, 0,
+                "SIZE_MAXHIDE/SIZE_MAXSHOW must not invoke the resize callback"
+            );
+            assert_eq!(
+                size_after_visible_maxhide_show, initial_size,
+                "SIZE_MAXHIDE/SIZE_MAXSHOW while visible must not change swap chain size"
+            );
+            assert_eq!(
+                size_after_minimized_maxhide_show, initial_size,
+                "SIZE_MAXHIDE/SIZE_MAXSHOW while minimized must not resize swap chain"
+            );
+            assert!(
+                still_saved_while_minimized && still_paused_while_minimized,
+                "SIZE_MAXHIDE/SIZE_MAXSHOW must not prematurely leave minimized state"
+            );
+            assert!(
+                new_callback_ran,
+                "restoring must preserve a newer request_frame callback registered while minimized"
+            );
+        }
     }
 }
