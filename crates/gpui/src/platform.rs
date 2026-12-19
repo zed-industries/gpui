@@ -51,6 +51,13 @@ pub mod popup;
 mod threaded_dispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "benchmarks use the simulated backend internally without exporting its test interface"
+    )
+)]
 mod test;
 
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
@@ -203,11 +210,11 @@ impl Default for ActivationPolicy {
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::{TestPlatform, TestWindow};
+#[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
+pub(crate) use test::TestPlatform;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::dispatcher::TestDispatcher;
+pub use test::{TestPlatform, TestWindow};
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -1644,11 +1651,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    #[cfg(target_os = "windows")]
+    /// Registers the hit test used by platforms with client-drawn window controls.
     fn on_hit_test_window_control(
         &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    );
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
+    }
 
     // endregion: Windows
 
@@ -1679,11 +1687,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // region: Testing
 
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&mut self) -> Option<&mut TestWindow> {
-        None
-    }
-
     /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
@@ -1694,6 +1697,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     // endregion: Testing
 }
+
+/// Creates an optional renderer for each simulated window as it opens.
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub type HeadlessRendererFactory =
+    Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>>;
 
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "headless-renderer"))]

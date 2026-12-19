@@ -80,7 +80,6 @@ struct Driver {
 
 impl Driver {
     fn new(cx: &mut TestAppContext) -> Self {
-        explicit_frames(cx);
         let log = Log::default();
         let window = cx.open_window(WINDOW_SIZE, |_, cx| Root {
             parent: 0,
