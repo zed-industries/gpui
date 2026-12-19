@@ -200,7 +200,14 @@ define_class!(
         }
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            self.edit(|handler| handler.replace_text_in_range(None, &text.to_string()));
+            let text = text.to_string();
+            // The software keyboard sends its confirm key as a line break.
+            if text == "\n" {
+                let action = self.ivars().configuration.borrow().input_action;
+                self.edit(|handler| handler.perform_input_action(action));
+            } else {
+                self.edit(|handler| handler.replace_text_in_range(None, &text));
+            }
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {

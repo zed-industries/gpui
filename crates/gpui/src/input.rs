@@ -1,6 +1,6 @@
 use crate::{
-    App, Bounds, ClipboardItem, Context, Entity, InputHandler, Pixels, TextInputConfiguration,
-    UTF16Selection, Window,
+    App, Bounds, ClipboardItem, Context, Entity, InputHandler, Pixels, TextInputAction,
+    TextInputConfiguration, UTF16Selection, Window,
 };
 use std::ops::Range;
 
@@ -56,6 +56,16 @@ pub trait EntityInputHandler: 'static + Sized {
         if let Some(text) = item.text() {
             self.replace_text_in_range(None, &text, window, cx);
         }
+    }
+
+    /// See [`InputHandler::perform_input_action`] for details
+    fn perform_input_action(
+        &mut self,
+        _action: TextInputAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(None, "\n", window, cx);
     }
 
     /// See [`InputHandler::replace_text_in_range`] for details
@@ -236,6 +246,11 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
             .update(cx, |view, cx| view.paste(item, window, cx));
     }
 
+    fn perform_input_action(&mut self, action: TextInputAction, window: &mut Window, cx: &mut App) {
+        self.view
+            .update(cx, |view, cx| view.perform_input_action(action, window, cx));
+    }
+
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -323,9 +338,9 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
-        TextInputStateChange, canvas, div,
+        ParentElement as _, Render, Styled as _, TestAppContext, TextInputStateChange, canvas, div,
     };
+    use std::{cell::RefCell, rc::Rc};
 
     #[gpui::test]
     fn text_input_configuration_and_focus_state_are_forwarded_on_change(cx: &mut TestAppContext) {
@@ -340,6 +355,8 @@ mod tests {
                 focus_handle: cx.focus_handle(),
                 configuration: custom,
                 accepts_text_input: true,
+                input_actions: Vec::new(),
+                inserted_text: Vec::new(),
             }
         });
         let view = window.root(cx).unwrap();
@@ -423,6 +440,8 @@ mod tests {
             focus_handle: cx.focus_handle(),
             configuration: TextInputConfiguration::default(),
             accepts_text_input: true,
+            input_actions: Vec::new(),
+            inserted_text: Vec::new(),
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.test_window(window.into());
@@ -502,10 +521,130 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn input_action_reaches_the_focused_view(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| ConfigurationTestView {
+            focus_handle: cx.focus_handle(),
+            configuration: TextInputConfiguration {
+                input_action: TextInputAction::Send,
+                ..Default::default()
+            },
+            accepts_text_input: true,
+            input_actions: Vec::new(),
+            inserted_text: Vec::new(),
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.test_window(window.into());
+        let window = AnyWindowHandle::from(window);
+        cx.update_window(window, |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        use crate::PlatformWindow as _;
+        let mut installed_handler = test_window.take_input_handler().unwrap();
+        installed_handler.perform_input_action(TextInputAction::Send);
+        test_window.set_input_handler(installed_handler);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.input_actions, [TextInputAction::Send]);
+            assert!(view.inserted_text.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn unhandled_input_action_inserts_a_line_break(cx: &mut TestAppContext) {
+        struct LineBreakHandler(Rc<RefCell<Vec<String>>>);
+
+        impl InputHandler for LineBreakHandler {
+            fn selected_text_range(
+                &mut self,
+                _ignore_disabled_input: bool,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> Option<UTF16Selection> {
+                None
+            }
+
+            fn marked_text_range(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> Option<Range<usize>> {
+                None
+            }
+
+            fn text_for_range(
+                &mut self,
+                _range_utf16: Range<usize>,
+                _adjusted_range: &mut Option<Range<usize>>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> Option<String> {
+                None
+            }
+
+            fn replace_text_in_range(
+                &mut self,
+                _replacement_range: Option<Range<usize>>,
+                text: &str,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) {
+                self.0.borrow_mut().push(text.to_string());
+            }
+
+            fn replace_and_mark_text_in_range(
+                &mut self,
+                _range_utf16: Option<Range<usize>>,
+                _new_text: &str,
+                _new_selected_range: Option<Range<usize>>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) {
+            }
+
+            fn unmark_text(&mut self, _window: &mut Window, _cx: &mut App) {}
+
+            fn bounds_for_range(
+                &mut self,
+                _range_utf16: Range<usize>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> Option<Bounds<Pixels>> {
+                None
+            }
+
+            fn character_index_for_point(
+                &mut self,
+                _point: crate::Point<Pixels>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) -> Option<usize> {
+                None
+            }
+        }
+
+        let inserted = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window(|_, _| crate::Empty);
+        cx.update_window(window.into(), |_, window, cx| {
+            LineBreakHandler(inserted.clone()).perform_input_action(
+                TextInputAction::Send,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(*inserted.borrow(), ["\n"]);
+    }
+
     struct ConfigurationTestView {
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
         accepts_text_input: bool,
+        input_actions: Vec<TextInputAction>,
+        inserted_text: Vec<String>,
     }
 
     impl Render for ConfigurationTestView {
@@ -531,6 +670,15 @@ mod tests {
     impl EntityInputHandler for ConfigurationTestView {
         fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
             self.accepts_text_input
+        }
+
+        fn perform_input_action(
+            &mut self,
+            action: TextInputAction,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.input_actions.push(action);
         }
 
         fn text_for_range(
@@ -565,10 +713,11 @@ mod tests {
         fn replace_text_in_range(
             &mut self,
             _range: Option<std::ops::Range<usize>>,
-            _text: &str,
+            text: &str,
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) {
+            self.inserted_text.push(text.to_string());
         }
 
         fn replace_and_mark_text_in_range(

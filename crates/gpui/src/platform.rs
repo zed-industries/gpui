@@ -2581,6 +2581,12 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    pub fn perform_input_action(&mut self, action: TextInputAction) {
+        self.cx
+            .update(|window, cx| self.handler.perform_input_action(action, window, cx))
+            .ok();
+    }
+
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
@@ -2871,6 +2877,23 @@ pub trait InputHandler: 'static {
         }
     }
 
+    /// Respond to the software keyboard's confirm ("enter") key.
+    ///
+    /// Platforms that can tell the confirm key from typed text call this with
+    /// the [`TextInputAction`] the focused region advertised in its
+    /// [`TextInputConfiguration`]. The default implementation inserts a line
+    /// break at the current selection, which is how the key is delivered on
+    /// platforms that don't call this. The iOS backend calls it; the others
+    /// don't yet.
+    fn perform_input_action(
+        &mut self,
+        _action: TextInputAction,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.replace_text_in_range(None, "\n", window, cx);
+    }
+
     /// Get the bounds of the given document range in window coordinates.
     /// Corresponds to [firstRect(forCharacterRange:actualRange:)](https://developer.apple.com/documentation/appkit/nstextinputclient/1438240-firstrect)
     ///
@@ -3034,8 +3057,9 @@ pub enum Autocapitalize {
 
 /// The action a software keyboard advertises on its confirm ("enter") key.
 ///
-/// This affects only how the key is presented (icon or label); pressing it is
-/// still delivered as ordinary input.
+/// This affects how the key is presented (icon or label). Pressing it is
+/// delivered through [`InputHandler::perform_input_action`] on platforms that
+/// can tell the key from typed text, and as an ordinary line break elsewhere.
 ///
 /// The variants are the HTML `enterkeyhint` attribute's value set
 /// (<https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-enterkeyhint-attribute>),
