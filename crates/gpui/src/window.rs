@@ -2375,11 +2375,17 @@ impl Window {
         #[cfg(any(target_os = "windows", test, feature = "test-support"))]
         {
             let mut cx = cx.to_async();
-            let hit_test = Box::new(move || {
+            let hit_test = Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(hitbox_id) {
+                        let frame = &window.rendered_frame;
+                        if frame.window_control_hitboxes.is_empty() {
+                            return None;
+                        }
+                        // WM_NCHITTEST can precede the corresponding mouse move.
+                        let hit_test = frame.hit_test(position);
+                        for (area, hitbox_id) in &frame.window_control_hitboxes {
+                            if hit_test.ids.contains(hitbox_id) {
                                 return Some(*area);
                             }
                         }
@@ -12410,11 +12416,16 @@ mod tests {
             modifiers: Default::default(),
         }));
         assert_eq!(
-            platform_window.simulate_window_control_hit_test(),
+            platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
 
+        // Windows can query a different point before delivering a mouse move.
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(point(px(64.), px(64.))),
+            None,
+        );
         // Redraw the root without invalidating the cached button. Repeat to
         // check that the hitbox is available to the following frame too.
         for _ in 0..2 {
@@ -12427,7 +12438,7 @@ mod tests {
             })
             .expect("redraw the window");
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
                 Some(WindowControlArea::Close),
                 "reusing the paint preserves the close button"
             );

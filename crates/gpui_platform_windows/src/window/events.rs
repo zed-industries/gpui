@@ -1070,11 +1070,22 @@ impl WindowsWindowInner {
         }
 
         let callback = &self.state.callbacks.hit_test_window_control;
-        let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
-            callback.set(Some(hit_test));
-            area
-        });
+        let mut client = screen;
+        // SAFETY: The message targets this HWND and client is writable. Keep the
+        // screen point for the native resize border check below.
+        let area = unsafe { ScreenToClient(handle, &mut client) }
+            .ok()
+            .log_err()
+            .and_then(|()| {
+                let mut hit_test = callback.take()?;
+                let area = hit_test(logical_point(
+                    client.x as f32,
+                    client.y as f32,
+                    self.state.scale_factor.get(),
+                ));
+                callback.set(Some(hit_test));
+                area
+            });
         let drag_area = match area {
             Some(WindowControlArea::Close) => Some(HTCLOSE as isize),
             Some(WindowControlArea::Max) if self.is_resizable => Some(HTMAXBUTTON as isize),
