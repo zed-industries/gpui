@@ -1,4 +1,5 @@
 use crate::text_system::LineLayoutIndex;
+use crate::window::PaintTransform;
 use crate::window::frame_records::FrameRecordId;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
@@ -24,6 +25,8 @@ struct ViewCacheKey {
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
+    /// The scale `Window::with_paint_scale` had open: a cached view paints through it.
+    paint_transform: PaintTransform,
 }
 
 impl Window {
@@ -51,6 +54,7 @@ impl Window {
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
+                    paint_transform: window.paint_scale.transform,
                 };
 
                 if let Some(recording) = slot.as_ref()
