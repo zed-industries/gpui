@@ -2,6 +2,7 @@
 
 mod direct_manipulation;
 mod events;
+mod native_views;
 mod registry;
 
 use std::{
@@ -164,6 +165,7 @@ struct WindowsWindowState {
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
     callbacks: Callbacks,
+    native_views: native_views::NativeViews,
     frame_signal: Arc<PlatformFrameSignal>,
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
@@ -267,6 +269,7 @@ impl WindowsWindowState {
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
             callbacks,
+            native_views: native_views::NativeViews::default(),
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
@@ -1496,6 +1499,7 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        self.state.native_views.layout(scene);
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
@@ -1514,6 +1518,40 @@ impl PlatformWindow for WindowsWindow {
                 window.request_vsync_frame();
             }
         }))
+    }
+
+    unsafe fn attach_native_view(
+        &self,
+        id: NativeViewId,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: The caller passes the handle of a live window.
+        unsafe { native_views::attach(&self.inner, id, HWND(view.as_ptr())) }
+    }
+
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.state.native_views.set_focused(self.inner.hwnd, id);
+    }
+
+    fn on_hit_test_native_view(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.state
+            .native_views
+            .hit_test_callback
+            .set(Some(callback));
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.state.native_views.focused_callback.set(Some(callback));
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.state
+            .native_views
+            .key_down_before_callback
+            .set(Some(callback));
     }
 
     #[cfg(feature = "test-support")]
