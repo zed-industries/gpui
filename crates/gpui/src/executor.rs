@@ -124,7 +124,7 @@ impl BackgroundExecutor {
     where
         F: FnOnce(SchedulerLocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
         self.inner.spawn_dedicated_with_priority(priority, f)
     }

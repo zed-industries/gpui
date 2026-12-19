@@ -192,6 +192,38 @@ fn spawn_blocking_cancelled_before_start() {
 }
 
 #[test]
+fn dedicated_executor_submits_each_task_directly_to_its_session() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    assert_eq!(scheduler.pending_task_counts(), (0, 0));
+    let first = dedicated.spawn(async { 1 });
+    let second = dedicated.spawn(async { 2 });
+    assert_eq!(scheduler.pending_task_counts(), (2, 0));
+    assert!(scheduler.tick());
+    assert_eq!(first.now_or_never(), Some(1));
+    assert!(!second.is_ready());
+    drop(dedicated);
+    scheduler.run();
+    assert_eq!(second.fallible().now_or_never(), Some(None));
+}
+
+#[test]
+fn dropped_dedicated_executor_does_not_resume_parked_work() {
+    let scheduler = Arc::new(TestScheduler::new(Default::default()));
+    let dedicated = scheduler.background().dedicated().executor();
+    let (wake, wait) = oneshot::channel::<()>();
+    let task = dedicated.spawn(async move {
+        wait.await.unwrap();
+        panic!("resumed after session shutdown");
+    });
+    scheduler.run();
+    drop(dedicated);
+    wake.send(()).unwrap();
+    scheduler.run();
+    assert_eq!(task.fallible().now_or_never(), Some(None));
+}
+
+#[test]
 fn test_dedicated_executor_spawn() {
     TestScheduler::once(async |scheduler| {
         let dedicated = DedicatedExecutor::new(&scheduler.background());

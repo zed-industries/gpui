@@ -12,7 +12,7 @@ executor.spawn_dedicated_with_priority(ThreadPriority::High, move |_| future)
 ```
 
 The closure runs on the dedicated thread, so it can also construct a `!Send`
-future there. Its output must be `Send + Sync`. The old APIs remain deprecated
+future there. Its output must be `Send`. The old APIs remain deprecated
 for one release. Tests now run this work on the deterministic scheduler, so
 avoid blocking waits. On the web, dedicated work requires threading support
 and runs on a worker without OS priority control.

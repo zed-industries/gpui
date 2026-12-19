@@ -2,16 +2,17 @@ use crate::{PlatformDispatcher, RunnableMeta};
 use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler, SessionId, Task,
-    ThreadPriority, Timer, spawn_dedicated_thread_with,
+    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler,
+    SessionId, ThreadPriority, Timer,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
-use std::task::{Context, Poll};
 use std::{
-    any::Any,
     future::Future,
     pin::Pin,
+    task::{Context, Poll},
+};
+use std::{
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -170,34 +171,13 @@ impl Scheduler for PlatformScheduler {
         self.clock.clone()
     }
 
-    fn spawn_dedicated(
-        self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        self.spawn_dedicated_with(DedicatedOptions::default(), f)
-    }
-
-    fn spawn_dedicated_with(
+    fn start_dedicated_session(
         self: Arc<Self>,
         options: DedicatedOptions,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
+        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
+    ) -> DedicatedExecutor {
         let session_id = self.next_session_id();
-        spawn_dedicated_thread_with(session_id, self, options, f)
+        DedicatedExecutor::start_thread(self, session_id, options, initialize)
     }
 }
 
@@ -356,6 +336,24 @@ mod tests {
             std::thread::current().id(),
             "dedicated tasks must not run on the spawning thread"
         );
+    }
+
+    #[test]
+    fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let active = dedicated.spawn(async move {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+        });
+        started.recv().unwrap();
+        let queued = dedicated.spawn(async { 42 });
+        drop(dedicated);
+        release.send(()).unwrap();
+        futures::executor::block_on(active);
+        assert_eq!(futures::executor::block_on(queued.fallible()), None);
     }
 
     #[test]

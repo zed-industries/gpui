@@ -4,14 +4,13 @@ use crate::{
 };
 use async_task::Runnable;
 use std::{
-    any::Any,
     future::Future,
     marker::PhantomData,
     mem::ManuallyDrop,
     panic::Location,
     pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll, Waker},
     thread::{self, ThreadId},
     time::Duration,
@@ -22,7 +21,7 @@ type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + S
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
 /// construction time — typically the main thread for the default session, or
-/// a dedicated OS thread for sessions created by `spawn_dedicated_thread`.
+/// a dedicated OS thread for sessions created by [`DedicatedExecutor::start_thread`].
 #[derive(Clone)]
 pub struct LocalExecutor {
     session_id: SessionId,
@@ -96,10 +95,7 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let dispatch = self.dispatch.clone();
-        self.spawn_with_dispatch(future, move |runnable| {
-            dispatch(runnable, LocalDispatch::Normal)
-        })
+        self.spawn_on_queue(future, RunnableMeta::new_with_callers_location())
     }
 
     /// Request idle polls on this executor's queue. Custom destinations created
@@ -130,15 +126,31 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
+        self.spawn_local(future, dispatch, RunnableMeta::new_with_callers_location())
+    }
+
+    fn spawn_on_queue<F: Future + 'static>(&self, future: F, spawn: RunnableMeta) -> Task<F::Output>
+    where
+        F::Output: 'static,
+    {
+        let dispatch = self.dispatch.clone();
+        self.spawn_local(
             future,
-            dispatch,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
+            move |runnable| dispatch(runnable, LocalDispatch::Normal),
+            spawn,
+        )
+    }
+
+    fn spawn_local<F: Future + 'static>(
+        &self,
+        future: F,
+        dispatch: impl Fn(Runnable<RunnableMeta>) + Send + Sync + 'static,
+        spawn: RunnableMeta,
+    ) -> Task<F::Output>
+    where
+        F::Output: 'static,
+    {
+        let (runnable, task) = spawn_local_with_source_location(future, dispatch, spawn);
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
@@ -212,7 +224,7 @@ impl LocalExecutor {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
         self.dedicated().spawn(f)
     }
@@ -260,7 +272,7 @@ impl SendLocalExecutor {
 ///
 /// Returned by [`LocalExecutor::dedicated`] and [`BackgroundExecutor::dedicated`].
 /// [`spawn`](Self::spawn) behaves like `spawn_dedicated` on those executors.
-#[must_use = "dedicated work only starts when `spawn` is called"]
+#[must_use = "dedicated work only starts when `spawn` or `executor` is called"]
 pub struct DedicatedBuilder {
     scheduler: Arc<dyn Scheduler>,
     options: DedicatedOptions,
@@ -298,7 +310,8 @@ impl DedicatedBuilder {
     /// and thread options such as name and priority are ignored.
     #[track_caller]
     pub fn executor(self) -> DedicatedExecutor {
-        DedicatedExecutor::from_builder(self)
+        self.scheduler
+            .start_dedicated_session(self.options, Box::new(drop))
     }
 
     /// Spawns `f` on a fresh session pinned to its own [`LocalExecutor`]. See
@@ -308,33 +321,38 @@ impl DedicatedBuilder {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
-        self.scheduler
-            .spawn_dedicated_with(self.options, box_dedicated(f))
-            .downcast::<Fut::Output>()
+        let metadata = RunnableMeta::new_with_callers_location();
+        let (task, delivery) = Task::rendezvous();
+        self.scheduler.start_dedicated_session(
+            self.options,
+            Box::new(move |local| {
+                // A test scheduler owns its queued runnables. Hold it weakly until
+                // the first poll so an unstarted root cannot keep that queue alive.
+                let scheduler = Arc::downgrade(&local.scheduler);
+                let session_id = local.session_id;
+                let dispatch = local.dispatch.clone();
+                let root = local.spawn_on_queue(
+                    async move {
+                        let scheduler = scheduler
+                            .upgrade()
+                            .expect("session outlives its first poll");
+                        f(LocalExecutor {
+                            scheduler,
+                            session_id,
+                            dispatch,
+                            not_send: PhantomData,
+                        })
+                        .await
+                    },
+                    metadata,
+                );
+                delivery.deliver(root);
+            }),
+        );
+        task
     }
-}
-
-/// Boxes the user-supplied dedicated closure into the type-erased shape
-/// expected by [`Scheduler::spawn_dedicated`]. The user's `Fut::Output` is
-/// boxed as `Box<dyn Any + Send + Sync>` on the dedicated side and downcast
-/// back to `Fut::Output` by [`Task::downcast`] in the wrapper.
-fn box_dedicated<F, Fut>(
-    f: F,
-) -> Box<
-    dyn FnOnce(LocalExecutor) -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-        + Send
-        + 'static,
->
-where
-    F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
-    Fut: Future + 'static,
-    Fut::Output: Send + Sync + 'static,
-{
-    Box::new(move |executor| {
-        Box::pin(async move { Box::new(f(executor).await) as Box<dyn Any + Send + Sync> })
-    })
 }
 
 #[derive(Clone)]
@@ -422,12 +440,7 @@ impl BackgroundExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let (task, delivery) = Task::rendezvous();
-        self.spawn_dedicated_with_priority(ThreadPriority::High, move |local| async move {
-            delivery.deliver(local.spawn(future));
-        })
-        .detach();
-        task
+        self.spawn_dedicated_with_priority(ThreadPriority::High, move |_| future)
     }
 
     /// Starts a timer now. A zero duration is immediately ready.
@@ -467,7 +480,7 @@ impl BackgroundExecutor {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
         self.dedicated().spawn(f)
     }
@@ -483,7 +496,7 @@ impl BackgroundExecutor {
     where
         F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
         self.dedicated().priority(priority).spawn(f)
     }
@@ -502,11 +515,38 @@ impl BackgroundExecutor {
 /// it should be paid once. Creating the session costs a thread (on the web, a
 /// worker — expensive); each spawn afterwards is just a channel send.
 ///
-/// Dropping the handle cancels the session: queued and future spawns resolve
-/// to cancelled tasks.
+/// Dropping the handle cancels queued submissions and prevents parked tasks
+/// from being polled again. A poll already in progress may finish.
 pub struct DedicatedExecutor {
-    sender: flume::Sender<Runnable<RunnableMeta>>,
-    _session: Task<()>,
+    lifetime: Arc<()>,
+    dispatch: Arc<SessionDispatch>,
+}
+
+type SessionDispatch = dyn Fn(SessionRunnable) + Send + Sync;
+
+/// Local tasks keep the session alive through their scheduling closure.
+/// Submissions through the reusable handle instead expire with that handle.
+pub(crate) enum SessionRunnable {
+    Independent(Runnable<RunnableMeta>),
+    Submitted {
+        owner: Weak<()>,
+        runnable: Runnable<RunnableMeta>,
+    },
+}
+
+impl SessionRunnable {
+    pub(crate) fn run(self) {
+        let runnable = match self {
+            Self::Independent(runnable) => runnable,
+            Self::Submitted { owner, runnable } => {
+                if owner.strong_count() == 0 {
+                    return;
+                }
+                runnable
+            }
+        };
+        runnable.run();
+    }
 }
 
 impl DedicatedExecutor {
@@ -518,18 +558,45 @@ impl DedicatedExecutor {
         executor.dedicated().executor()
     }
 
-    #[track_caller]
-    fn from_builder(builder: DedicatedBuilder) -> Self {
-        let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
-        let session = builder.spawn(move |_executor| async move {
-            while let Ok(runnable) = receiver.recv_async().await {
-                runnable.run();
-            }
-        });
+    pub(crate) fn from_dispatch(
+        dispatch: impl Fn(SessionRunnable) + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            sender,
-            _session: session,
+            lifetime: Arc::new(()),
+            dispatch: Arc::new(dispatch),
         }
+    }
+
+    /// Starts a thread-backed session with an ID allocated by `scheduler`.
+    /// The caller can submit work immediately, before the thread starts.
+    pub fn start_thread(
+        scheduler: Arc<dyn Scheduler>,
+        session_id: SessionId,
+        options: DedicatedOptions,
+        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
+    ) -> Self {
+        let DedicatedOptions { name, priority } = options;
+        let name = name.unwrap_or_else(|| format!("spawn_dedicated session {session_id:?}"));
+        let (sender, receiver) = flume::unbounded::<SessionRunnable>();
+        let local_sender = sender.clone();
+        let thread_scheduler = scheduler.clone();
+        scheduler.spawn_dedicated_thread(
+            name,
+            priority,
+            Box::new(move || {
+                let local =
+                    LocalExecutor::new(session_id, thread_scheduler.clone(), move |runnable| {
+                        let _ = local_sender.send(SessionRunnable::Independent(runnable));
+                    });
+                initialize(local);
+                while let Ok(runnable) = receiver.recv() {
+                    runnable.run();
+                }
+            }),
+        );
+        Self::from_dispatch(move |runnable| {
+            let _ = sender.send(runnable);
+        })
     }
 
     /// Spawns a future onto the dedicated session's thread.
@@ -543,15 +610,21 @@ impl DedicatedExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let sender = self.sender.clone();
+        // A concurrent wake can temporarily hold the dispatcher alive after
+        // shutdown. Only the executor owns the right to poll queued work.
+        let owner = Arc::downgrade(&self.lifetime);
+        let dispatch = Arc::downgrade(&self.dispatch);
+        let schedule = move |runnable| {
+            if let Some(dispatch) = dispatch.upgrade() {
+                dispatch(SessionRunnable::Submitted {
+                    owner: owner.clone(),
+                    runnable,
+                });
+            }
+        };
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
-            .spawn(
-                move |_| future,
-                move |runnable| {
-                    let _ = sender.send(runnable);
-                },
-            );
+            .spawn(move |_| future, schedule);
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
@@ -572,14 +645,6 @@ enum TaskState<T> {
 
     /// A task that is currently running.
     Spawned(async_task::Task<T, RunnableMeta>),
-
-    /// A typed view of a [`Task<Box<dyn Any + Send + Sync>>`] obtained via
-    /// [`Task::downcast`]. The inner task drives the actual work; the
-    /// downcast layer just unwraps the `Box<dyn Any + Send + Sync>` on poll.
-    Downcast {
-        inner: Box<Task<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
 
     /// A task whose real handle is delivered later by another thread (see
     /// [`Task::rendezvous`]). Once delivered, polling replaces this state
@@ -731,7 +796,6 @@ impl<T> Task<T> {
         match &self.0 {
             TaskState::Ready(_) => true,
             TaskState::Spawned(task) => task.is_finished(),
-            TaskState::Downcast { inner, .. } => inner.is_ready(),
             TaskState::Rendezvous(receiver) => receiver.is_ready(),
         }
     }
@@ -741,7 +805,6 @@ impl<T> Task<T> {
         match self {
             Task(TaskState::Ready(_)) => {}
             Task(TaskState::Spawned(task)) => task.detach(),
-            Task(TaskState::Downcast { inner, .. }) => inner.detach(),
             Task(TaskState::Rendezvous(receiver)) => receiver.detach(),
         }
     }
@@ -751,28 +814,7 @@ impl<T> Task<T> {
         FallibleTask(match self.0 {
             TaskState::Ready(val) => FallibleTaskState::Ready(val),
             TaskState::Spawned(task) => FallibleTaskState::Spawned(task.fallible()),
-            TaskState::Downcast { inner, .. } => FallibleTaskState::Downcast {
-                inner: Box::new(inner.fallible()),
-                marker: PhantomData,
-            },
             TaskState::Rendezvous(receiver) => FallibleTaskState::Rendezvous(receiver),
-        })
-    }
-}
-
-impl Task<Box<dyn Any + Send + Sync>> {
-    /// Reinterprets the boxed output as a concrete `T` via downcast on
-    /// completion. Used by [`LocalExecutor::spawn_dedicated`] and
-    /// [`BackgroundExecutor::spawn_dedicated`] to recover the user closure's
-    /// `Fut::Output` from the dyn-safe [`Scheduler::spawn_dedicated`].
-    ///
-    /// Panics on poll if the inner output is not in fact a `T` -- a logic
-    /// error in whatever produced the inner task, since the downcast type is
-    /// chosen by the caller of `downcast`.
-    pub fn downcast<T: Send + Sync + 'static>(self) -> Task<T> {
-        Task(TaskState::Downcast {
-            inner: Box::new(self),
-            marker: PhantomData,
         })
     }
 }
@@ -782,9 +824,6 @@ impl<T> std::fmt::Debug for Task<T> {
         match &self.0 {
             TaskState::Ready(_) => f.debug_tuple("Task::Ready").finish(),
             TaskState::Spawned(task) => f.debug_tuple("Task::Spawned").field(task).finish(),
-            TaskState::Downcast { inner, .. } => {
-                f.debug_tuple("Task::Downcast").field(inner).finish()
-            }
             TaskState::Rendezvous(_) => f.debug_tuple("Task::Rendezvous").finish(),
         }
     }
@@ -801,12 +840,6 @@ enum FallibleTaskState<T> {
     /// A task that is currently running (wraps async_task::FallibleTask).
     Spawned(async_task::FallibleTask<T, RunnableMeta>),
 
-    /// Mirror of [`TaskState::Downcast`] for fallible tasks.
-    Downcast {
-        inner: Box<FallibleTask<Box<dyn Any + Send + Sync>>>,
-        marker: PhantomData<fn() -> T>,
-    },
-
     /// Mirror of [`TaskState::Rendezvous`] for fallible tasks.
     Rendezvous(RendezvousReceiver<T>),
 }
@@ -822,13 +855,12 @@ impl<T> FallibleTask<T> {
         match self.0 {
             FallibleTaskState::Ready(_) => {}
             FallibleTaskState::Spawned(task) => task.detach(),
-            FallibleTaskState::Downcast { inner, .. } => inner.detach(),
             FallibleTaskState::Rendezvous(receiver) => receiver.detach(),
         }
     }
 }
 
-impl<T: 'static> Future for FallibleTask<T> {
+impl<T> Future for FallibleTask<T> {
     type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
@@ -837,17 +869,6 @@ impl<T: 'static> Future for FallibleTask<T> {
             match &mut this.0 {
                 FallibleTaskState::Ready(val) => return Poll::Ready(val.take()),
                 FallibleTaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                FallibleTaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(Some(boxed_any)) => Poll::Ready(Some(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("FallibleTask::poll: downcast type mismatch"),
-                        )),
-                        Poll::Ready(None) => Poll::Ready(None),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
                 FallibleTaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
                     Poll::Ready(task) => {
                         this.0 = task.fallible().0;
@@ -867,16 +888,12 @@ impl<T> std::fmt::Debug for FallibleTask<T> {
             FallibleTaskState::Spawned(task) => {
                 f.debug_tuple("FallibleTask::Spawned").field(task).finish()
             }
-            FallibleTaskState::Downcast { inner, .. } => f
-                .debug_tuple("FallibleTask::Downcast")
-                .field(inner)
-                .finish(),
             FallibleTaskState::Rendezvous(_) => f.debug_tuple("FallibleTask::Rendezvous").finish(),
         }
     }
 }
 
-impl<T: 'static> Future for Task<T> {
+impl<T> Future for Task<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
@@ -885,16 +902,6 @@ impl<T: 'static> Future for Task<T> {
             match &mut this.0 {
                 TaskState::Ready(val) => return Poll::Ready(val.take().unwrap()),
                 TaskState::Spawned(task) => return Pin::new(task).poll(cx),
-                TaskState::Downcast { inner, .. } => {
-                    return match Pin::new(inner.as_mut()).poll(cx) {
-                        Poll::Ready(boxed_any) => Poll::Ready(
-                            *boxed_any
-                                .downcast::<T>()
-                                .expect("Task::poll: downcast type mismatch"),
-                        ),
-                        Poll::Pending => Poll::Pending,
-                    };
-                }
                 TaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
                     Poll::Ready(task) => {
                         this.0 = task.0;

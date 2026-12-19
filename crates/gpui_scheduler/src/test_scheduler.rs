@@ -1,6 +1,6 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, Task, TestClock, ThreadPriority, Timer,
+    Scheduler, SessionId, TestClock, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use backtrace::{Backtrace, BacktraceFrame};
@@ -10,7 +10,6 @@ use rand::{
     distr::{StandardUniform, uniform::SampleRange, uniform::SampleUniform},
     prelude::*,
 };
-use std::any::Any;
 use std::{
     any::type_name_of_val,
     collections::{BTreeMap, HashSet, VecDeque},
@@ -612,6 +611,36 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
     }
 }
 
+impl TestScheduler {
+    fn enqueue_local(&self, session_id: SessionId, runnable: crate::SessionRunnable) {
+        assert_correct_thread(&self.thread, &self.state);
+        let mut state = self.state.lock();
+        let ix = if state.randomize_order {
+            let start_ix = state
+                .runnables
+                .iter()
+                .rposition(|task| task.session_id == Some(session_id))
+                .map_or(0, |ix| ix + 1);
+            self.rng
+                .lock()
+                .random_range(start_ix..=state.runnables.len())
+        } else {
+            state.runnables.len()
+        };
+        state.runnables.insert(
+            ix,
+            ScheduledRunnable {
+                session_id: Some(session_id),
+                priority: Priority::default(),
+                runnable,
+            },
+        );
+        state.unparked = true;
+        drop(state);
+        self.thread.unpark();
+    }
+}
+
 impl Scheduler for TestScheduler {
     fn is_main_thread(&self) -> bool {
         self.is_main_thread()
@@ -644,31 +673,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
-            let start_ix = state
-                .runnables
-                .iter()
-                .rposition(|task| task.session_id == Some(session_id))
-                .map_or(0, |ix| ix + 1);
-            self.rng
-                .lock()
-                .random_range(start_ix..=state.runnables.len())
-        } else {
-            state.runnables.len()
-        };
-        state.runnables.insert(
-            ix,
-            ScheduledRunnable {
-                session_id: Some(session_id),
-                priority: Priority::default(),
-                runnable,
-            },
-        );
-        state.unparked = true;
-        drop(state);
-        self.thread.unpark();
+        self.enqueue_local(session_id, crate::SessionRunnable::Independent(runnable));
     }
 
     fn schedule_background_with_priority(
@@ -688,7 +693,7 @@ impl Scheduler for TestScheduler {
             ScheduledRunnable {
                 session_id: None,
                 priority,
-                runnable,
+                runnable: crate::SessionRunnable::Independent(runnable),
             },
         );
         state.unparked = true;
@@ -730,7 +735,7 @@ impl Scheduler for TestScheduler {
         _priority: ThreadPriority,
         _body: Box<dyn FnOnce() + Send>,
     ) {
-        panic!("TestScheduler runs dedicated sessions through spawn_dedicated, not OS threads");
+        panic!("TestScheduler runs dedicated sessions on its own queue, not OS threads");
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
@@ -757,37 +762,19 @@ impl Scheduler for TestScheduler {
         self.clock.clone()
     }
 
-    /// In the test world, dedicated work is just a fresh local session driven
-    /// by the test scheduler's run loop alongside everything else. No real
-    /// thread is spawned, so determinism under `TestScheduler::many` is
-    /// preserved.
-    fn spawn_dedicated(
+    fn start_dedicated_session(
         self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
+        _options: crate::DedicatedOptions,
+        initialize: Box<dyn FnOnce(LocalExecutor) + Send>,
+    ) -> crate::DedicatedExecutor {
         let spawner = self.foreground();
         let session_id = spawner.session_id();
         let weak_scheduler = Arc::downgrade(&self);
-        // The dedicated future sits in this scheduler's own queue until its
-        // first poll. A `LocalExecutor` holds the scheduler strongly, so
-        // capturing one here would create a reference cycle
-        // (scheduler -> queued runnable -> future -> executor -> scheduler)
-        // that leaks both if the scheduler is dropped before ever being run.
-        // Construct the executor lazily at first poll, when the runnable is
-        // already out of the queue.
-        spawner.spawn(async move {
-            let scheduler = weak_scheduler
-                .upgrade()
-                .expect("dedicated tasks are only polled by their scheduler, which is still alive when polled");
-            let executor = LocalExecutor::for_session(scheduler, session_id);
-            f(executor).await
+        initialize(spawner);
+        crate::DedicatedExecutor::from_dispatch(move |runnable| {
+            if let Some(scheduler) = weak_scheduler.upgrade() {
+                scheduler.enqueue_local(session_id, runnable);
+            }
         })
     }
 
@@ -836,7 +823,7 @@ enum StepFilter {
 struct ScheduledRunnable {
     session_id: Option<SessionId>,
     priority: Priority,
-    runnable: Runnable<RunnableMeta>,
+    runnable: crate::SessionRunnable,
 }
 
 impl ScheduledRunnable {
