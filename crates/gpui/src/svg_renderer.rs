@@ -1,7 +1,7 @@
 use crate::ImageFrame;
 use crate::{
-    AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
-    RenderImage, Result, SharedString, Size, TextSystem,
+    AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, RenderImage,
+    Result, SharedString, Size, TextSystem,
     file_system::{FileSystem, ReadLimit},
     size, swap_rgba_pa_to_bgra,
 };
@@ -65,6 +65,31 @@ pub(crate) enum SvgContent<'a> {
 }
 
 impl SvgContent<'_> {
+    // resvg decodes bitmaps on every render. Round the longer side up so nearby
+    // sizes share a mask without stretching vector details past the requested
+    // resolution. A 64 px mask covers icons up to 32 device pixels at 2x.
+    pub(crate) fn raster_mask_size(
+        self,
+        requested_width: DevicePixels,
+        max_dimension: DevicePixels,
+    ) -> Option<Size<DevicePixels>> {
+        match self {
+            Self::Parsed(svg) if cfg!(feature = "image") && svg.contains_raster_image => {
+                let intrinsic = svg.intrinsic_size();
+                let longest = intrinsic.width.max(intrinsic.height);
+                let requested =
+                    f64::from(requested_width.0) * f64::from(longest) / f64::from(intrinsic.width);
+                let side =
+                    (requested.ceil().clamp(64., f64::from(MAX_SIZE.0)) as u32).next_power_of_two();
+                let size = intrinsic.map(|length| {
+                    DevicePixels((length / longest * side as f32).ceil().max(1.) as i32)
+                });
+                Some(ParsedSvg::paint_raster_size(size, max_dimension))
+            }
+            Self::Parsed(_) | Self::Embedded | Self::Bytes(_) => None,
+        }
+    }
+
     pub(crate) fn atlas_path(self, path: &SharedString) -> SharedString {
         // Keep ordinary asset paths allocation-free, but escape the namespace
         // reserved for generated keys even when the asset name is itself a key.
@@ -304,11 +329,10 @@ impl ParsedSvg {
 
     pub(crate) fn render_alpha_mask(
         &self,
-        requested_size: Size<DevicePixels>,
+        requested_size: SvgSize,
         max_dimension: DevicePixels,
     ) -> Result<SvgAlphaMask> {
-        anyhow::ensure!(!requested_size.is_zero(), "can't render at a zero size");
-        let pixmap = rasterize_tree(&self.tree, SvgSize::Size(requested_size), max_dimension)?;
+        let pixmap = rasterize_tree(&self.tree, requested_size, max_dimension)?;
         let size = Size::new(
             DevicePixels(pixmap.width() as i32),
             DevicePixels(pixmap.height() as i32),

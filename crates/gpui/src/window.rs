@@ -34,7 +34,7 @@ use crate::{
     px, rems,
     scene::SpriteAnimation,
     size,
-    svg_renderer::SvgContent,
+    svg_renderer::{SvgContent, SvgSize},
     text_system::LineLayoutIndex,
     transparent_black,
 };
@@ -5703,17 +5703,23 @@ impl Window {
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
-        let mask_size = bounds
+        anyhow::ensure!(!bounds.size.is_zero(), "can't render at a zero size");
+        let max_dimension = self.sprite_atlas.max_texture_dimension();
+        let requested = bounds
             .size
             .map(|pixels| DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32));
+        let (mask_size, render_size) =
+            match content.raster_mask_size(requested.width, max_dimension) {
+                Some(size) => (size, SvgSize::ExactSize(size)),
+                None => (requested, SvgSize::Size(requested)),
+            };
         let key = RenderSvgParams {
             path: content.atlas_path(&path),
             size: mask_size,
         };
-        let max_dimension = self.sprite_atlas.max_texture_dimension();
         let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
             cx.svg_renderer.with_svg(&path, content, |svg| {
-                svg.render_alpha_mask(mask_size, max_dimension)
+                svg.render_alpha_mask(render_size, max_dimension)
             })
         })?
         else {

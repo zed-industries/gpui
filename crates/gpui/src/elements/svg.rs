@@ -269,8 +269,8 @@ mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
         Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
-        Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation, Transformation,
-        VisualTestContext, Window, div,
+        Resource, SpriteAnimationId, Styled, SvgSize, TestAppContext, TimedTransformation,
+        Transformation, VisualTestContext, Window, div,
         file_system::{FileSystem, ReadLimit},
         prelude::*,
         px, red, size, svg,
@@ -303,6 +303,15 @@ mod tests {
         <image href="nested.svg" width="16" height="16"/>
     </svg>"#;
 
+    const MASKED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <mask id="mask" mask-type="alpha">
+                <image width="16" height="16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"/>
+            </mask>
+        </defs>
+        <rect width="16" height="16" mask="url(#mask)"/>
+    </svg>"##;
+
     impl FileSystem for VirtualFiles {
         fn read<'a>(
             &'a self,
@@ -314,6 +323,8 @@ mod tests {
                     assert_eq!(limit, ReadLimit::Bytes(128 * 1024 * 1024));
                 } else if path == Path::new("virtual/icon.svg") {
                     assert_eq!(limit, ReadLimit::Unlimited);
+                } else if path == Path::new("virtual/masked.svg") {
+                    return Ok(MASKED_SVG.to_vec());
                 } else if path.starts_with("virtual") {
                     self.reads.lock().push(path.to_owned());
                     if path == Path::new("virtual/tile.svg") {
@@ -356,7 +367,7 @@ mod tests {
             assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
             for width in [32, 64] {
                 let dimensions = size(DevicePixels(width), DevicePixels(width / 2));
-                let alpha = svg.document.render_alpha_mask(dimensions, DevicePixels(64)).unwrap().bytes;
+                let alpha = svg.document.render_alpha_mask(SvgSize::Size(dimensions), DevicePixels(64)).unwrap().bytes;
                 assert_eq!(alpha[width as usize / 2], 255);
                 assert_eq!(alpha[width as usize - 1], 0);
             }
@@ -397,6 +408,49 @@ mod tests {
                 sprite.tile.bounds.size,
                 sprite.bounds.size.map(DevicePixels::from)
             );
+        });
+    }
+
+    #[cfg(feature = "image")]
+    #[crate::test]
+    fn resizing_external_svg_reuses_raster_mask(cx: &mut TestAppContext) {
+        struct Icons(Rc<Cell<f32>>);
+
+        impl Render for Icons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let width = px(self.0.get());
+                let icon =
+                    |path: &'static str| svg().external_path(path).size(width).text_color(red());
+                div()
+                    .child(icon("virtual/masked.svg"))
+                    .child(icon("virtual/icon.svg"))
+            }
+        }
+
+        cx.set_file_system(Arc::new(VirtualFiles::default()));
+        let side = Rc::new(Cell::new(16.));
+        let (_, window) = cx.add_window_view(|window, _| {
+            window.set_scale_factor(1.);
+            Icons(side.clone())
+        });
+        window.update(|window, cx| {
+            let mut first_tile = None;
+            for width in [16., 16., 17., 18., 19., 16., 32., 33., 64., 16.] {
+                side.set(width);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let [masked, vector] = window.rendered_frame.scene.monochrome_sprites.as_slice()
+                else {
+                    panic!("expected both icons to be painted");
+                };
+                assert_eq!(masked.bounds.size.width.0, width);
+                assert_eq!(masked.bounds.size.height.0, width);
+                assert!(masked.tile.bounds.size.width.0 >= width as i32 * 2);
+                if width <= 32. {
+                    assert_eq!(masked.tile, *first_tile.get_or_insert(masked.tile));
+                }
+                assert_eq!(vector.tile.bounds.size.width.0, width as i32 * 2);
+            }
         });
     }
 
