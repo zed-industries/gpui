@@ -236,10 +236,12 @@ pub struct TouchEvent {
     ///
     /// A platform whose clock is not [`Instant::now`] converts by age: the
     /// sample's age on the platform clock, taken off [`Instant::now`]. A
-    /// timestamp later than dispatch time is treated as dispatch time, and
-    /// one earlier than the touch's previous sample as that sample's time.
-    /// Set it on every event of a touch or on none: dispatch times and
-    /// sample times do not mix.
+    /// timestamp later than dispatch time is treated as dispatch time. A
+    /// timestamp earlier than the newest sample already in the velocity
+    /// estimate, or less than 1 ms after it, is left out of that estimate.
+    /// The content still moves to the event's position. Set it on every
+    /// event of a touch or on none: dispatch times and sample times do not
+    /// mix.
     pub timestamp: Option<Instant>,
 }
 

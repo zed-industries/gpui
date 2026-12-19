@@ -420,6 +420,11 @@ const VELOCITY_ASSUME_STOPPED_GAP: Duration = Duration::from_millis(40);
 
 const VELOCITY_MAX_SAMPLES: usize = 20;
 
+/// A sample this close to the newest one carries no usable speed. It is a
+/// platform's position correction re-stamped just after the newest sample, or
+/// clock jitter. Dividing its distance by the tiny gap reads as a huge speed.
+const VELOCITY_MIN_SAMPLE_SPACING: Duration = Duration::from_millis(1);
+
 /// The portable recognizer behind raw touch input: it watches the
 /// [`TouchEvent`] stream for one touch at a time and resolves it into either
 /// a tap or a pan, following the competition model described in the module
@@ -1026,12 +1031,17 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
-    /// Records a sample. A time earlier than the newest sample's is taken as
-    /// the newest sample's, so sample times never run backwards.
+    /// Records a sample. A sample less than [`VELOCITY_MIN_SAMPLE_SPACING`]
+    /// after the newest one, or stamped before it, is not recorded at all, so
+    /// sample times only ever run forward. The caller still moves the content
+    /// to the sample's position; only the velocity estimate ignores it.
     fn push(&mut self, time: Instant, position: Point<Pixels>) {
-        let time = self
+        if self
             .latest_sample_time()
-            .map_or(time, |latest| time.max(latest));
+            .is_some_and(|latest| time < latest + VELOCITY_MIN_SAMPLE_SPACING)
+        {
+            return;
+        }
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -2116,6 +2126,122 @@ mod tests {
             "pre-pause motion leaked into the estimate: {} px/s",
             velocity.y
         );
+    }
+
+    #[test]
+    fn a_correction_a_microsecond_after_the_newest_sample_starts_no_fling() {
+        // A slow drag as the finger lifts. The platform re-stamps its last
+        // report 1 µs after the newest sample, 2.8 px away, and the report
+        // reaches the app a frame later. Taken as a sample, that step read as
+        // a fling of about 3 million px/s, backwards. Sample times in µs from
+        // the start; the newest sample is at 400 ms.
+        let start = Instant::now();
+        let touch = TouchId(1);
+        let log: [(u64, f32); 8] = [
+            (99_343, 259.6),
+            (149_475, 254.0),
+            (199_556, 248.0),
+            (249_662, 242.5),
+            (299_797, 237.1),
+            (349_903, 231.4),
+            (399_999, 225.8),
+            (400_000, 228.6),
+        ];
+        let (&(correction_micros, correction_y), samples) =
+            log.split_last().expect("the log has samples");
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let mut newest_arrival = start;
+        for (index, &(micros, y)) in samples.iter().enumerate() {
+            let phase = if index == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            let sampled = start + Duration::from_micros(micros);
+            let event = TouchEvent {
+                timestamp: Some(sampled),
+                ..touch_event(touch, phase, 50., y)
+            };
+            recognizer.handle_event_at(&event, sampled);
+            newest_arrival = sampled;
+        }
+        let arrival = newest_arrival + Duration::from_millis(16);
+        let correction = TouchEvent {
+            timestamp: Some(start + Duration::from_micros(correction_micros)),
+            ..touch_event(touch, TouchPhase::Moved, 50., correction_y)
+        };
+        recognizer.handle_event_at(&correction, arrival);
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 50., correction_y),
+            arrival,
+        );
+        assert!(
+            recognizer.momentum.is_none(),
+            "the correction started a fling: {} px/s",
+            recognizer
+                .momentum
+                .as_ref()
+                .map_or(0., |momentum| momentum.speed)
+        );
+    }
+
+    #[test]
+    fn a_correction_after_an_extrapolated_sample_keeps_a_flick_speed() {
+        // A flick at 1000 px/s, a sample every 16 ms. Then a correction 1 µs
+        // after the last sample, 10 px back from it, which reaches the app a
+        // frame later. It must not change the release speed.
+        let start = Instant::now();
+        let touch = TouchId(1);
+        let event = |phase: TouchPhase, micros: u64, y: f32| TouchEvent {
+            timestamp: Some(start + Duration::from_micros(micros)),
+            ..touch_event(touch, phase, 50., y)
+        };
+        let release_speed = |correction: bool| {
+            let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+            recognizer.handle_event_at(&event(TouchPhase::Started, 0, 0.), start);
+            for step in 1..=6 {
+                let micros = 16_000 * step;
+                recognizer.handle_event_at(
+                    &event(TouchPhase::Moved, micros, 16. * step as f32),
+                    start + Duration::from_micros(micros),
+                );
+            }
+            let mut release_y = 96.;
+            if correction {
+                release_y = 86.;
+                recognizer.handle_event_at(
+                    &event(TouchPhase::Moved, 96_001, release_y),
+                    start + Duration::from_millis(112),
+                );
+            }
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Ended, 50., release_y),
+                start + Duration::from_millis(112),
+            );
+            recognizer.momentum.map_or(0., |momentum| momentum.speed)
+        };
+        let without = release_speed(false);
+        let with = release_speed(true);
+        assert!(
+            (without - 1000.).abs() < 10.,
+            "the flick did not come out at 1000 px/s: {without} px/s"
+        );
+        assert!(
+            (with - without).abs() <= 0.01 * without,
+            "the correction changed the release speed: {with} px/s, without it {without} px/s"
+        );
+    }
+
+    #[test]
+    fn a_sample_less_than_the_minimum_spacing_after_the_newest_is_not_recorded() {
+        // A sample 0.5 ms after the newest is a re-stamp, not a new point in
+        // time. The newest sample stays where it was.
+        let mut velocity_tracker = VelocityTracker::default();
+        let start = Instant::now();
+        velocity_tracker.push(start, point(px(0.), px(0.)));
+        velocity_tracker.push(start + Duration::from_micros(500), point(px(0.), px(5.)));
+        assert_eq!(velocity_tracker.latest_sample_time(), Some(start));
+        assert_eq!(velocity_tracker.samples.len(), 1);
     }
 
     #[test]
