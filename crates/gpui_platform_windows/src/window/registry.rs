@@ -149,6 +149,16 @@ impl WindowRegistry {
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
     }
+
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn vsync_presentable(&self, hwnd: HWND) -> Option<bool> {
+        self.vsync
+            .windows
+            .read()
+            .iter()
+            .find(|window| window.handle.as_raw() == hwnd)
+            .map(|window| window.presentable.load(Ordering::Relaxed))
+    }
 }
 
 fn thread_windows() -> Option<Vec<HWND>> {

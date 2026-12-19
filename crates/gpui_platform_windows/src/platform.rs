@@ -2418,4 +2418,454 @@ mod tests {
             String::from_utf8_lossy(&output.stderr),
         );
     }
+
+    #[cfg(feature = "d3d11")]
+    mod vsync_repaints {
+        use std::{
+            cell::{Cell, RefCell},
+            future::Future,
+            pin::Pin,
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+
+        use gpui::{
+            AppContext, Application, AsyncApp, Bounds, Context, Entity, IntoElement, ParentElement,
+            QuitMode, Render, Styled, Window, WindowBounds, WindowOptions, div, point, px, rgb,
+            size,
+        };
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+            },
+            UI::WindowsAndMessaging::{
+                IsIconic, IsWindow, IsWindowVisible, PostQuitMessage, SW_HIDE, SW_SHOWMINNOACTIVE,
+                SW_SHOWNA, SW_SHOWNOACTIVATE, ShowWindow,
+            },
+        };
+
+        use super::super::WindowsPlatform;
+
+        struct RenderStats {
+            renders: Cell<usize>,
+            last_value: Cell<usize>,
+        }
+
+        struct CounterView {
+            value: usize,
+            stats: Rc<RenderStats>,
+        }
+
+        impl Render for CounterView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.stats.renders.set(self.stats.renders.get() + 1);
+                self.stats.last_value.set(self.value);
+                div()
+                    .size_full()
+                    .bg(rgb(0x243654))
+                    .child(format!("value={}", self.value))
+            }
+        }
+
+        struct QuitOnDrop;
+
+        impl Drop for QuitOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: Dropped on the UI thread whose message loop `Application::run` drives.
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+
+        fn window_hwnd(window: &Window) -> Result<HWND, String> {
+            let handle = HasWindowHandle::window_handle(window)
+                .map_err(|error| format!("window handle failed: {error}"))?;
+            match handle.as_raw() {
+                RawWindowHandle::Win32(win32) => Ok(HWND(win32.hwnd.get() as *mut _)),
+                other => Err(format!("expected Win32 handle, got {other:?}")),
+            }
+        }
+
+        fn tracked_presentable(platform: &WindowsPlatform, hwnd: HWND) -> Option<bool> {
+            platform.inner.windows.vsync_presentable(hwnd)
+        }
+
+        async fn wait_for_presentable(
+            cx: &AsyncApp,
+            platform: &WindowsPlatform,
+            hwnd: HWND,
+            expected: bool,
+            timeout: Duration,
+        ) -> Result<(), String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let current = tracked_presentable(platform, hwnd);
+                if current == Some(expected) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {timeout:?} waiting for tracked presentable == {expected} (got {current:?})"
+                    ));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        }
+
+        async fn wait_for_render(
+            cx: &AsyncApp,
+            stats: &Rc<RenderStats>,
+            baseline_renders: usize,
+            expected_value: usize,
+            timeout: Duration,
+        ) -> Result<usize, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let current_renders = stats.renders.get();
+                let current_value = stats.last_value.get();
+                if current_renders > baseline_renders && current_value == expected_value {
+                    return Ok(current_renders);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {timeout:?} waiting for renders > {baseline_renders} with value {expected_value} (got renders={current_renders}, last_value={current_value})"
+                    ));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        }
+
+        async fn wait_until_renders_settle(
+            cx: &AsyncApp,
+            stats: &Rc<RenderStats>,
+            quiet: Duration,
+            timeout: Duration,
+        ) -> Result<usize, String> {
+            let deadline = Instant::now() + timeout;
+            let mut last = stats.renders.get();
+            let mut stable_since = Instant::now();
+            loop {
+                let current = stats.renders.get();
+                if current != last {
+                    last = current;
+                    stable_since = Instant::now();
+                } else if current > 0 && stable_since.elapsed() >= quiet {
+                    return Ok(current);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {timeout:?} waiting for renders to settle (at {current})"
+                    ));
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+        }
+
+        fn run_window_test<F>(body: F)
+        where
+            F: FnOnce(
+                    Rc<WindowsPlatform>,
+                    HWND,
+                    Entity<CounterView>,
+                    Rc<RenderStats>,
+                    AsyncApp,
+                ) -> Pin<Box<dyn Future<Output = Result<(), String>>>>
+                + 'static,
+        {
+            let _desktop = WindowsPlatform::lock_desktop_for_test();
+            let result: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
+            let platform = Rc::new(WindowsPlatform::new(false).expect("WindowsPlatform::new"));
+            Application::with_platform(platform.clone()).run({
+                let result = result.clone();
+                move |cx| {
+                    if cx.graphical_environment().is_none() {
+                        eprintln!(
+                            "skipped: the platform started headless, so no window can be shown"
+                        );
+                        *result.borrow_mut() = Some(Ok(()));
+                        cx.quit();
+                        return;
+                    }
+                    cx.set_quit_mode(QuitMode::Explicit);
+                    let stats = Rc::new(RenderStats {
+                        renders: Cell::new(0),
+                        last_value: Cell::new(usize::MAX),
+                    });
+                    let options = WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(120.), px(120.)),
+                            size(px(320.), px(200.)),
+                        ))),
+                        focus: false,
+                        ..Default::default()
+                    };
+                    let view_stats = stats.clone();
+                    let window_task = cx.open_window(options, move |_, cx| {
+                        cx.new(|_| CounterView {
+                            value: 0,
+                            stats: view_stats,
+                        })
+                    });
+                    cx.spawn(async move |cx| {
+                        let _quit = QuitOnDrop;
+                        let outcome = async {
+                            let window = window_task
+                                .await
+                                .map_err(|error| format!("open_window failed: {error:#}"))?;
+                            let view = window
+                                .entity(cx)
+                                .map_err(|error| format!("window.entity failed: {error:#}"))?;
+                            let hwnd = window
+                                .update(cx, |_, window, _| window_hwnd(window))
+                                .map_err(|error| format!("window update failed: {error:#}"))??;
+
+                            let _ = wait_until_renders_settle(
+                                cx,
+                                &stats,
+                                Duration::from_millis(80),
+                                Duration::from_secs(5),
+                            )
+                            .await?;
+                            wait_for_presentable(cx, &platform, hwnd, true, Duration::from_secs(2))
+                                .await?;
+
+                            let test_outcome =
+                                body(platform.clone(), hwnd, view, stats, cx.clone()).await;
+                            *result.borrow_mut() = Some(test_outcome);
+
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            let teardown_deadline = Instant::now() + Duration::from_secs(5);
+                            // SAFETY: `IsWindow` checks handle validity without dereferencing it.
+                            while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                                if Instant::now() >= teardown_deadline {
+                                    let overwrite =
+                                        result.borrow().as_ref().is_none_or(Result::is_ok);
+                                    if overwrite {
+                                        *result.borrow_mut() = Some(Err(
+                                            "test window HWND was not destroyed".to_string(),
+                                        ));
+                                    }
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(10))
+                                    .await;
+                            }
+
+                            Ok::<(), String>(())
+                        }
+                        .await;
+                        if let Err(error) = outcome {
+                            *result.borrow_mut() = Some(Err(error));
+                        }
+                    })
+                    .detach();
+                }
+            });
+
+            match result.borrow_mut().take() {
+                Some(Ok(())) => {}
+                Some(Err(message)) => panic!("{message}"),
+                None => panic!("vsync repaint test exited without producing a result"),
+            }
+        }
+
+        async fn assert_non_presentable_transition_resumes_vsync_repaints(
+            platform: Rc<WindowsPlatform>,
+            hwnd: HWND,
+            view: Entity<CounterView>,
+            stats: Rc<RenderStats>,
+            mut cx: AsyncApp,
+            make_non_presentable: impl FnOnce(HWND) -> Result<(), String>,
+            make_presentable: impl FnOnce(HWND) -> Result<(), String>,
+        ) -> Result<(), String> {
+            make_non_presentable(hwnd)?;
+
+            // Wait until the real VSync thread observes `!presentable`.
+            wait_for_presentable(&cx, &platform, hwnd, false, Duration::from_secs(2)).await?;
+
+            let renders_when_hidden = stats.renders.get();
+            view.update(&mut cx, |view, cx| {
+                view.value = 1;
+                cx.notify();
+            });
+
+            make_presentable(hwnd)?;
+
+            // Verify the update requested while non-presentable is rendered once presentable.
+            let _ = wait_for_render(&cx, &stats, renders_when_hidden, 1, Duration::from_secs(2))
+                .await?;
+            wait_for_presentable(&cx, &platform, hwnd, true, Duration::from_secs(2)).await?;
+
+            let after_restore = wait_until_renders_settle(
+                &cx,
+                &stats,
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            )
+            .await?;
+
+            // Verify a subsequent `cx.notify()` repaints via VSync without manual drawing.
+            view.update(&mut cx, |view, cx| {
+                view.value = 2;
+                cx.notify();
+            });
+
+            let _ = wait_for_render(&cx, &stats, after_restore, 2, Duration::from_secs(1)).await?;
+            Ok(())
+        }
+
+        fn set_cloaked(hwnd: HWND, cloaked: bool) -> Result<(), String> {
+            let value = u32::from(cloaked);
+            // SAFETY: `hwnd` is a live top-level window owned by this test and `value` is a `u32`.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .map_err(|error| {
+                format!("DwmSetWindowAttribute(DWMWA_CLOAK={cloaked}) failed: {error}")
+            })
+        }
+
+        fn is_cloaked(hwnd: HWND) -> Result<bool, String> {
+            let mut cloaked = 0u32;
+            // SAFETY: `hwnd` is a live top-level window and `cloaked` is a writable `u32`.
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }
+            .map_err(|error| format!("DwmGetWindowAttribute(DWMWA_CLOAKED) failed: {error}"))?;
+            Ok(cloaked != 0)
+        }
+
+        #[test]
+        fn notify_repaints_window_after_startup_via_vsync() {
+            run_window_test(|_platform, _hwnd, view, stats, mut cx| {
+                Box::pin(async move {
+                    let before = stats.renders.get();
+                    view.update(&mut cx, |view, cx| {
+                        view.value = 1;
+                        cx.notify();
+                    });
+
+                    let _ = wait_for_render(&cx, &stats, before, 1, Duration::from_secs(1)).await?;
+                    Ok(())
+                })
+            });
+        }
+
+        #[test]
+        fn hide_notify_show_resumes_vsync_repaints() {
+            run_window_test(|platform, hwnd, view, stats, cx| {
+                Box::pin(assert_non_presentable_transition_resumes_vsync_repaints(
+                    platform,
+                    hwnd,
+                    view,
+                    stats,
+                    cx,
+                    |hwnd| {
+                        // SAFETY: `hwnd` is a live top-level window owned by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            if IsWindowVisible(hwnd).as_bool() {
+                                return Err("ShowWindow(SW_HIDE) did not hide HWND".to_string());
+                            }
+                        }
+                        Ok(())
+                    },
+                    |hwnd| {
+                        // SAFETY: `hwnd` is a live top-level window owned by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWNA);
+                            if !IsWindowVisible(hwnd).as_bool() {
+                                return Err("ShowWindow(SW_SHOWNA) did not show HWND".to_string());
+                            }
+                        }
+                        Ok(())
+                    },
+                ))
+            });
+        }
+
+        #[test]
+        fn minimize_notify_restore_resumes_vsync_repaints() {
+            run_window_test(|platform, hwnd, view, stats, cx| {
+                Box::pin(assert_non_presentable_transition_resumes_vsync_repaints(
+                    platform,
+                    hwnd,
+                    view,
+                    stats,
+                    cx,
+                    |hwnd| {
+                        // SAFETY: `hwnd` is a live top-level window owned by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                            if !IsIconic(hwnd).as_bool() {
+                                return Err("ShowWindow(SW_SHOWMINNOACTIVE) did not minimize HWND"
+                                    .to_string());
+                            }
+                        }
+                        Ok(())
+                    },
+                    |hwnd| {
+                        // SAFETY: `hwnd` is a live top-level window owned by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            if IsIconic(hwnd).as_bool() {
+                                return Err("ShowWindow(SW_SHOWNOACTIVATE) did not restore HWND"
+                                    .to_string());
+                            }
+                        }
+                        Ok(())
+                    },
+                ))
+            });
+        }
+
+        #[test]
+        fn cloak_notify_uncloak_resumes_vsync_repaints() {
+            run_window_test(|platform, hwnd, view, stats, cx| {
+                Box::pin(assert_non_presentable_transition_resumes_vsync_repaints(
+                    platform,
+                    hwnd,
+                    view,
+                    stats,
+                    cx,
+                    |hwnd| {
+                        set_cloaked(hwnd, true)?;
+                        if !is_cloaked(hwnd)? {
+                            return Err("DwmSetWindowAttribute(DWMWA_CLOAK=1) did not cloak HWND"
+                                .to_string());
+                        }
+                        Ok(())
+                    },
+                    |hwnd| {
+                        set_cloaked(hwnd, false)?;
+                        if is_cloaked(hwnd)? {
+                            return Err(
+                                "DwmSetWindowAttribute(DWMWA_CLOAK=0) did not uncloak HWND"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(())
+                    },
+                ))
+            });
+        }
+    }
 }
