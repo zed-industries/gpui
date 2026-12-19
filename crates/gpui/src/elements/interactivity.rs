@@ -2414,6 +2414,11 @@ impl Interactivity {
                                                     .insert_window_control_hitbox(area, hitbox.id);
                                             }
 
+                                            if let Some(global_id) = global_id {
+                                                self.paint_a11y_click_listener(
+                                                    global_id, hitbox, window,
+                                                );
+                                            }
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state,
@@ -2580,6 +2585,46 @@ impl Interactivity {
                 render_debug_text,
             )
         }
+    }
+
+    /// Makes an assistive technology's click run the click listeners, unless the element handles
+    /// the action itself. `Window::handle_a11y_action` would otherwise click the mouse at the
+    /// element's center, which can be scrolled out of view or covered by something else.
+    fn paint_a11y_click_listener(
+        &self,
+        global_id: &GlobalElementId,
+        hitbox: &Hitbox,
+        window: &mut Window,
+    ) {
+        if !window.a11y.is_active()
+            || self.click_listeners.is_empty()
+            || self
+                .a11y_action_listeners
+                .iter()
+                .any(|(action, _)| *action == accesskit::Action::Click)
+        {
+            return;
+        }
+
+        let click_listeners = self.click_listeners.clone();
+        let focus_handle = self.tracked_focus_handle.clone();
+        let click_event = ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Enter,
+            bounds: hitbox.bounds,
+        });
+        window.on_a11y_action(
+            global_id.accesskit_node_id(),
+            accesskit::Action::Click,
+            move |_, window, cx| {
+                // Pressing the mouse on a focusable element focuses it, too.
+                if let Some(focus_handle) = &focus_handle {
+                    window.focus(focus_handle, cx);
+                }
+                for listener in &click_listeners {
+                    listener(&click_event, window, cx);
+                }
+            },
+        );
     }
 
     fn paint_mouse_listeners(
@@ -6512,5 +6557,68 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_runs_click_listeners_of_a_partly_visible_element(cx: &mut TestAppContext) {
+        struct PartlyScrolledButton {
+            focus_handle: FocusHandle,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for PartlyScrolledButton {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                // Only the top 20 px of the button are inside the scroll container, so its
+                // center is scrolled out of view.
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(80.)))
+                    .child(
+                        div()
+                            .id("button")
+                            .track_focus(&self.focus_handle)
+                            .h(px(60.))
+                            .role(accesskit::Role::Button)
+                            .aria_label("Partly visible")
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            |_, cx| PartlyScrolledButton {
+                focus_handle: cx.focus_handle(),
+                clicks,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let tree_id = update.tree_id;
+            let button = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Partly visible"))
+                .map(|(id, _)| *id)
+                .expect("the button is in the accessibility tree");
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: tree_id,
+                    target_node: button,
+                    data: None,
+                },
+                cx,
+            );
+            assert!(view.read(cx).focus_handle.is_focused(window));
+        });
+        assert_eq!(clicks.get(), 1);
     }
 }
