@@ -232,6 +232,37 @@ impl IntoIterator for ShapedGlyphs {
     }
 }
 
+/// Glyphs that share a source index, with the edges of the space they take in their line.
+struct VisualCluster {
+    /// The index of the cluster's first byte.
+    index: usize,
+    /// The index of the next cluster in the text, or the line's length after the last one.
+    next_index: usize,
+    left: Pixels,
+    right: Pixels,
+    right_to_left: bool,
+}
+
+impl VisualCluster {
+    /// Where the caret goes before the cluster.
+    fn leading_edge(&self) -> Pixels {
+        if self.right_to_left {
+            self.right
+        } else {
+            self.left
+        }
+    }
+
+    /// Where the caret goes after the cluster.
+    fn trailing_edge(&self) -> Pixels {
+        if self.right_to_left {
+            self.left
+        } else {
+            self.right
+        }
+    }
+}
+
 /// A single glyph, ready to paint.
 #[derive(Clone, Debug)]
 pub struct ShapedGlyph {
@@ -332,10 +363,121 @@ impl LineLayout {
         PlacedRow::unwrapped(self, Point::default()).closest_index_for_x(x)
     }
 
+    /// The caret position closest to the given x coordinate, as a byte index.
+    ///
+    /// Unlike [`Self::closest_index_for_x`], this reads each edge of a right-to-left character
+    /// the way a caret does: its right edge is the position before it and its left edge the
+    /// position after it. Use it to place the caret on a click.
+    pub fn closest_caret_index_for_x(&self, x: Pixels) -> usize {
+        if self.is_byte_ordered() {
+            self.closest_index_for_x(x)
+        } else {
+            self.closest_caret_index_in_visual_order(x)
+        }
+    }
+
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
         self.glyph_for_index(index)
             .map_or(self.width, |at| self.glyph(at).position.x)
+    }
+
+    /// The x position of the caret before the character at the given index.
+    ///
+    /// That is the left edge of a left-to-right character, where [`Self::x_for_index`] puts it
+    /// too, and the right edge of a right-to-left one. Past the last character it's the trailing
+    /// edge of the last character in the text.
+    pub fn caret_x_for_index(&self, index: usize) -> Pixels {
+        if self.is_byte_ordered() {
+            self.x_for_index(index)
+        } else {
+            self.caret_x_in_visual_order(index)
+        }
+    }
+
+    fn caret_x_in_visual_order(&self, index: usize) -> Pixels {
+        let clusters = self.visual_clusters();
+        if let Some(cluster) = clusters
+            .iter()
+            .filter(|cluster| cluster.index >= index)
+            .min_by_key(|cluster| cluster.index)
+        {
+            return cluster.leading_edge();
+        }
+        clusters
+            .iter()
+            .max_by_key(|cluster| cluster.index)
+            .map_or(self.width, VisualCluster::trailing_edge)
+    }
+
+    fn closest_caret_index_in_visual_order(&self, x: Pixels) -> usize {
+        let mut closest = None;
+        for cluster in self.visual_clusters() {
+            let (left_index, right_index) = if cluster.right_to_left {
+                (cluster.next_index, cluster.index)
+            } else {
+                (cluster.index, cluster.next_index)
+            };
+            for (edge, index) in [(cluster.left, left_index), (cluster.right, right_index)] {
+                let distance = (edge - x).abs();
+                if closest.is_none_or(|(closest_distance, _)| distance < closest_distance) {
+                    closest = Some((distance, index));
+                }
+            }
+        }
+        closest.map_or(0, |(_, index)| index)
+    }
+
+    /// The line's clusters, the glyphs that share an index, from left to right.
+    ///
+    /// Glyphs don't record their direction, so a cluster's is inferred from its neighbors: a
+    /// cluster runs left to right if the next character in the text is drawn on its right or the
+    /// previous one on its left, and right to left if it's the other way around. A lone character
+    /// between characters of the other direction has neither, and counts as left to right. Its
+    /// edges are then direction boundaries, where both positions are valid places for the caret.
+    fn visual_clusters(&self) -> Vec<VisualCluster> {
+        let mut starts: Vec<(usize, Pixels)> = Vec::new();
+        for glyph in self.runs.iter().flat_map(|run| run.glyphs.iter()) {
+            if starts.last().is_none_or(|&(index, _)| index != glyph.index) {
+                starts.push((glyph.index, glyph.position.x));
+            }
+        }
+        let mut logical_order: Vec<usize> = starts.iter().map(|&(index, _)| index).collect();
+        logical_order.sort_unstable();
+        logical_order.dedup();
+        let next_index = |index: usize| {
+            let position = logical_order.partition_point(|&start| start <= index);
+            logical_order.get(position).copied().unwrap_or(self.len)
+        };
+        let previous_index = |index: usize| {
+            let position = logical_order.partition_point(|&start| start < index);
+            position
+                .checked_sub(1)
+                .map(|position| logical_order[position])
+        };
+
+        (0..starts.len())
+            .map(|ix| {
+                let (index, left) = starts[ix];
+                let right = starts.get(ix + 1).map_or(self.width, |&(_, x)| x);
+                let left_neighbor = ix.checked_sub(1).map(|ix| starts[ix].0);
+                let right_neighbor = starts.get(ix + 1).map(|&(index, _)| index);
+                let next = next_index(index);
+                let previous = previous_index(index);
+                let left_to_right = right_neighbor == Some(next)
+                    || (left_neighbor.is_some() && left_neighbor == previous);
+                let right_to_left = !left_to_right
+                    && (left_neighbor == Some(next)
+                        || (right_neighbor.is_some() && right_neighbor == previous));
+                VisualCluster {
+                    index,
+                    next_index: next,
+                    left,
+                    right,
+                    right_to_left,
+                }
+            })
+            .collect()
     }
 
     /// The corresponding Font at the given index
@@ -1782,6 +1924,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A line laid out from `(index, x)` pairs in visual order, one byte per character.
+    fn line_from_visual_order(clusters: &[(usize, f32)], width: f32) -> LineLayout {
+        LineLayout {
+            font_size: px(16.),
+            width: px(width),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: clusters
+                    .iter()
+                    .map(|&(index, x)| glyph_at(x, index))
+                    .collect(),
+            }],
+            len: clusters.len(),
+        }
+    }
+
+    /// In a right-to-left run a character's caret position is its right edge, and the position
+    /// after it is its left edge. Each case lists the caret x for every index from 0 to the end.
+    #[test]
+    fn caret_x_for_index_puts_carets_on_the_leading_edge_of_right_to_left_characters() {
+        let cases: [(&str, LineLayout, &[f32]); 3] = [
+            (
+                "right-to-left line",
+                line_from_visual_order(&[(3, 0.), (2, 10.), (1, 20.), (0, 30.)], 40.),
+                &[40., 30., 20., 10., 0.],
+            ),
+            (
+                // "ab CD ef", with "CD" right to left.
+                "right-to-left word in a left-to-right line",
+                line_from_visual_order(
+                    &[
+                        (0, 0.),
+                        (1, 10.),
+                        (2, 20.),
+                        (4, 30.),
+                        (3, 40.),
+                        (5, 50.),
+                        (6, 60.),
+                        (7, 70.),
+                    ],
+                    80.,
+                ),
+                &[0., 10., 20., 50., 40., 50., 60., 70., 80.],
+            ),
+            (
+                // "AB cd", with "AB " right to left.
+                "left-to-right word in a right-to-left line",
+                line_from_visual_order(&[(3, 0.), (4, 10.), (2, 20.), (1, 30.), (0, 40.)], 50.),
+                &[50., 40., 30., 0., 10., 20.],
+            ),
+        ];
+        for (name, line, expected) in cases {
+            let actual: Vec<f32> = (0..=line.len)
+                .map(|index| line.caret_x_for_index(index).as_f32())
+                .collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    /// The caret goes to the nearest edge of a character, and which index that edge stands for
+    /// depends on the character's direction.
+    #[test]
+    fn closest_caret_index_for_x_maps_right_to_left_edges_to_their_indices() {
+        let right_to_left = line_from_visual_order(&[(3, 0.), (2, 10.), (1, 20.), (0, 30.)], 40.);
+        let left_to_right_word =
+            line_from_visual_order(&[(3, 0.), (4, 10.), (2, 20.), (1, 30.), (0, 40.)], 50.);
+        for (line, x, expected) in [
+            (&right_to_left, -5., 4),
+            (&right_to_left, 2., 4),
+            (&right_to_left, 12., 3),
+            (&right_to_left, 18., 2),
+            (&right_to_left, 38., 0),
+            (&right_to_left, 45., 0),
+            (&left_to_right_word, 2., 3),
+            (&left_to_right_word, 8., 4),
+            (&left_to_right_word, 33., 2),
+            (&left_to_right_word, 48., 0),
+        ] {
+            assert_eq!(
+                line.closest_caret_index_for_x(px(x)),
+                expected,
+                "x = {x} in {:?}",
+                line.runs[0]
+                    .glyphs
+                    .iter()
+                    .map(|glyph| glyph.index)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
