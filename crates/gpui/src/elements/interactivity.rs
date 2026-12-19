@@ -2233,6 +2233,10 @@ impl Interactivity {
         )
     }
 
+    fn has_active_style(&self) -> bool {
+        self.active_style.is_some() || self.group_active_style.is_some()
+    }
+
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
@@ -2731,10 +2735,12 @@ impl Interactivity {
                 });
 
                 if drag_listener.is_some() {
-                    let clicked_state = element_state
-                        .clicked_state
-                        .get_or_insert_with(Default::default)
-                        .clone();
+                    let clicked_state = self.has_active_style().then(|| {
+                        element_state
+                            .clicked_state
+                            .get_or_insert_with(Default::default)
+                            .clone()
+                    });
                     let drag_cursor_style = self.base_style.mouse_cursor;
                     let pending_mouse_down = pending_mouse_down.clone();
                     let origin = hitbox.origin;
@@ -2750,7 +2756,9 @@ impl Interactivity {
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            if let Some(clicked_state) = clicked_state.as_ref() {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                            }
                             let cursor_offset = event.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
@@ -3005,6 +3013,11 @@ impl Interactivity {
                     self.tooltip_show_delay,
                     window,
                 );
+            }
+
+            // The clicked state only drives active styles, so skip tracking it without one.
+            if !self.has_active_style() {
+                return;
             }
 
             // We unconditionally bind both the mouse up and mouse down active state handlers
@@ -4094,10 +4107,29 @@ mod tests {
                 div()
                     .child(div().id("label"))
                     .child(div().id("button").on_click(|_, _, _| {}))
+                    .child(div().id("hover").hover(|style| style))
+                    .child(
+                        div()
+                            .id("drag")
+                            .on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(div().id("active").active(|style| style))
+                    .child(
+                        div()
+                            .id("group-active")
+                            .group_active("group", |style| style),
+                    )
                     .child(canvas(
                         |_, _, _| (),
                         |_, _, window, _| {
-                            for id in ["label", "button"] {
+                            for (id, has_active_style) in [
+                                ("label", false),
+                                ("button", false),
+                                ("hover", false),
+                                ("drag", false),
+                                ("active", true),
+                                ("group-active", true),
+                            ] {
                                 window.with_global_id(id.into(), |global_id, window| {
                                     window.with_element_state::<InteractiveElementState, _>(
                                         global_id,
@@ -4105,7 +4137,8 @@ mod tests {
                                             let state = state.unwrap();
                                             assert_eq!(
                                                 state.clicked_state.is_some(),
-                                                id == "button"
+                                                has_active_style,
+                                                "{id}"
                                             );
                                             assert!(state.pending_keyboard_down.is_none());
                                             ((), state)
@@ -6512,5 +6545,108 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn active_styles_apply_while_the_mouse_is_down(cx: &mut TestAppContext) {
+        struct View {
+            element_width: Rc<Cell<Pixels>>,
+            group_width: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let element_width = self.element_width.clone();
+                let group_width = self.group_width.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("active-target")
+                            .size(px(10.))
+                            .cursor_pointer()
+                            .active(|style| style.size(px(20.)))
+                            .child(canvas(
+                                move |bounds, _, _| element_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )),
+                    )
+                    .child(
+                        div().group("active-group").size(px(50.)).child(
+                            div()
+                                .id("group-active-target")
+                                .size(px(10.))
+                                .cursor_pointer()
+                                .group_active("active-group", |style| style.size(px(30.)))
+                                .child(canvas(
+                                    move |bounds, _, _| group_width.set(bounds.size.width),
+                                    |_, _, _, _| {},
+                                )),
+                        ),
+                    )
+            }
+        }
+
+        let element_width = Rc::new(Cell::new(px(0.)));
+        let group_width = Rc::new(Cell::new(px(0.)));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let element_width = element_width.clone();
+            let group_width = group_width.clone();
+            move |_, _| View {
+                element_width,
+                group_width,
+            }
+        }));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(element_width.get(), px(10.));
+        assert_eq!(group_width.get(), px(10.));
+
+        let press = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let release = |cx: &mut TestAppContext, position: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        press(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(20.));
+        assert_eq!(group_width.get(), px(10.));
+        release(cx, point(px(5.), px(5.)));
+        assert_eq!(element_width.get(), px(10.));
+
+        // A press anywhere in the group activates the group style.
+        press(cx, point(px(40.), px(40.)));
+        assert_eq!(element_width.get(), px(10.));
+        assert_eq!(group_width.get(), px(30.));
+        release(cx, point(px(40.), px(40.)));
+        assert_eq!(group_width.get(), px(10.));
     }
 }
