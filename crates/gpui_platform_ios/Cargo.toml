@@ -33,6 +33,9 @@ harness = false
 [features]
 runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
 
+[dependencies]
+accesskit.workspace = true
+
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]
 gpui_platform.workspace = true
@@ -40,6 +43,7 @@ objc2-ui-kit = { workspace = true, features = ["UIConversationContext"] }
 slotmap.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
+accesskit_ios.workspace = true
 anyhow.workspace = true
 block2.workspace = true
 futures.workspace = true

@@ -285,6 +285,9 @@ pub(crate) struct IosWindowState {
     /// Current modifiers
     modifiers: Cell<Modifiers>,
     renderer: Mutex<MetalRenderer>,
+    /// AccessKit's adapter on a host view under the Metal view, installed by
+    /// `a11y_init` (see `a11y.rs`).
+    a11y: RefCell<Option<super::a11y::IosA11y>>,
 }
 
 impl IosWindow {
@@ -442,6 +445,7 @@ impl IosWindow {
             mouse_position: Cell::new(Point::default()),
             modifiers: Cell::new(Modifiers::default()),
             renderer: Mutex::new(renderer),
+            a11y: RefCell::new(None),
         };
 
         Ok(Self {
@@ -1042,6 +1046,28 @@ impl PlatformWindow for IosWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         self.text_input_view.set_configuration(&configuration);
+    }
+
+    // GPUI calls `a11y_init` once, when it creates the window, and
+    // `a11y_tree_update` with every tree it builds (the bridge is in `a11y.rs`).
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        // Drop the old adapter first: a view takes one adapter.
+        let previous = self.a11y.borrow_mut().take();
+        drop(previous);
+        let main_thread = main_thread_marker().expect("UIKit requires the main thread");
+        let installed = super::a11y::install(
+            &self.view,
+            f64::from(self.scale_factor.get()),
+            callbacks,
+            main_thread,
+        );
+        *self.a11y.borrow_mut() = Some(installed);
+    }
+
+    fn a11y_tree_update(&self, tree_update: gpui::accesskit::TreeUpdate) {
+        if let Some(a11y) = self.a11y.borrow().as_ref() {
+            a11y.update(tree_update);
+        }
     }
 }
 
