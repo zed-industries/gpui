@@ -3,9 +3,10 @@ use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
     base::{CFRange, CFType, TCFType},
+    boolean::CFBoolean,
     data::CFData,
     number::CFNumber,
-    string::CFString,
+    string::{CFString, CFStringRef},
 };
 use core_foundation_sys::{
     base::{CFIndex, kCFAllocatorDefault},
@@ -21,8 +22,8 @@ use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
-        kCTFontWeightTrait, kCTFontWidthTrait,
+        CTFontDescriptor, CTFontTraits, SymbolicTraitAccessors, kCTFontOrientationDefault,
+        kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
@@ -31,7 +32,7 @@ use font_kit::{
     font::Font as FontKitFont,
     handle::Handle,
     metrics::Metrics,
-    properties::{Style as FontkitStyle, Weight as FontkitWeight},
+    properties::{Properties, Stretch, Style as FontkitStyle, Weight as FontkitWeight},
     source::SystemSource,
     sources::mem::MemSource,
 };
@@ -49,7 +50,7 @@ use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyl
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, char, cmp::Ordering, convert::TryFrom, ptr::NonNull, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use {
@@ -260,7 +261,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].font.properties())
+                .map(|font_id| font_properties(&lock.fonts[font_id.0].font))
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -483,25 +484,14 @@ impl AppleTextSystemState {
 
             // We've seen a number of panics in production caused by calling font.properties()
             // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
-            // and to try and identify the incalcitrant font.
+            // and to try and identify the incalcitrant font. A trait may be a CFBoolean
+            // instead (see `trait_value`); `font_properties` reads it the same way.
             let traits = native_font.all_traits();
             if unsafe {
-                !(traits
-                    .get(kCTFontSymbolicTrait)
-                    .downcast::<CFNumber>()
-                    .is_some()
-                    && traits
-                        .get(kCTFontWidthTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontWeightTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontSlantTrait)
-                        .downcast::<CFNumber>()
-                        .is_some())
+                !(font_trait(&traits, kCTFontSymbolicTrait).is_some()
+                    && font_trait(&traits, kCTFontWidthTrait).is_some()
+                    && font_trait(&traits, kCTFontWeightTrait).is_some()
+                    && font_trait(&traits, kCTFontSlantTrait).is_some())
             } {
                 log::error!(
                     "Failed to read traits for font {full_name:?} (PostScript name {postscript_name:?})"
@@ -1092,6 +1082,114 @@ fn fontkit_style(style: FontStyle) -> FontkitStyle {
     }
 }
 
+/// The value of a font trait: its CFNumber, or a CFBoolean counted as 0 or 1. CoreText gives a
+/// CFBoolean `false` where a width, weight or slant is 0 on iOS 26 (the regular cut of Helvetica has
+/// all three). Any other type is `None`.
+fn trait_value(value: &CFType) -> Option<f64> {
+    if let Some(number) = value.downcast::<CFNumber>() {
+        number.to_f64()
+    } else {
+        value
+            .downcast::<CFBoolean>()
+            .map(|boolean| if bool::from(boolean) { 1.0 } else { 0.0 })
+    }
+}
+
+/// The value of the trait `key` in a font's trait dictionary, read by [`trait_value`].
+fn font_trait(traits: &CTFontTraits, key: CFStringRef) -> Option<f64> {
+    traits.find(key).and_then(|value| trait_value(&value))
+}
+
+/// A font's properties, as font-kit's `Font::properties()` gives them. font-kit reads the traits only
+/// as CFNumbers and unwraps the downcast, which panics on a CFBoolean, so a font with one is read here
+/// with [`font_trait`] and the same tables. A font whose width, weight and slant are all CFNumbers
+/// gets font-kit's own answer.
+fn font_properties(font: &FontKitFont) -> Properties {
+    let native_font = font.native_font();
+    let traits = native_font.all_traits();
+    // SAFETY: Core Text's trait keys are constant strings.
+    let (weight_key, width_key, slant_key) =
+        unsafe { (kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait) };
+    let all_numbers = [weight_key, width_key, slant_key].into_iter().all(|key| {
+        traits
+            .find(key)
+            .is_some_and(|value| value.downcast::<CFNumber>().is_some())
+    });
+    if all_numbers {
+        font.properties()
+    } else {
+        trait_properties(&native_font, &traits)
+    }
+}
+
+/// The properties of a font from its traits as [`font_trait`] reads them, with font-kit's arithmetic
+/// (zed-font-kit's `Font::properties()` for the Core Text loader), so a font whose traits are CFNumbers
+/// gets the same answer from either.
+fn trait_properties(native_font: &CTFont, traits: &CTFontTraits) -> Properties {
+    // SAFETY: Core Text's trait keys are constant strings.
+    let (weight_key, width_key, slant_key) =
+        unsafe { (kCTFontWeightTrait, kCTFontWidthTrait, kCTFontSlantTrait) };
+    let value = |key: CFStringRef| font_trait(traits, key).unwrap_or(0.0) as f32;
+    let style = if native_font.symbolic_traits().is_italic() {
+        FontkitStyle::Italic
+    } else if value(slant_key) > 0.0 {
+        FontkitStyle::Oblique
+    } else {
+        FontkitStyle::Normal
+    };
+    let weight = piecewise_linear_find_index(value(weight_key), &FONT_WEIGHT_MAPPING) * 100.0;
+    let stretch = piecewise_linear_lookup((value(width_key) + 1.0) * 4.0, &STRETCH_MAPPING);
+    Properties {
+        style,
+        weight: FontkitWeight(weight + 100.0),
+        stretch: Stretch(stretch),
+    }
+}
+
+/// font-kit's `FONT_WEIGHT_MAPPING` (zed-font-kit, `loaders/core_text.rs`): Core Text's normalized
+/// weight at each CSS weight, index 0 for 100 up to index 8 for 900 (regular is index 3).
+const FONT_WEIGHT_MAPPING: [f32; 9] = [-0.7, -0.5, -0.23, 0.0, 0.2, 0.3, 0.4, 0.6, 0.8];
+
+/// font-kit's `Stretch::MAPPING`: the CSS stretch at each step of Core Text's width, from -1 to 1.
+const STRETCH_MAPPING: [f32; 9] = [
+    Stretch::ULTRA_CONDENSED.0,
+    Stretch::EXTRA_CONDENSED.0,
+    Stretch::CONDENSED.0,
+    Stretch::SEMI_CONDENSED.0,
+    Stretch::NORMAL.0,
+    Stretch::SEMI_EXPANDED.0,
+    Stretch::EXPANDED.0,
+    Stretch::EXTRA_EXPANDED.0,
+    Stretch::ULTRA_EXPANDED.0,
+];
+
+/// font-kit's `piecewise_linear_find_index`: where `query` lies in `mapping`, as an index that is
+/// interpolated between the two entries around it.
+fn piecewise_linear_find_index(query: f32, mapping: &[f32]) -> f32 {
+    let upper_index = match mapping
+        .binary_search_by(|value| value.partial_cmp(&query).unwrap_or(Ordering::Less))
+    {
+        Ok(index) => return index as f32,
+        Err(upper_index) => upper_index,
+    };
+    if upper_index == 0 || upper_index >= mapping.len() {
+        return upper_index as f32;
+    }
+    let lower_index = upper_index - 1;
+    let (upper_value, lower_value) = (mapping[upper_index], mapping[lower_index]);
+    let t = (query - lower_value) / (upper_value - lower_value);
+    lower_index as f32 + t
+}
+
+/// The value of `mapping` at `index`, interpolated between the two entries around it. The index is
+/// clamped to the table, so a trait outside its range cannot index past the end.
+fn piecewise_linear_lookup(index: f32, mapping: &[f32]) -> f32 {
+    let index = index.clamp(0.0, (mapping.len() - 1) as f32);
+    let lower = mapping[index.floor() as usize];
+    let upper = mapping[index.ceil() as usize];
+    lower + (upper - lower) * index.fract()
+}
+
 // Some fonts may have no attributes despite `core_text` requiring them (and panicking).
 // This is the same version as `core_text` has without `expect` calls.
 mod lenient_font_attributes {
@@ -1144,6 +1242,56 @@ mod tests {
         font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
+
+    #[test]
+    fn a_font_trait_is_a_number_or_a_boolean() {
+        use super::trait_value;
+        use core_foundation::{boolean::CFBoolean, number::CFNumber, string::CFString};
+
+        assert_eq!(
+            trait_value(&CFNumber::from(0.25_f64).as_CFType()),
+            Some(0.25)
+        );
+        assert_eq!(
+            trait_value(&CFBoolean::false_value().as_CFType()),
+            Some(0.0)
+        );
+        assert_eq!(trait_value(&CFBoolean::true_value().as_CFType()), Some(1.0));
+        assert_eq!(trait_value(&CFString::new("regular").as_CFType()), None);
+    }
+
+    #[test]
+    fn trait_properties_match_font_kits_for_system_fonts() {
+        use super::trait_properties;
+        use font_kit::source::SystemSource;
+
+        let source = SystemSource::new();
+        let mut checked = 0;
+        for name in [
+            "Helvetica",
+            "Helvetica Neue",
+            "Menlo",
+            "Times New Roman",
+            "Arial",
+        ] {
+            let Ok(family) = source.select_family_by_name(name) else {
+                continue;
+            };
+            for handle in family.fonts() {
+                let Ok(font) = handle.load() else {
+                    continue;
+                };
+                let traits = font.native_font().all_traits();
+                assert_eq!(
+                    trait_properties(&font.native_font(), &traits),
+                    font.properties(),
+                    "{name}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no system font to compare with");
+    }
 
     #[test]
     fn test_font_data_reopens_the_selected_face() {
