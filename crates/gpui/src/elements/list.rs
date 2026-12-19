@@ -909,7 +909,8 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
+        let previous_scroll_top = self.scroll_top(scroll_top);
+        let new_scroll_top = (previous_scroll_top - delta).clamp(px(0.), scroll_max);
         *scroll_top = self.list_offset_at_y(new_scroll_top);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
@@ -918,6 +919,7 @@ impl StateInner {
             self.set_scroll_anchor(Some(*scroll_top));
         }
 
+        let leaves_tail = delta > px(0.) && self.follow_state.is_following();
         if delta > px(0.) {
             self.follow_state.stop_following();
         }
@@ -939,7 +941,16 @@ impl StateInner {
             );
         }
 
-        cx.notify(current_view);
+        // A scroll that moves nothing does not notify the view, as a div's scroll does not, so
+        // a fling that runs into the end can tell that its steps move nothing (see
+        // `TouchGestureRecognizer::end_idle_momentum`). A scroll that leaves the tail, or that
+        // a pending scroll or an unmeasured anchor still has to settle, notifies as before.
+        let settled = self.scroll_anchor.is_none_or(|anchor| {
+            anchor.pending.is_none() && !anchor.provisional && !anchor.pending_end
+        });
+        if new_scroll_top != previous_scroll_top || leaves_tail || !settled {
+            cx.notify(current_view);
+        }
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
