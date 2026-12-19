@@ -31,7 +31,7 @@ use windows::{
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::*,
 };
@@ -223,6 +223,8 @@ impl WindowsPlatform {
     }
 
     fn create(headless: bool) -> Result<Self> {
+        // Must run before OLE creates its hidden window, which keeps the awareness it starts with.
+        declare_dpi_awareness();
         let power_subscription = power::Registration::subscribe();
         keep_winrt_factories_loaded()?;
         unsafe {
@@ -1670,6 +1672,21 @@ fn load_icon() -> Result<HICON> {
         .context("unable to load icon file")?
     };
     Ok(HICON(handle.0))
+}
+
+/// Makes the process per-monitor DPI aware unless its manifest already sets an awareness.
+///
+/// Without either, Windows stretches the app's windows on scaled displays.
+fn declare_dpi_awareness() {
+    // SAFETY: The context is a predefined constant and no pointers are passed.
+    let result =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if let Err(error) = result {
+        // The manifest or an earlier call already set the awareness.
+        if error.code() != ERROR_ACCESS_DENIED.to_hresult() {
+            log::warn!("failed to set the process DPI awareness: {error}");
+        }
+    }
 }
 
 /// `windows-core` caches agile WinRT factories for the process lifetime but
