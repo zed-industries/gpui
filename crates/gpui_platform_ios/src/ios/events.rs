@@ -125,15 +125,46 @@ fn modifiers(flags: UIKeyModifierFlags) -> Modifiers {
     }
 }
 
-/// When UIKit sampled `touch`, as an [`Instant`].
-///
-/// `UITouch.timestamp` counts from system boot, as
-/// `NSProcessInfo.systemUptime` does, so their difference is the sample's
-/// age, which is taken off [`Instant::now`].
-pub(super) fn touch_sampled_at(touch: &UITouch) -> Option<Instant> {
-    let age = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
-    let age = Duration::try_from_secs_f64(age.max(0.)).ok()?;
-    Instant::now().checked_sub(age)
+/// UIKit's touch clock, read once per callback. The samples of one callback are
+/// dated against the same reading, so their spacing is exact: a reading per
+/// sample would move each one by a few microseconds.
+pub(super) struct TouchClock {
+    now: Instant,
+    /// `NSProcessInfo.systemUptime`, the clock `UITouch.timestamp` counts on (from system boot).
+    uptime: f64,
+}
+
+impl TouchClock {
+    pub(super) fn now() -> Self {
+        Self {
+            now: Instant::now(),
+            uptime: NSProcessInfo::processInfo().systemUptime(),
+        }
+    }
+
+    /// When UIKit sampled `touch`, as an [`Instant`]: the sample's age (the uptime less its
+    /// timestamp) is taken off the reading.
+    pub(super) fn sampled_at(&self, touch: &UITouch) -> Option<Instant> {
+        let age = self.uptime - touch.timestamp();
+        let age = Duration::try_from_secs_f64(age.max(0.)).ok()?;
+        self.now.checked_sub(age)
+    }
+}
+
+/// Whether a sample stamped `at` is later than the last sample sent for its
+/// touch, `last`. If it is, `at` becomes the new `last`. A touch's samples go out
+/// oldest first. The touch itself ends its list of coalesced samples and repeats
+/// the last of them, so that repeat is skipped. A sample without a time cannot be
+/// compared and is kept.
+pub(super) fn is_later(last: &mut Option<Instant>, at: Option<Instant>) -> bool {
+    let Some(at) = at else {
+        return true;
+    };
+    if last.is_some_and(|last| at <= last) {
+        return false;
+    }
+    *last = Some(at);
+    true
 }
 
 pub(super) fn touch_force(touch: &UITouch) -> Option<f32> {
@@ -142,4 +173,33 @@ pub(super) fn touch_force(touch: &UITouch) -> Option<f32> {
         return None;
     }
     Some((touch.force() / maximum_force).clamp(0.0, 1.0) as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_later_sends_each_sample_once_in_order() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut last = None;
+
+        assert!(is_later(&mut last, Some(at(0))));
+        assert!(is_later(&mut last, Some(at(4))));
+        // A repeat of the last sample is skipped, and so is one stamped earlier.
+        assert!(!is_later(&mut last, Some(at(4))));
+        assert!(!is_later(&mut last, Some(at(2))));
+        assert!(is_later(&mut last, Some(at(9))));
+        assert_eq!(last, Some(at(9)));
+    }
+
+    #[test]
+    fn is_later_keeps_a_sample_without_a_time() {
+        let start = Instant::now();
+        let mut last = Some(start);
+
+        assert!(is_later(&mut last, None));
+        assert_eq!(last, Some(start));
+    }
 }
