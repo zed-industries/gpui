@@ -2230,6 +2230,20 @@ impl<Backend: Default> Default for AtlasState<Backend> {
     }
 }
 
+// Linear filtering interpolates channels independently. Weight colors by coverage
+// before sampling so transparent texels can't tint their neighbors.
+fn premultiply_bgra(bytes: &mut Cow<'_, [u8]>) {
+    if bytes.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return;
+    }
+    for pixel in bytes.to_mut().chunks_exact_mut(4) {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
 impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn get_or_insert_with<'a>(
         &mut self,
@@ -2263,13 +2277,15 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes, svg_size)) = build()? else {
+                let Some((size, mut bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                let kind = entry.key().texture_kind();
+                if kind == AtlasTextureKind::Polychrome {
+                    premultiply_bgra(&mut bytes);
+                }
+                let tile = self.backend.insert(kind, is_image, size, &bytes)?;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
