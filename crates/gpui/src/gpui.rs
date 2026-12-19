@@ -301,10 +301,10 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewHitbox,
+    NativeViewId, PaddedBool32, PaintNativeView, PaintSurface, PaintedPath, PathPaint,
+    PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId,
+    SubpixelSprite, Underline, quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{

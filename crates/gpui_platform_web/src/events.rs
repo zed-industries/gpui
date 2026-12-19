@@ -25,6 +25,8 @@ pub(crate) struct WebEventListeners {
 /// lets `Drop` unregister the listener first.
 pub(crate) struct EventListenerHandle {
     target: web_sys::EventTarget,
+    pointer_layer: Option<web_sys::EventTarget>,
+    capture: bool,
     event_name: &'static str,
     closure: Closure<dyn FnMut(JsValue)>,
 }
@@ -35,15 +37,41 @@ impl EventListenerHandle {
         event_name: &'static str,
         handler: impl FnMut(JsValue) + 'static,
     ) -> Self {
+        Self::listen(target, event_name, handler, false)
+    }
+
+    fn listen(
+        target: &web_sys::EventTarget,
+        event_name: &'static str,
+        handler: impl FnMut(JsValue) + 'static,
+        capture: bool,
+    ) -> Self {
         let closure = Closure::<dyn FnMut(JsValue)>::new(handler);
         target
-            .add_event_listener_with_callback(event_name, closure.as_ref().unchecked_ref())
+            .add_event_listener_with_callback_and_bool(
+                event_name,
+                closure.as_ref().unchecked_ref(),
+                capture,
+            )
             .ok();
         Self {
             target: target.clone(),
+            pointer_layer: None,
+            capture,
             event_name,
             closure,
         }
+    }
+
+    fn also_on(mut self, layer: &web_sys::EventTarget) -> Self {
+        layer
+            .add_event_listener_with_callback(
+                self.event_name,
+                self.closure.as_ref().unchecked_ref(),
+            )
+            .ok();
+        self.pointer_layer = Some(layer.clone());
+        self
     }
 
     /// Registers with `{passive: false}` so that `preventDefault()` works.
@@ -69,6 +97,8 @@ impl EventListenerHandle {
         }
         Self {
             target: target.clone(),
+            pointer_layer: None,
+            capture: false,
             event_name,
             closure,
         }
@@ -77,10 +107,19 @@ impl EventListenerHandle {
 
 impl Drop for EventListenerHandle {
     fn drop(&mut self) {
+        if let Some(layer) = &self.pointer_layer {
+            layer
+                .remove_event_listener_with_callback(
+                    self.event_name,
+                    self.closure.as_ref().unchecked_ref(),
+                )
+                .ok();
+        }
         self.target
-            .remove_event_listener_with_callback(
+            .remove_event_listener_with_callback_and_bool(
                 self.event_name,
                 self.closure.as_ref().unchecked_ref(),
+                self.capture,
             )
             .ok();
     }
@@ -134,6 +173,9 @@ impl WebWindowInner {
             self.register_dragover(),
             self.register_drop(),
             self.register_key_down(),
+            self.register_native_focus("focusin"),
+            self.register_native_focus("focusout"),
+            self.register_native_key(),
             self.register_key_up(),
             self.register_before_input(),
             self.register_input(),
@@ -178,6 +220,7 @@ impl WebWindowInner {
         handler: impl FnMut(JsValue) + 'static,
     ) -> EventListenerHandle {
         EventListenerHandle::add(self.canvas.as_ref(), event_name, handler)
+            .also_on(self.native_views.pointer_layer.as_ref())
     }
 
     fn listen_input(
@@ -194,6 +237,7 @@ impl WebWindowInner {
         handler: impl FnMut(JsValue) + 'static,
     ) -> EventListenerHandle {
         EventListenerHandle::add_non_passive(self.canvas.as_ref(), event_name, handler)
+            .also_on(self.native_views.pointer_layer.as_ref())
     }
 
     fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
@@ -226,7 +270,12 @@ impl WebWindowInner {
             // delivering pointermove/pointerup here; otherwise a release
             // outside the canvas is never seen and `pressed_button` stays
             // stuck. The capture is released implicitly on pointerup.
-            this.canvas.set_pointer_capture(event.pointer_id()).ok();
+            if let Some(target) = event.current_target() {
+                target
+                    .unchecked_ref::<web_sys::Element>()
+                    .set_pointer_capture(event.pointer_id())
+                    .ok();
+            }
 
             if pointer_type == "touch" {
                 // Android can reopen a manually dismissed keyboard on the
@@ -688,6 +737,73 @@ impl WebWindowInner {
             let event: web_sys::DragEvent = event.unchecked_into();
             event.prevent_default();
         })
+    }
+
+    fn register_native_focus(self: &Rc<Self>, event: &'static str) -> EventListenerHandle {
+        let weak = Rc::downgrade(self);
+        EventListenerHandle::listen(
+            self.native_views.container.as_ref(),
+            event,
+            move |_| {
+                // focus() can run during a GPUI update. Read the final focus
+                // after the browser has finished moving it between descendants.
+                let weak = weak.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let Some(this) = weak.upgrade() else { return };
+                    if let Some(id) = this.native_views.focused() {
+                        this.with_callback(
+                            |callbacks| &mut callbacks.native_focus,
+                            |callback| callback(id),
+                        );
+                    } else {
+                        this.with_callback(
+                            |callbacks| &mut callbacks.native_blur,
+                            |callback| callback(),
+                        );
+                        if let Some(document) = this.browser_window.document()
+                            && document.active_element() == document.body().map(Into::into)
+                        {
+                            this.ime_mirror.focus();
+                        }
+                    }
+                });
+            },
+            true,
+        )
+    }
+
+    fn register_native_key(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        EventListenerHandle::listen(
+            self.native_views.container.as_ref(),
+            "keydown",
+            move |event| {
+                let event: web_sys::KeyboardEvent = event.unchecked_into();
+                if event.is_composing() || this.native_views.focused().is_none() {
+                    return;
+                }
+                let key = dom_key_to_gpui_key(&event);
+                let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
+                let keydown = KeyDownEvent {
+                    keystroke: Keystroke {
+                        key_char: compute_key_char(&event, &key, &modifiers),
+                        modifiers: keystroke_modifiers(&key, modifiers),
+                        key,
+                    },
+                    is_held: event.repeat(),
+                    prefer_character_input: false,
+                };
+                if this.with_callback(
+                    |callbacks| &mut callbacks.native_key,
+                    |callback| callback(keydown),
+                ) == Some(true)
+                {
+                    event.prevent_default();
+                    event.stop_propagation();
+                }
+            },
+            true,
+        )
     }
 
     fn register_key_down(self: &Rc<Self>) -> EventListenerHandle {
