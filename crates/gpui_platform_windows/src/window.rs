@@ -1719,8 +1719,9 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+/// The window's drop target, and the files the drag under way was entered with.
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(Rc<WindowsWindowInner>, RefCell<SmallVec<[PathBuf; 2]>>);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1742,30 +1743,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         unsafe {
             let idata_obj = pdataobj.ok()?;
-            let config = FORMATETC {
-                cfFormat: CF_HDROP.0,
-                ptd: std::ptr::null_mut() as _,
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as _,
-            };
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if idata_obj.QueryGetData(&config as _) == S_OK {
+            if idata_obj.QueryGetData(&FILE_DROP_FORMAT) == S_OK {
                 *pdweffect = DROPEFFECT_COPY;
-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
+                let Some(paths) = dropped_paths(idata_obj) else {
                     return Ok(());
                 };
-                if idata.u.hGlobal.is_invalid() {
-                    return Ok(());
-                }
-                let hdrop = HDROP(idata.u.hGlobal.0);
-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
-                ReleaseStgMedium(&mut idata);
+                *self.1.borrow_mut() = paths.clone();
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
                     .ok()
@@ -1854,44 +1838,70 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 .log_err();
         }
         let scale_factor = self.0.state.scale_factor.get();
-        let input = PlatformInput::FileDrop(FileDropEvent::Submit {
-            position: logical_point(
-                cursor_position.x as f32,
-                cursor_position.y as f32,
-                scale_factor,
-            ),
-        });
-        self.handle_drag_drop(input);
+        let position = logical_point(
+            cursor_position.x as f32,
+            cursor_position.y as f32,
+            scale_factor,
+        );
+        // Ask for the files again: an archive manager (7-Zip) lists a temporary folder while
+        // the drag is under way, extracts the files into it only when asked after the button is
+        // released, and deletes it once the drop returns. Enter the drag again with the new list,
+        // since an active drag keeps the paths it was entered with.
+        // SAFETY: OLE keeps the data object alive for the duration of this call.
+        if let Some(paths) = unsafe { dropped_paths(idata_obj) }
+            && *self.1.borrow() != paths
+        {
+            *self.1.borrow_mut() = paths.clone();
+            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
+            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(paths),
+            }));
+        }
+        self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
 
         Ok(())
     }
 }
 
+const FILE_DROP_FORMAT: FORMATETC = FORMATETC {
+    cfFormat: CF_HDROP.0,
+    ptd: std::ptr::null_mut(),
+    dwAspect: DVASPECT_CONTENT.0,
+    lindex: -1,
+    tymed: TYMED_HGLOBAL.0 as _,
+};
+
+/// Returns the files a data object lists as it is now, or `None` if it lists none.
+///
+/// # Safety
+///
+/// `data_object` must be a live data object.
+unsafe fn dropped_paths(data_object: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
+    // SAFETY: The caller keeps `data_object` alive. The medium holds an `HGLOBAL` with
+    // `CF_HDROP` data, read before `ReleaseStgMedium` frees it.
+    unsafe {
+        let mut medium = data_object.GetData(&FILE_DROP_FORMAT).log_err()?;
+        if medium.u.hGlobal.is_invalid() {
+            return None;
+        }
+        let mut paths = SmallVec::new();
+        with_file_names(HDROP(medium.u.hGlobal.0), |file_name| {
+            if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+                paths.push(path);
+            }
+        });
+        ReleaseStgMedium(&mut medium);
+        Some(paths)
+    }
+}
+
 /// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
 fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
-    // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
-    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
-    // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
-    // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
-    // object keeps the data alive for as long as drop targets can query it.
+    let data_object: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? };
+    set_drop_files(&data_object, global)?;
+    // SAFETY: `hwnd` is the source window's handle, and the data object holds the files.
     unsafe {
-        let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
-        let format = FORMATETC {
-            cfFormat: CF_HDROP.0,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as _,
-        };
-        let medium = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as _,
-            u: STGMEDIUM_0 { hGlobal: *global },
-            pUnkForRelease: std::mem::ManuallyDrop::new(None),
-        };
-        data_object.SetData(&format, &medium, true)?;
-        // `SetData` took ownership of the handle and frees it when the data object is released.
-        // Dropping `global` would free it while drop targets can still read it.
-        std::mem::forget(global);
         Ok(SHDoDragDrop(
             Some(hwnd),
             &data_object,
@@ -1899,6 +1909,23 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
             DROPEFFECT_COPY,
         )?)
     }
+}
+
+/// Gives `data_object` the files of `global`, the `CF_HDROP` data built by [`drop_files_global`].
+fn set_drop_files(data_object: &IDataObject, global: Owned<HGLOBAL>) -> Result<()> {
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as _,
+        u: STGMEDIUM_0 { hGlobal: *global },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: The format and `medium` describe `global`, a valid moveable global holding
+    // `CF_HDROP` data, and both outlive the call. With `fRelease` set, a successful `SetData`
+    // takes ownership of `global`, so it is forgotten rather than freed; on failure `?` returns
+    // and `global` frees it. The data object keeps the data alive for as long as drop targets
+    // can query it.
+    unsafe { data_object.SetData(&FILE_DROP_FORMAT, &medium, true)? };
+    std::mem::forget(global);
+    Ok(())
 }
 
 fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
@@ -2299,7 +2326,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(window.clone(), RefCell::default());
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
@@ -2549,7 +2576,8 @@ mod tests {
     mod input;
 
     use super::{
-        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
+        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, dropped_paths,
+        set_drop_files, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
@@ -4666,6 +4694,29 @@ mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn dropped_paths_are_read_as_the_data_object_has_them_now() -> anyhow::Result<()> {
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::UI::Shell::SHCreateDataObject;
+
+        // An archive manager lists a temporary folder while the drag is under way, and the
+        // extracted file once the drop asks again.
+        let placeholder = PathBuf::from(r"C:\Temp\7zE1234");
+        let extracted = PathBuf::from(r"C:\Temp\7zE1234\inside.txt");
+        let data_object: IDataObject =
+            unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? };
+        let list = |path: &PathBuf| drop_files_global(&FileDragPaths::new([(path.clone(), false)]));
+
+        set_drop_files(&data_object, list(&placeholder)?)?;
+        let entered = unsafe { dropped_paths(&data_object) }.context("no paths")?;
+        assert_eq!(entered.as_slice(), [placeholder]);
+
+        set_drop_files(&data_object, list(&extracted)?)?;
+        let dropped = unsafe { dropped_paths(&data_object) }.context("no paths")?;
+        assert_eq!(dropped.as_slice(), [extracted]);
+        Ok(())
     }
 
     #[test]
