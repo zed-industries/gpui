@@ -48,14 +48,20 @@ impl WindowGraphics {
         }
     }
 
-    pub(crate) fn create_renderer(&self, _hwnd: HWND) -> Result<GraphicsRenderer> {
+    pub(crate) fn create_renderer(
+        &self,
+        _hwnd: HWND,
+        _draw_above_child_windows: bool,
+    ) -> Result<GraphicsRenderer> {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref session) => {
                 let params = crate::direct_write::system_font_rendering_params();
-                Ok(GraphicsRenderer::D3D11(
-                    session.create_renderer(_hwnd, params.into())?,
-                ))
+                Ok(GraphicsRenderer::D3D11(session.create_renderer(
+                    _hwnd,
+                    params.into(),
+                    _draw_above_child_windows,
+                )?))
             }
             #[cfg(not(feature = "d3d11"))]
             Self::D3D11(ref session) => match *session {},

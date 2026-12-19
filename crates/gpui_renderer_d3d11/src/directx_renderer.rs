@@ -81,6 +81,7 @@ enum RenderTargetKind {
     Window {
         hwnd: HWND,
         disable_direct_composition: bool,
+        draw_above_child_windows: bool,
     },
     /// A texture that is read back or discarded, never presented.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -239,6 +240,7 @@ impl D3D11Renderer {
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
+        draw_above_child_windows: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -249,6 +251,7 @@ impl D3D11Renderer {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition,
+                draw_above_child_windows,
             },
             directx_devices,
             font_rendering_params,
@@ -1041,6 +1044,7 @@ impl DirectXResources {
             RenderTargetKind::Window {
                 hwnd,
                 disable_direct_composition: true,
+                ..
             } => Some(create_swap_chain(
                 &devices.dxgi_factory,
                 &devices.device,
@@ -1173,9 +1177,9 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND, topmost: bool) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, topmost) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1485,6 +1489,7 @@ fn create_direct_composition(
     let RenderTargetKind::Window {
         hwnd,
         disable_direct_composition: false,
+        draw_above_child_windows,
     } = target
     else {
         return Ok(None);
@@ -1497,8 +1502,8 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    let composition = DirectComposition::new(dxgi_device, hwnd, draw_above_child_windows)
+        .context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
@@ -1983,5 +1988,83 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::headless_font_rendering_params;
+    use windows::Win32::Foundation::DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+    use windows::core::w;
+
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn new() -> Result<Self> {
+            // SAFETY: STATIC is a system window class; the window has no parent, menu or
+            // creation data, and Drop destroys it on this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: This thread created the window and nothing else destroys it.
+            unsafe { DestroyWindow(self.0) }.log_err();
+        }
+    }
+
+    fn is_composed(comp_device: &IDCompositionDevice, hwnd: HWND, topmost: bool) -> Result<bool> {
+        // SAFETY: The window is live and belongs to this process.
+        match unsafe { comp_device.CreateTargetForHwnd(hwnd, topmost) } {
+            Ok(_) => Ok(false),
+            Err(error) if error.code() == DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[test]
+    fn draw_above_child_windows_selects_the_topmost_composition_target() -> Result<()> {
+        let devices = DirectXDevices::new()?;
+        for draw_above_child_windows in [false, true] {
+            let window = TestWindow::new()?;
+            let _renderer = D3D11Renderer::new(
+                window.0,
+                &devices,
+                false,
+                draw_above_child_windows,
+                headless_font_rendering_params(),
+                Arc::default(),
+            )?;
+            let probe = get_comp_device(&devices.device.cast()?)?;
+            let topmost = is_composed(&probe, window.0, true)?;
+            let below_children = is_composed(&probe, window.0, false)?;
+            anyhow::ensure!(
+                (topmost, below_children) == (draw_above_child_windows, !draw_above_child_windows),
+                "draw_above_child_windows={draw_above_child_windows}: \
+                 topmost target bound={topmost}, bottom target bound={below_children}"
+            );
+        }
+        Ok(())
     }
 }
