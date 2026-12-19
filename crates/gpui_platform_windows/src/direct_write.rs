@@ -133,8 +133,14 @@ impl DirectWriteTextSystem {
         let locale = HSTRING::from_wide(&locale);
         let text_renderer = TextRendererWrapper::new(locale.clone());
 
+        let system_font_collection = unsafe {
+            let mut result = None;
+            factory.GetSystemFontCollection(false, &mut result, false)?;
+            result.context("Failed to get system font collection")?
+        };
         let system_subpixel_rendering = get_system_subpixel_rendering();
-        let system_ui_font_name = get_system_ui_font_name();
+        let system_ui_font_name =
+            get_system_ui_font_name(&factory, &locale, &system_font_collection);
         let components = DirectWriteComponents {
             locale,
             factory,
@@ -145,13 +151,6 @@ impl DirectWriteTextSystem {
             system_subpixel_rendering,
         };
 
-        let system_font_collection = unsafe {
-            let mut result = None;
-            components
-                .factory
-                .GetSystemFontCollection(false, &mut result, false)?;
-            result.context("Failed to get system font collection")?
-        };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
             components
@@ -1989,16 +1988,17 @@ fn merge_unicode_ranges(ranges: &mut Vec<DWRITE_UNICODE_RANGE>) {
 /// stretch and style, such as a variable font with a `MONO` axis, puts those
 /// axes' instance names in that name ("Google Sans Code Monospace"), so its
 /// typographic family name ("Google Sans Code") alone matches nothing.
-fn wws_family_for_typographic_family(
+fn wws_family_for_property(
     fontset: &IDWriteFontSet,
-    typographic_family: &HSTRING,
+    property_id: DWRITE_FONT_PROPERTY_ID,
+    family_name: &HSTRING,
 ) -> Option<HSTRING> {
     let property = DWRITE_FONT_PROPERTY {
-        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
-        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        propertyId: property_id,
+        propertyValue: PCWSTR(family_name.as_ptr()),
         localeName: PCWSTR::null(),
     };
-    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
+    // SAFETY: `property` borrows `family_name`, which outlives the call.
     let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
     // SAFETY: `fonts` is a valid font set returned by DirectWrite.
     let families = unsafe {
@@ -2017,6 +2017,17 @@ fn wws_family_for_typographic_family(
         families.GetString(0, &mut name).log_err()?;
         Some(HSTRING::from_wide(&name[..len as usize]))
     }
+}
+
+fn wws_family_for_typographic_family(
+    fontset: &IDWriteFontSet,
+    typographic_family: &HSTRING,
+) -> Option<HSTRING> {
+    wws_family_for_property(
+        fontset,
+        DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+        typographic_family,
+    )
 }
 
 /// The typographic family names of a collection's fonts, in the locale's
@@ -2312,28 +2323,130 @@ fn get_system_subpixel_rendering() -> bool {
     }
 }
 
-fn get_system_ui_font_name() -> SharedString {
+// https://learn.microsoft.com/en-us/windows/win32/uxguide/vis-fonts
+// Segoe UI is the Windows font intended for user interface text strings.
+const DEFAULT_SYSTEM_UI_FONT: &str = "Segoe UI";
+
+fn font_set_has_wws_family(font_set: &IDWriteFontSet, family: &HSTRING) -> bool {
+    // SAFETY: `font_set` is a valid DirectWrite font set and `family` is a valid HSTRING.
     unsafe {
-        let mut info: LOGFONTW = std::mem::zeroed();
-        let font_family = if SystemParametersInfoW(
+        font_set
+            .GetMatchingFonts(
+                family,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            )
+            .log_err()
+            .is_some_and(|fonts| fonts.GetFontCount() > 0)
+    }
+}
+
+fn logfont_face_name(logfont: &LOGFONTW) -> String {
+    let len = logfont
+        .lfFaceName
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(logfont.lfFaceName.len());
+    String::from_utf16_lossy(&logfont.lfFaceName[..len])
+}
+
+/// Resolves a GDI `LOGFONTW` (such as from `SPI_GETICONTITLELOGFONT`) to a DirectWrite
+/// weight-stretch-style family name present in `system_font_collection`.
+///
+/// GDI face names can include weight or style suffixes (for example `"HarmonyOS Sans Medium"`
+/// or `"Segoe UI Semibold"`) or registry `FontSubstitutes` aliases that
+/// `IDWriteFontSet::GetMatchingFonts` does not match directly.
+fn resolve_logfont_family_name(
+    factory: &IDWriteFactory5,
+    locale: &HSTRING,
+    system_font_collection: &IDWriteFontCollection1,
+    logfont: &LOGFONTW,
+) -> SharedString {
+    // SAFETY: `system_font_collection` is a valid font collection returned by DirectWrite.
+    let font_set = unsafe { system_font_collection.GetFontSet() }.log_err();
+
+    // Ask DirectWrite's GDI interop to map the LOGFONTW to its DirectWrite family. This
+    // resolves GDI weight-suffixed face names and registry FontSubstitutes entries.
+    if let Some(names) = maybe!({
+        // SAFETY: `factory` and `logfont` remain valid for the duration of these calls.
+        let gdi_interop = unsafe { factory.GetGdiInterop() }.log_err()?;
+        let font = unsafe { gdi_interop.CreateFontFromLOGFONT(logfont) }.ok()?;
+        let family = unsafe { font.GetFontFamily() }.log_err()?;
+        unsafe { family.GetFamilyNames() }.log_err()
+    }) {
+        let default_locale = HSTRING::from("en-us");
+        for candidate_locale in [locale, &default_locale] {
+            if let Ok(family) = get_name(names.clone(), candidate_locale) {
+                let family_h = HSTRING::from(family.as_str());
+                if font_set
+                    .as_ref()
+                    .is_none_or(|set| font_set_has_wws_family(set, &family_h))
+                {
+                    return family.into();
+                }
+            }
+        }
+    }
+
+    // Fall back to matching the raw `lfFaceName` against DirectWrite's WWS, Win32, and
+    // typographic family names.
+    let raw_name = logfont_face_name(logfont);
+    if !raw_name.is_empty() {
+        let raw_h = HSTRING::from(raw_name.as_str());
+        if let Some(set) = font_set.as_ref() {
+            if font_set_has_wws_family(set, &raw_h) {
+                return raw_name.into();
+            }
+            if let Some(wws) =
+                wws_family_for_property(set, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME, &raw_h)
+                    .or_else(|| {
+                        wws_family_for_property(
+                            set,
+                            DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+                            &raw_h,
+                        )
+                    })
+            {
+                return wws.to_string_lossy().into();
+            }
+        } else {
+            return raw_name.into();
+        }
+    }
+
+    log::warn!(
+        "System UI font {:?} could not be resolved in DirectWrite; falling back to {}.",
+        raw_name,
+        DEFAULT_SYSTEM_UI_FONT
+    );
+    DEFAULT_SYSTEM_UI_FONT.into()
+}
+
+fn get_system_ui_font_name(
+    factory: &IDWriteFactory5,
+    locale: &HSTRING,
+    system_font_collection: &IDWriteFontCollection1,
+) -> SharedString {
+    // SAFETY: `LOGFONTW` is a plain-old-data Win32 struct, and `info` has size `size_of::<LOGFONTW>()`.
+    let mut info: LOGFONTW = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        SystemParametersInfoW(
             SPI_GETICONTITLELOGFONT,
             std::mem::size_of::<LOGFONTW>() as u32,
             Some(&mut info as *mut _ as _),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
-        .log_err()
-        .is_none()
-        {
-            // https://learn.microsoft.com/en-us/windows/win32/uxguide/vis-fonts
-            // Segoe UI is the Windows font intended for user interface text strings.
-            "Segoe UI".into()
-        } else {
-            let font_name = String::from_utf16_lossy(&info.lfFaceName);
-            font_name.trim_matches(char::from(0)).to_owned().into()
-        };
-        log::info!("Use {} as UI font.", font_family);
-        font_family
     }
+    .log_err()
+    .is_some();
+    let font_family = if ok {
+        resolve_logfont_family_name(factory, locale, system_font_collection, &info)
+    } else {
+        DEFAULT_SYSTEM_UI_FONT.into()
+    };
+    log::info!("Use {} as UI font.", font_family);
+    font_family
 }
 
 /// The glyphs DirectWrite draws in color: `color_layers` asks it only for `COLR` version 0
@@ -3056,5 +3169,80 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn logfont_with_face_name(face_name: &str) -> super::LOGFONTW {
+        // SAFETY: `LOGFONTW` is a plain-old-data Win32 struct.
+        let mut info: super::LOGFONTW = unsafe { std::mem::zeroed() };
+        for (dst, unit) in info.lfFaceName.iter_mut().zip(face_name.encode_utf16()) {
+            *dst = unit;
+        }
+        info
+    }
+
+    #[test]
+    fn system_ui_font_resolves_in_direct_write() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: ".SystemUIFont".into(),
+            ..Default::default()
+        })?;
+        let state = fonts.state.read();
+        let resolved = &state.fonts[font_id.0];
+        assert!(!resolved.font_family_h.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_logfont_maps_gdi_weight_suffixed_family_to_wws_family() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let state = fonts.state.read();
+        let font_set = unsafe { state.system_font_collection.GetFontSet()? };
+
+        // GDI exposes weight-suffixed subfamilies like "Segoe UI Semibold" in
+        // `LOGFONTW::lfFaceName`, while DirectWrite's `GetMatchingFonts` requires
+        // the WWS family name ("Segoe UI").
+        let gdi_name = super::HSTRING::from("Segoe UI Semibold");
+        assert!(
+            !super::font_set_has_wws_family(&font_set, &gdi_name),
+            "expected DirectWrite GetMatchingFonts to reject the GDI face name directly"
+        );
+
+        let logfont = logfont_with_face_name("Segoe UI Semibold");
+        let resolved = super::resolve_logfont_family_name(
+            &fonts.components.factory,
+            &fonts.components.locale,
+            &state.system_font_collection,
+            &logfont,
+        );
+        assert_eq!(resolved.as_ref(), "Segoe UI");
+        assert!(super::font_set_has_wws_family(
+            &font_set,
+            &super::HSTRING::from(resolved.as_ref())
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_logfont_falls_back_to_segoe_ui_for_missing_font() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let state = fonts.state.read();
+        let logfont = logfont_with_face_name("Nonexistent GPUI Test Font");
+        let resolved = super::resolve_logfont_family_name(
+            &fonts.components.factory,
+            &fonts.components.locale,
+            &state.system_font_collection,
+            &logfont,
+        );
+        assert_eq!(resolved.as_ref(), super::DEFAULT_SYSTEM_UI_FONT);
+        Ok(())
+    }
+
+    #[test]
+    fn logfont_face_name_stops_at_first_nul() {
+        let mut info = logfont_with_face_name("Segoe UI");
+        info.lfFaceName[9] = b'X' as u16;
+        info.lfFaceName[10] = b'Y' as u16;
+        assert_eq!(super::logfont_face_name(&info), "Segoe UI");
     }
 }
