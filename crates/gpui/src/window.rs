@@ -6461,6 +6461,20 @@ impl Window {
         false
     }
 
+    /// Commit UTF-8 text through the active [`InputHandler`], matching the path
+    /// used for IME and platform text-input commits.
+    ///
+    /// Returns `true` if an input handler was installed and received the text,
+    /// or `false` if no input handler is currently active.
+    pub fn dispatch_text_input(&mut self, text: &str, cx: &mut App) -> bool {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            return false;
+        };
+        input_handler.dispatch_input(text, self, cx);
+        self.platform_window.set_input_handler(input_handler);
+        true
+    }
+
     /// Return a key binding string for an action, to display in the UI. Uses the highest precedence
     /// binding for the action (last binding added to the keymap).
     pub fn keystroke_text_for(&self, action: &dyn Action, cx: &App) -> String {
@@ -13279,6 +13293,132 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
         );
+    }
+
+    #[gpui::test]
+    fn dispatch_text_input_commits_utf8_to_active_input_handler(cx: &mut TestAppContext) {
+        struct TestInput {
+            focus_handle: FocusHandle,
+            text: String,
+        }
+
+        impl Render for TestInput {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let focus_handle = self.focus_handle.clone();
+                let view = cx.entity();
+                div().size_full().track_focus(&self.focus_handle).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus_handle,
+                                crate::ElementInputHandler::new(bounds, view),
+                                cx,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        impl crate::EntityInputHandler for TestInput {
+            fn text_for_range(
+                &mut self,
+                _range: std::ops::Range<usize>,
+                _adjusted_range: &mut Option<std::ops::Range<usize>>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<String> {
+                Some(self.text.clone())
+            }
+
+            fn selected_text_range(
+                &mut self,
+                _ignore_disabled_input: bool,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<crate::UTF16Selection> {
+                None
+            }
+
+            fn marked_text_range(
+                &self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<std::ops::Range<usize>> {
+                None
+            }
+
+            fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+            fn replace_text_in_range(
+                &mut self,
+                _range: Option<std::ops::Range<usize>>,
+                text: &str,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) {
+                self.text.push_str(text);
+            }
+
+            fn replace_and_mark_text_in_range(
+                &mut self,
+                _range: Option<std::ops::Range<usize>>,
+                _new_text: &str,
+                _new_selected_range: Option<std::ops::Range<usize>>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) {
+            }
+
+            fn bounds_for_range(
+                &mut self,
+                _range_utf16: std::ops::Range<usize>,
+                _element_bounds: Bounds<Pixels>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<Bounds<Pixels>> {
+                None
+            }
+
+            fn character_index_for_point(
+                &mut self,
+                _point: Point<Pixels>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<usize> {
+                None
+            }
+        }
+
+        let window = cx.add_window(|_, cx| TestInput {
+            focus_handle: cx.focus_handle(),
+            text: String::new(),
+        });
+        let view = window.root(cx).unwrap();
+        let window = AnyWindowHandle::from(window);
+
+        let handled = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_text_input("你好", cx)
+            })
+            .unwrap();
+        assert!(!handled);
+        assert_eq!(view.read_with(cx, |v, _| v.text.clone()), "");
+
+        let handled = cx
+            .update_window(window, |_, window, cx| {
+                let focus_handle = view.read(cx).focus_handle.clone();
+                window.focus(&focus_handle, cx);
+                window.draw(cx).clear(cx);
+                assert!(window.dispatch_text_input("hello ", cx));
+                window.dispatch_text_input("你好 👋", cx)
+            })
+            .unwrap();
+        assert!(handled);
+        assert_eq!(view.read_with(cx, |v, _| v.text.clone()), "hello 你好 👋");
     }
 }
 
