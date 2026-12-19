@@ -6724,6 +6724,14 @@ impl Window {
             event.predicted_position = None;
         }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
+        // The recognized gestures go first, then the drag offer: a caught
+        // fling's scroll is opened by its Started, so the zero-distance Ended
+        // that a claimed drag sends must follow it.
+        let mut tapped = false;
+        for gesture in recognized_gestures {
+            tapped |= matches!(gesture, RecognizedTouchGesture::Tap { .. });
+            self.dispatch_recognized_touch_gesture(gesture, cx);
+        }
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
@@ -6733,11 +6741,6 @@ impl Window {
             && self.touch_gestures.pending_long_press().is_some()
         {
             self.long_press_capture = None;
-        }
-        let mut tapped = false;
-        for gesture in recognized_gestures {
-            tapped |= matches!(gesture, RecognizedTouchGesture::Tap { .. });
-            self.dispatch_recognized_touch_gesture(gesture, cx);
         }
         if event.phase == crate::TouchPhase::Started {
             self.schedule_long_press_timer(cx);
@@ -6778,8 +6781,13 @@ impl Window {
                 let started = touch_drag.phase == crate::TouchPhase::Started;
                 self.dispatch_mouse_event(&touch_drag, cx);
                 if started {
-                    self.touch_gestures
+                    // A claimed caught contact closes the scroll its catch opened.
+                    let closed = self
+                        .touch_gestures
                         .resolve_touch_drag(self.default_prevented);
+                    for gesture in closed {
+                        self.dispatch_recognized_touch_gesture(gesture, cx);
+                    }
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
@@ -8871,11 +8879,11 @@ mod tests {
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels, ScrollEvent,
+        ScrollHandle, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -11107,6 +11115,147 @@ mod tests {
                 (TouchPhase::Ended, px(40.)),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_touch_that_catches_a_coasting_list_is_offered_as_a_drag_once(cx: &mut TestAppContext) {
+        for claimed in [true, false] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.add_window({
+                let log = log.clone();
+                move |_, _| CoastingList {
+                    scroll: ScrollHandle::new(),
+                    claimed,
+                    log,
+                }
+            });
+
+            // A flick up the list, about 2000 px/s, leaves a fling running.
+            coasting_touch(window, cx, TouchId(1), TouchPhase::Started, 300., 80);
+            coasting_touch(window, cx, TouchId(1), TouchPhase::Moved, 267., 64);
+            coasting_touch(window, cx, TouchId(1), TouchPhase::Moved, 234., 48);
+            coasting_touch(window, cx, TouchId(1), TouchPhase::Moved, 201., 32);
+            coasting_touch(window, cx, TouchId(1), TouchPhase::Ended, 200., 16);
+            window
+                .update(cx, |_, window, _| {
+                    assert!(window.touch_gestures.has_momentum())
+                })
+                .unwrap();
+            log.borrow_mut().clear();
+
+            // A finger lands on the control at the top of the list while it coasts.
+            coasting_touch(window, cx, TouchId(2), TouchPhase::Started, 100., 0);
+            coasting_touch(window, cx, TouchId(2), TouchPhase::Moved, 120., 0);
+            coasting_touch(window, cx, TouchId(2), TouchPhase::Ended, 120., 0);
+
+            let expected: &[&str] = if claimed {
+                // The fling ends, the catch opens its scroll, the control claims
+                // the drag, and the claim closes the catch's scroll before the
+                // drag moves.
+                &[
+                    "scroll Ended",
+                    "scroll Started",
+                    "drag Started",
+                    "scroll Ended",
+                    "drag Moved",
+                    "drag Ended",
+                ]
+            } else {
+                &[
+                    "scroll Ended",
+                    "scroll Started",
+                    "drag Started",
+                    "scroll Moved",
+                    "scroll Ended",
+                ]
+            };
+            assert_eq!(log.borrow().as_slice(), expected, "claimed: {claimed}");
+        }
+    }
+
+    /// Dispatches a touch at x = 100 and `y`, sampled `age_ms` ago.
+    fn coasting_touch(
+        window: crate::WindowHandle<CoastingList>,
+        cx: &mut TestAppContext,
+        id: TouchId,
+        phase: TouchPhase,
+        y: f32,
+        age_ms: u64,
+    ) {
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    TouchEvent {
+                        id,
+                        phase,
+                        position: point(px(100.), px(y)),
+                        predicted_position: None,
+                        force: None,
+                        timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+    }
+
+    /// A list of rows with a control over its top 150 px. The control claims
+    /// the drag of a touch that starts there when `claimed` is set. `log`
+    /// records, in order, the scroll and drag events the list and the control
+    /// get.
+    struct CoastingList {
+        scroll: ScrollHandle,
+        claimed: bool,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Render for CoastingList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let log = self.log.clone();
+            let claimed = self.claimed;
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children((0..50).map(|_| div().h(px(40.)).w_full())),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let scrolls = log.clone();
+                            window.on_mouse_event(move |event: &ScrollEvent, phase, _, _| {
+                                if phase == DispatchPhase::Bubble {
+                                    scrolls
+                                        .borrow_mut()
+                                        .push(format!("scroll {:?}", event.touch_phase));
+                                }
+                            });
+                            window.on_mouse_event(
+                                move |event: &TouchDragEvent, phase, window, _| {
+                                    if phase != DispatchPhase::Bubble {
+                                        return;
+                                    }
+                                    log.borrow_mut().push(format!("drag {:?}", event.phase));
+                                    if claimed
+                                        && event.phase == TouchPhase::Started
+                                        && event.start_position.y < px(150.)
+                                    {
+                                        window.prevent_default();
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+        }
     }
 
     #[gpui::test]

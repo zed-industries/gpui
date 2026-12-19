@@ -474,7 +474,13 @@ enum TouchGestureState {
     /// The touch caught a fling: it is a pan from its first pixel, and can
     /// never be a tap, but its axis is its own — decided by its first
     /// movement, not inherited from the fling it stopped.
-    Caught(ActiveTouch),
+    Caught {
+        touch: ActiveTouch,
+        // Like a pending touch, a caught contact is offered once as a touch
+        // drag, so a control under the finger can claim it while the content
+        // coasts. Otherwise the claim would wait for the next touch.
+        touch_drag_offered: bool,
+    },
     LongPressing(ActiveTouch),
     TouchDragging(ActiveTouch),
 }
@@ -585,7 +591,10 @@ impl TouchGestureRecognizer {
                             Point::default(),
                             TouchPhase::Started,
                         )));
-                        self.state = TouchGestureState::Caught(touch);
+                        self.state = TouchGestureState::Caught {
+                            touch,
+                            touch_drag_offered: false,
+                        };
                     } else {
                         self.state = TouchGestureState::Pending {
                             touch,
@@ -637,10 +646,16 @@ impl TouchGestureRecognizer {
                         };
                     }
                 }
-                TouchGestureState::Caught(touch) if touch.id == event.id => {
+                TouchGestureState::Caught {
+                    touch,
+                    touch_drag_offered,
+                } if touch.id == event.id => {
                     let accumulated = event.position - touch.start_position;
                     if accumulated == Point::default() {
-                        self.state = TouchGestureState::Caught(touch);
+                        self.state = TouchGestureState::Caught {
+                            touch,
+                            touch_drag_offered,
+                        };
                     } else {
                         // The first movement picks the axis; from here on this
                         // is an ordinary pan, so let the pan arm emit it.
@@ -701,7 +716,7 @@ impl TouchGestureRecognizer {
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
-                | TouchGestureState::Caught(_)
+                | TouchGestureState::Caught { .. }
                 | TouchGestureState::LongPressing(_)
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
@@ -738,7 +753,7 @@ impl TouchGestureRecognizer {
                         },
                     });
                 }
-                TouchGestureState::Caught(touch) if touch.id == event.id => {
+                TouchGestureState::Caught { touch, .. } if touch.id == event.id => {
                     // Never moved: the content it stopped stays where it is.
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         touch.start_position,
@@ -828,13 +843,14 @@ impl TouchGestureRecognizer {
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
-                | TouchGestureState::Caught(_)
+                | TouchGestureState::Caught { .. }
                 | TouchGestureState::LongPressing(_)
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {}
-                TouchGestureState::Panning { touch, .. } | TouchGestureState::Caught(touch)
+                TouchGestureState::Panning { touch, .. }
+                | TouchGestureState::Caught { touch, .. }
                     if touch.id == event.id =>
                 {
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
@@ -860,7 +876,7 @@ impl TouchGestureRecognizer {
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
-                | TouchGestureState::Caught(_)
+                | TouchGestureState::Caught { .. }
                 | TouchGestureState::LongPressing(_)
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
@@ -915,18 +931,26 @@ impl TouchGestureRecognizer {
             other @ (TouchGestureState::Idle
             | TouchGestureState::Pending { .. }
             | TouchGestureState::Panning { .. }
-            | TouchGestureState::Caught(_)
+            | TouchGestureState::Caught { .. }
             | TouchGestureState::LongPressing(_)
             | TouchGestureState::TouchDragging(_)) => other,
         };
     }
 
+    /// Offers the touch that just landed as a touch drag, once: a pending
+    /// touch, or one that caught a fling.
     pub(crate) fn offer_touch_drag(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
-        let TouchGestureState::Pending {
+        // A caught contact is offered too, so a claimer under it still gets the
+        // drag while the content coasts.
+        let (TouchGestureState::Pending {
             touch,
             touch_drag_offered,
             ..
-        } = &mut self.state
+        }
+        | TouchGestureState::Caught {
+            touch,
+            touch_drag_offered,
+        }) = &mut self.state
         else {
             return None;
         };
@@ -941,9 +965,18 @@ impl TouchGestureRecognizer {
         }))
     }
 
-    pub(crate) fn resolve_touch_drag(&mut self, claimed: bool) {
+    /// Settles the touch drag offer. When claimed, the touch becomes a touch
+    /// drag. A caught contact had opened a scroll (a pan from its first pixel),
+    /// which a claimed drag closes with a zero-distance [`TouchPhase::Ended`]:
+    /// that event is returned for the window to dispatch. When unclaimed, the
+    /// touch stays what it was.
+    pub(crate) fn resolve_touch_drag(
+        &mut self,
+        claimed: bool,
+    ) -> SmallVec<[RecognizedTouchGesture; 1]> {
+        let mut closed = SmallVec::new();
         if !claimed {
-            return;
+            return closed;
         }
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
         self.state = match state {
@@ -952,13 +985,25 @@ impl TouchGestureRecognizer {
                 touch_drag_offered: true,
                 ..
             } => TouchGestureState::TouchDragging(touch),
+            TouchGestureState::Caught {
+                touch,
+                touch_drag_offered: true,
+            } => {
+                closed.push(RecognizedTouchGesture::Scroll(scroll_event(
+                    touch.start_position,
+                    Point::default(),
+                    TouchPhase::Ended,
+                )));
+                TouchGestureState::TouchDragging(touch)
+            }
             other @ (TouchGestureState::Idle
             | TouchGestureState::Pending { .. }
             | TouchGestureState::Panning { .. }
-            | TouchGestureState::Caught(_)
+            | TouchGestureState::Caught { .. }
             | TouchGestureState::LongPressing(_)
             | TouchGestureState::TouchDragging(_)) => other,
         };
+        closed
     }
 
     pub(crate) fn has_momentum(&self) -> bool {
@@ -2173,6 +2218,124 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    /// A recognizer whose flick up has just ended, so a fling is running.
+    fn flung_up_into_momentum(now: Instant) -> TouchGestureRecognizer {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        recognizer.handle_event_at(
+            &touch_event(TouchId(1), TouchPhase::Started, 100., 300.),
+            now,
+        );
+        for step in 1..=3 {
+            recognizer.handle_event_at(
+                &touch_event(
+                    TouchId(1),
+                    TouchPhase::Moved,
+                    100.,
+                    300. - step as f32 * 33.,
+                ),
+                now + Duration::from_millis(step * 16),
+            );
+        }
+        recognizer.handle_event_at(
+            &touch_event(TouchId(1), TouchPhase::Ended, 100., 200.),
+            now + Duration::from_millis(64),
+        );
+        assert!(recognizer.has_momentum());
+        recognizer
+    }
+
+    #[test]
+    fn a_caught_fling_is_offered_as_a_touch_drag_once() {
+        let now = Instant::now();
+        let mut recognizer = flung_up_into_momentum(now);
+        let caught_at = now + Duration::from_millis(200);
+        let recognized = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Started, 100., 200.),
+            caught_at,
+        );
+        let [
+            RecognizedTouchGesture::Scroll(ScrollEvent {
+                touch_phase: TouchPhase::Ended,
+                ..
+            }),
+            RecognizedTouchGesture::Scroll(ScrollEvent {
+                touch_phase: TouchPhase::Started,
+                ..
+            }),
+        ] = recognized.as_slice()
+        else {
+            panic!("expected the fling's end and the catch's start, got {recognized:?}");
+        };
+
+        let Some(RecognizedTouchGesture::TouchDrag(offered)) =
+            recognizer.offer_touch_drag(TouchId(2))
+        else {
+            panic!("a caught contact is offered as a touch drag");
+        };
+        assert_eq!(offered.phase, TouchPhase::Started);
+        assert_eq!(offered.start_position, point(px(100.), px(200.)));
+        assert!(
+            recognizer.offer_touch_drag(TouchId(2)).is_none(),
+            "a caught contact is offered once"
+        );
+
+        // Claimed: the scroll the catch opened closes, and the touch is a drag.
+        let closed = recognizer.resolve_touch_drag(true);
+        let [RecognizedTouchGesture::Scroll(closing)] = closed.as_slice() else {
+            panic!("expected the catch's scroll to close, got {closed:?}");
+        };
+        assert_eq!(closing.touch_phase, TouchPhase::Ended);
+        assert!(closing.delta.pixel_delta(px(16.)).is_zero());
+
+        let moved = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Moved, 100., 180.),
+            caught_at + Duration::from_millis(16),
+        );
+        let [RecognizedTouchGesture::TouchDrag(moved)] = moved.as_slice() else {
+            panic!("expected moved touch drag, got {moved:?}");
+        };
+        assert_eq!(moved.phase, TouchPhase::Moved);
+        assert_eq!(moved.position, point(px(100.), px(180.)));
+
+        let ended = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Ended, 100., 180.),
+            caught_at + Duration::from_millis(32),
+        );
+        let [RecognizedTouchGesture::TouchDrag(ended)] = ended.as_slice() else {
+            panic!("expected ended touch drag, got {ended:?}");
+        };
+        assert_eq!(ended.phase, TouchPhase::Ended);
+    }
+
+    #[test]
+    fn an_unclaimed_caught_contact_stays_a_pan() {
+        let now = Instant::now();
+        let mut recognizer = flung_up_into_momentum(now);
+        let caught_at = now + Duration::from_millis(200);
+        recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Started, 100., 200.),
+            caught_at,
+        );
+        assert!(recognizer.offer_touch_drag(TouchId(2)).is_some());
+        assert!(recognizer.resolve_touch_drag(false).is_empty());
+
+        let moved = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Moved, 100., 180.),
+            caught_at + Duration::from_millis(16),
+        );
+        let [
+            RecognizedTouchGesture::Scroll(ScrollEvent {
+                touch_phase: TouchPhase::Moved,
+                delta,
+                ..
+            }),
+        ] = moved.as_slice()
+        else {
+            panic!("expected the caught contact to pan, got {moved:?}");
+        };
+        assert_eq!(delta.pixel_delta(px(16.)), point(px(0.), px(-20.)));
     }
 
     #[test]
