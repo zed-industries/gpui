@@ -220,6 +220,22 @@ struct ItemLayout {
     index: usize,
     element: AnyElement,
     size: Size<Pixels>,
+    retained_for_focus: bool,
+}
+
+impl ItemLayout {
+    fn content_mask(&self, bounds: Bounds<Pixels>) -> ContentMask<Pixels> {
+        // Retention keeps keyboard and input handlers alive, but the item is
+        // not part of the viewport. Trailing space must not expose its paint
+        // or hitboxes when it is appended after the visible items.
+        ContentMask {
+            bounds: if self.retained_for_focus {
+                Bounds::default()
+            } else {
+                bounds
+            },
+        }
+    }
 }
 
 /// Frame state used by the [List] element after layout.
@@ -1156,6 +1172,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        retained_for_focus: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1204,6 +1221,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        retained_for_focus: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1291,6 +1309,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size,
+                        retained_for_focus: true,
                     });
                     break;
                 }
@@ -1353,7 +1372,7 @@ impl StateInner {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout.scroll_top.offset_in_item;
                 for item in &mut layout.item_layouts {
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.with_content_mask(Some(item.content_mask(bounds)), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
 
@@ -1673,11 +1692,11 @@ impl Element for List {
             }
         });
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
+        for item in &mut prepaint.layout.item_layouts {
+            window.with_content_mask(Some(item.content_mask(bounds)), |window| {
                 item.element.paint(window, cx);
-            }
-        });
+            });
+        }
     }
 }
 
@@ -1944,6 +1963,65 @@ mod test {
         );
         assert_eq!(scroll_top.item_ix, 0);
         assert_eq!(scroll_top.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn retained_focus_item_does_not_receive_clicks_in_bottom_padding(cx: &mut TestAppContext) {
+        struct TestView {
+            state: ListState,
+            focus: FocusHandle,
+            clicks: Rc<Cell<usize>>,
+            keys: Rc<Cell<usize>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus = self.focus.clone();
+                let clicks = self.clicks.clone();
+                let keys = self.keys.clone();
+                list(self.state.clone(), move |ix, _, _| {
+                    let row = div().id(ix).w_full().h(px(20.));
+                    if ix != 0 {
+                        return row.into_any();
+                    }
+                    let clicks = clicks.clone();
+                    let keys = keys.clone();
+                    row.track_focus(&focus)
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        .on_key_down(move |_, _, _| keys.set(keys.get() + 1))
+                        .into_any()
+                })
+                .w(px(100.))
+                .h(px(60.))
+                .pb(px(20.))
+            }
+        }
+
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        let clicks = Rc::new(Cell::new(0));
+        let keys = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            state.splice_focusable(0..0, [Some(focus.clone()), None, None]);
+            window.focus(&focus, cx);
+            TestView {
+                state: state.clone(),
+                focus,
+                clicks: clicks.clone(),
+                keys: keys.clone(),
+            }
+        });
+        cx.simulate_click(point(px(10.), px(10.)), Default::default());
+        assert_eq!(clicks.get(), 1);
+        cx.update(|window, cx| {
+            state.scroll_to(list_offset(1, 0.));
+            window.draw(cx).clear(cx);
+        });
+        // Rows 1 and 2 fill the first 40px. Row 0 should only receive keyboard input.
+        cx.simulate_keystrokes("a");
+        assert_eq!(keys.get(), 1);
+        cx.simulate_click(point(px(10.), px(50.)), Default::default());
+        assert_eq!(clicks.get(), 1);
     }
 
     #[gpui::test]
