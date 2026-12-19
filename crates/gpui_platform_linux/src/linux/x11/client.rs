@@ -1205,7 +1205,9 @@ impl X11Client {
                     }
 
                     if let Some(mut compose_state) = state.compose_state.take() {
-                        compose_state.feed(keysym);
+                        if !keystroke.modifiers.control && !keystroke.modifiers.platform {
+                            compose_state.feed(keysym);
+                        }
                         match compose_state.status() {
                             xkbc::Status::Composed => {
                                 state.pre_edit_text.take();
@@ -3054,6 +3056,24 @@ mod tests {
         assert_eq!(keystroke.key_char.as_deref(), Some("("));
         // Assert the long-lived server state was not mutated by the key event.
         assert_eq!(server_state.key_get_utf8(keycode), "9");
+    }
+
+    #[test]
+    fn control_grave_on_international_layout_preserves_shortcut_key() {
+        let keymap = test_keymap_with_variant("us", "alt-intl");
+        let server_state = xkbc::State::new(&keymap);
+        let keycode = keymap
+            .key_by_name("TLDE")
+            .expect("grave key should exist in the keymap");
+
+        let event_modifiers = xproto::KeyButMask::CONTROL;
+        let event_state = xkb_state_for_key_event(&server_state, event_modifiers);
+        let keystroke =
+            keystroke_from_xkb(&event_state, modifiers_from_state(event_modifiers), keycode);
+
+        assert_eq!(keystroke.key, "`");
+        assert!(keystroke.modifiers.control);
+        assert_eq!(keystroke.key_char, None);
     }
 
     #[test]
