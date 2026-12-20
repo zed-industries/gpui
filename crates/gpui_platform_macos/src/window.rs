@@ -10,7 +10,7 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId, DragImage,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
@@ -41,14 +41,14 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
-    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
-    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSBackingStoreType, NSBeep, NSBitmapFormat, NSBitmapImageRep, NSButton, NSColor,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType, NSImage,
+    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -2614,6 +2614,9 @@ impl PlatformWindow for MacWindow {
             log::warn!("start_external_drag declined: no retained left mouse down event");
             return false;
         };
+        let drag_image = paths
+            .image()
+            .and_then(|image| Some((image, drag_image_contents(image, self.scale_factor())?)));
 
         // SAFETY: This method runs on the AppKit/foreground path during drag initiation. The
         // native view/window are retained by MacWindowState, copied out under a short lock above,
@@ -2631,7 +2634,7 @@ impl PlatformWindow for MacWindow {
                 NSSize::new(32., 32.),
             );
 
-            for (path, is_directory) in paths.entries() {
+            for (index, (path, is_directory)) in paths.entries().iter().enumerate() {
                 // Preserve non-UTF-8 paths
                 let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
                     log::warn!("start_external_drag skipped path containing an interior nul byte");
@@ -2650,6 +2653,25 @@ impl PlatformWindow for MacWindow {
                     NSDraggingItem::alloc(),
                     pasteboard_writer,
                 );
+
+                // The drag's image stands for the first item; the others keep their icons.
+                if index == 0
+                    && let Some((image, contents)) = &drag_image
+                {
+                    // Window coordinates have y up; the image's offset has y down.
+                    let offset = image.offset_from_pointer();
+                    let size = image.size();
+                    let image_frame = NSRect::new(
+                        NSPoint::new(
+                            location.x + offset.x.as_f32() as f64,
+                            location.y - (offset.y + size.height).as_f32() as f64,
+                        ),
+                        NSSize::new(size.width.as_f32() as f64, size.height.as_f32() as f64),
+                    );
+                    item.setDraggingFrame_contents(image_frame, Some(contents));
+                    let _: () = msg_send![dragging_items, addObject: Retained::as_ptr(&item)];
+                    continue;
+                }
 
                 // Resolve drag images lazily via `imageComponentsProvider` (Apple's
                 // recommendation for large item counts), and by file *type* rather than
@@ -4634,6 +4656,53 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
             bounds.size.height.as_f32() as f64,
         ),
     )
+}
+
+/// `image` as an `NSImage` for a drag session, drawn at its size in points, with pixels for
+/// `scale_factor`.
+fn drag_image_contents(image: &DragImage, scale_factor: f32) -> Option<Retained<NSImage>> {
+    let (pixel_size, pixels) = image.premultiplied_bgra(scale_factor)?;
+    let (width, height) = (pixel_size.width.0 as usize, pixel_size.height.0 as usize);
+    let points = NSSize::new(
+        image.size().width.as_f32() as f64,
+        image.size().height.as_f32() as f64,
+    );
+    // RGBA, the rep's default layout: given BGRA with
+    // `NSBitmapFormat::ThirtyTwoBitLittleEndian`, the drag image drew in the wrong colors.
+    let mut pixels = pixels;
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    // SAFETY: A null `planes` makes the rep allocate its own buffer, sized from the dimensions
+    // given: `width * 4` bytes a row, `height` rows. `pixels` holds exactly that many bytes,
+    // in the format described (RGBA with premultiplied alpha, rows top to bottom), and the
+    // copy stays inside the buffer, which the rep owns for as long as it lives.
+    unsafe {
+        let rep =
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width as NSInteger,
+                height as NSInteger,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::empty(),
+                (width * 4) as NSInteger,
+                32,
+            )?;
+        let data = rep.bitmapData();
+        if data.is_null() || rep.bytesPerRow() as usize != width * 4 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), data, pixels.len());
+        rep.setSize(points);
+        let contents = NSImage::initWithSize(NSImage::alloc(), points);
+        contents.addRepresentation(&rep);
+        Some(contents)
+    }
 }
 
 #[cfg(test)]

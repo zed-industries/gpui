@@ -1566,8 +1566,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {
-        let global = self.state.pending_external_drag.take()?;
-        start_file_drag(handle, global).log_err();
+        let drag = self.state.pending_external_drag.take()?;
+        start_file_drag(handle, drag).log_err();
         // GPUI handed its drag to the platform when it accepted this drag, and only `Ended`
         // gives it back. When this message is handled in a nested message loop while the
         // input callback is running, deliver `Ended` once that update completes instead.

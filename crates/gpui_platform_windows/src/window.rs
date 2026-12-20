@@ -202,9 +202,9 @@ struct WindowsWindowState {
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
-    /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
+    /// A drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<PendingExternalDrag>>,
 }
 
 pub(crate) enum Activation {
@@ -1598,7 +1598,15 @@ impl PlatformWindow for WindowsWindow {
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        let image = paths
+            .image()
+            .and_then(|image| DragBitmap::new(image, self.state.scale_factor.get()));
+        self.state
+            .pending_external_drag
+            .replace(Some(PendingExternalDrag {
+                files: global,
+                image,
+            }));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1867,8 +1875,108 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+/// An outbound file drag waiting for `WM_GPUI_START_EXTERNAL_DRAG`.
+struct PendingExternalDrag {
+    /// The `CF_HDROP` data built by [`drop_files_global`].
+    files: Owned<HGLOBAL>,
+    image: Option<DragBitmap>,
+}
+
+/// A drag image ready for the shell, in device pixels.
+struct DragBitmap {
+    size: Size<DevicePixels>,
+    /// BGRA with premultiplied alpha, rows top to bottom.
+    pixels: Vec<u8>,
+    /// Where the pointer is, from the image's top-left corner.
+    pointer: POINT,
+}
+
+impl DragBitmap {
+    fn new(image: &DragImage, scale_factor: f32) -> Option<Self> {
+        let (size, pixels) = image.premultiplied_bgra(scale_factor)?;
+        let offset = image.offset_from_pointer();
+        Some(Self {
+            size,
+            pixels,
+            pointer: POINT {
+                x: (-offset.x.as_f32() * scale_factor).round() as i32,
+                y: (-offset.y.as_f32() * scale_factor).round() as i32,
+            },
+        })
+    }
+}
+
+/// Gives `data_object` the image the shell shows under the pointer while it's dragged.
+fn set_drag_image(data_object: &IDataObject, image: &DragBitmap) -> Result<()> {
+    let (width, height) = (image.size.width.0, image.size.height.0);
+    let row = width as usize * 4;
+    anyhow::ensure!(
+        width > 0 && height > 0 && image.pixels.len() == row * height as usize,
+        "drag image has no pixels"
+    );
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Positive: bottom-up, the layout the shell's drag image helper expects.
+            biHeight: height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: `info` describes a 32-bit DIB of `width` x `height`, so on success `bits` points
+    // to `row * height` writable bytes, which the bitmap owns; the slice made from it is used
+    // only before the bitmap is handed on. `drag_image` refers to that bitmap and `data_object`
+    // for the length of `InitializeFromBitmap`, which takes ownership of the bitmap when it
+    // succeeds; on failure it is still ours to delete.
+    unsafe {
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        if bits.is_null() {
+            let _ = DeleteObject(bitmap.into());
+            anyhow::bail!("drag image bitmap has no bits");
+        }
+        let dest = std::slice::from_raw_parts_mut(bits.cast::<u8>(), row * height as usize);
+        // Bottom-up: the bitmap's first row is the image's last.
+        for (dest_row, source_row) in dest
+            .chunks_exact_mut(row)
+            .zip(image.pixels.chunks_exact(row).rev())
+        {
+            dest_row.copy_from_slice(source_row);
+        }
+        let drag_image = SHDRAGIMAGE {
+            sizeDragImage: SIZE {
+                cx: width,
+                cy: height,
+            },
+            ptOffset: image.pointer,
+            hbmpDragImage: bitmap,
+            // CLR_NONE: no color key, the alpha channel says what shows.
+            crColorKey: COLORREF(0xFFFF_FFFF),
+        };
+        let initialized = CoCreateInstance::<_, IDragSourceHelper>(
+            &CLSID_DragDropHelper,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|helper| helper.InitializeFromBitmap(&drag_image, data_object));
+        if let Err(error) = initialized {
+            let _ = DeleteObject(bitmap.into());
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+/// Runs the OS drag loop for `drag`, with its image under the pointer if it has one.
+fn start_file_drag(hwnd: HWND, drag: PendingExternalDrag) -> Result<DROPEFFECT> {
+    let PendingExternalDrag {
+        files: global,
+        image,
+    } = drag;
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
     // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
@@ -1892,6 +2000,12 @@ fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
         // `SetData` took ownership of the handle and frees it when the data object is released.
         // Dropping `global` would free it while drop targets can still read it.
         std::mem::forget(global);
+        if let Some(image) = &image {
+            // Without it the shell shows its own icons, so the drag still goes ahead.
+            set_drag_image(&data_object, image)
+                .context("drag image")
+                .log_err();
+        }
         Ok(SHDoDragDrop(
             Some(hwnd),
             &data_object,

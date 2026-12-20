@@ -2,9 +2,10 @@ use std::{
     cell::{RefCell, RefMut},
     fs::File,
     hash::Hash,
+    io::Write as _,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -104,7 +105,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DragImage, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
@@ -525,6 +526,101 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    /// Kept until the drag ends, when dropping it takes the picture away.
+    _icon: Option<DragIcon>,
+}
+
+/// The picture under the pointer during an outbound drag: a drag-and-drop icon surface showing
+/// a [`DragImage`].
+struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    size: Size<DevicePixels>,
+    /// Where the icon's top-left corner is from the pointer, in surface coordinates.
+    offset: Point<i32>,
+}
+
+impl DragIcon {
+    fn new(state: &WaylandClientState, image: &DragImage, scale_factor: f32) -> Option<Self> {
+        // A whole-number buffer scale, and a size in whole surface pixels, so the buffer's size
+        // is a multiple of the scale, as the protocol requires.
+        let scale = scale_factor.ceil().max(1.) as i32;
+        let image = DragImage::new(
+            image.image().clone(),
+            image.size().map(|length| length.round()),
+        )
+        .offset(image.offset_from_pointer());
+        let (size, pixels) = image.premultiplied_bgra(scale as f32)?;
+        let file = shm_file(&pixels).context("drag image").log_err()?;
+        let globals = &state.globals;
+        let pool = globals
+            .shm
+            .create_pool(file.as_fd(), pixels.len() as i32, &globals.qh, ());
+        // `Argb8888` is little-endian: BGRA in memory, with premultiplied alpha, as `pixels` is.
+        let buffer = pool.create_buffer(
+            0,
+            size.width.0,
+            size.height.0,
+            size.width.0 * 4,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        // The buffer keeps the memory; the pool and the file aren't needed once it's made.
+        pool.destroy();
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        surface.set_buffer_scale(scale);
+        let offset = image
+            .offset_from_pointer()
+            .map(|length| length.round().as_f32() as i32);
+        Some(Self {
+            surface,
+            buffer,
+            size,
+            offset,
+        })
+    }
+
+    /// Shows the picture, once the surface is the drag's icon. The icon's top-left corner
+    /// starts at the pointer; the picture's offset moves it from there.
+    fn show(&self) {
+        let Point { x, y } = self.offset;
+        if self.surface.version() >= 5 {
+            self.surface.attach(Some(&self.buffer), 0, 0);
+            self.surface.offset(x, y);
+        } else {
+            self.surface.attach(Some(&self.buffer), x, y);
+        }
+        if self.surface.version() >= 4 {
+            self.surface
+                .damage_buffer(0, 0, self.size.width.0, self.size.height.0);
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+        self.surface.commit();
+    }
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
+}
+
+/// An anonymous file in memory holding `bytes`, to share with the compositor.
+fn shm_file(bytes: &[u8]) -> anyhow::Result<File> {
+    // SAFETY: The name is a nul-terminated string; the call returns a new descriptor or -1.
+    let fd = unsafe { libc::memfd_create(c"gpui-drag-image".as_ptr(), libc::MFD_CLOEXEC) };
+    anyhow::ensure!(
+        fd >= 0,
+        "memfd_create failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` was just created, and nothing else owns it.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes)?;
+    Ok(file)
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -677,6 +773,7 @@ impl WaylandClientStatePtr {
         &self,
         surface: &wl_surface::WlSurface,
         payload: &ExternalDragPayload,
+        scale_factor: f32,
     ) -> bool {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -703,12 +800,24 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = paths
+            .image()
+            .and_then(|image| DragIcon::new(&state, image, scale_factor));
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|icon| &icon.surface),
+            serial.as_raw(),
+        );
+        if let Some(icon) = &icon {
+            icon.show();
+        }
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            _icon: icon,
         });
         true
     }
@@ -3270,7 +3379,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+    use std::{cell::Cell, fs::OpenOptions};
 
     use super::*;
 
