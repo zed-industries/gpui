@@ -35,7 +35,8 @@ pub(crate) struct TestWindowState {
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     #[cfg(any(target_os = "windows", test, feature = "test-support"))]
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    hit_test_window_control_callback:
+        Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
@@ -424,16 +425,19 @@ impl TestWindow {
     #[cfg(any(target_os = "windows", test, feature = "test-support"))]
     pub(crate) fn set_window_control_hit_test(
         &self,
-        callback: Box<dyn FnMut() -> Option<WindowControlArea>>,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
     ) {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 
-    /// Returns the window control under the pointer using the platform hit-test callback.
+    /// Queries the window control at a logical client point without moving the pointer.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
+    pub fn simulate_window_control_hit_test(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
-        let area = callback();
+        let area = callback(position);
         self.0.lock().hit_test_window_control_callback = Some(callback);
         area
     }
@@ -840,7 +844,10 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(target_os = "windows")]
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.set_window_control_hit_test(callback);
     }
 
