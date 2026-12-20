@@ -11,10 +11,11 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding, Keymap, Menu,
-    MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
-    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, Cursor, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding,
+    Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
+    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -1086,7 +1087,7 @@ impl Platform for MacPlatform {
         let current_cursor = Retained::as_ptr(&NSCursor::currentCursor()).cast::<AnyObject>();
         let current_cursor_style = CursorStyle::iter().find(|style| {
             // SAFETY: The platform is only used on the main thread.
-            let cursor = unsafe { crate::window::native_cursor(*style) };
+            let cursor = unsafe { crate::window::native_cursor((*style).into()) };
             ptr::eq(cursor, current_cursor)
         });
         serde_json::json!({
@@ -1210,9 +1211,9 @@ impl Platform for MacPlatform {
 
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
-    fn set_cursor_style(&self, style: CursorStyle) {
+    fn set_cursor_style(&self, cursor: Cursor) {
         unsafe {
-            set_active_window_cursor_style(style);
+            set_active_window_cursor_style(cursor);
         }
     }
 

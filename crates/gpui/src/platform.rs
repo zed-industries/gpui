@@ -1,4 +1,5 @@
 mod app_menu;
+mod cursor;
 mod deprecated;
 mod keyboard;
 mod keystroke;
@@ -98,6 +99,7 @@ use strum::EnumIter;
 use uuid::Uuid;
 
 pub use app_menu::*;
+pub use cursor::*;
 pub use keyboard::*;
 pub use keystroke::*;
 
@@ -615,7 +617,7 @@ pub trait Platform: 'static {
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
-    fn set_cursor_style(&self, style: CursorStyle);
+    fn set_cursor_style(&self, cursor: Cursor);
 
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.

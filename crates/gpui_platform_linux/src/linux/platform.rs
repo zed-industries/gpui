@@ -29,7 +29,7 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, Cursor, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
     Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
@@ -996,8 +996,8 @@ impl Platform for LinuxPlatform {
         gpui_util::sibling_executable(name)
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
-        self.connection.borrow().set_cursor_style(style)
+    fn set_cursor_style(&self, cursor: Cursor) {
+        self.connection.borrow().set_cursor_style(cursor)
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

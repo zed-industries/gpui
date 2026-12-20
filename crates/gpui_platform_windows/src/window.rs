@@ -515,13 +515,14 @@ impl WindowsWindowInner {
         })
     }
 
-    pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
-        // SAFETY: The window and the shared system cursor belong to the live UI thread.
+    pub(crate) fn apply_cursor(&self, platform: &WindowsPlatformInner) -> bool {
+        // SAFETY: The window belongs to the live UI thread. System and custom cursors are never
+        // destroyed.
         unsafe {
             if self.state.resizing_cursor.get() || !IsWindowEnabled(self.hwnd).as_bool() {
                 return false;
             }
-            SetCursor(cursor);
+            SetCursor(platform.cursor_handle(self.state.scale_factor.get()));
         }
         true
     }
@@ -3648,8 +3649,8 @@ mod tests {
 
         let (displayed, hand) = with_custom_title_bar(|_, hwnd, _, platform| {
             let hand = load_cursor(CursorStyle::PointingHand).unwrap();
-            platform.set_cursor_style(CursorStyle::IBeam);
-            platform.set_cursor_style(CursorStyle::PointingHand);
+            platform.set_cursor_style(CursorStyle::IBeam.into());
+            platform.set_cursor_style(CursorStyle::PointingHand.into());
             // SAFETY: The test HWND and shared system cursors outlive dispatch.
             let displayed = unsafe {
                 let previous = SetCursor(None);
@@ -3814,8 +3815,8 @@ mod tests {
             };
             // SAFETY: Capture is scoped to the live test HWND on this thread.
             unsafe { SetCapture(hwnd) };
-            platform.set_cursor_style(CursorStyle::IBeam);
-            platform.set_cursor_style(CursorStyle::PointingHand);
+            platform.set_cursor_style(CursorStyle::IBeam.into());
+            platform.set_cursor_style(CursorStyle::PointingHand.into());
             let captured = refresh();
             // SAFETY: Release the capture acquired above before processing the next message.
             unsafe { ReleaseCapture() }.unwrap();
@@ -3825,6 +3826,77 @@ mod tests {
         })?;
         assert_eq!(captured, Some(load_cursor(CursorStyle::PointingHand)?));
         assert_eq!(released, Some(load_cursor(CursorStyle::Arrow)?));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_cursor_is_shown_at_the_windows_scale() -> anyhow::Result<()> {
+        use gpui::{CursorImage, CursorStyle, CustomCursor, CustomCursorSpec, Platform};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::{BITMAP, GetBitmapBits, GetObjectW},
+            UI::WindowsAndMessaging::{
+                GetIconInfo, HICON, HTCLIENT, ICONINFO, SendMessageW, SetCursor, WM_SETCURSOR,
+            },
+        };
+
+        let cursor = CustomCursor::register(CustomCursorSpec {
+            size: gpui::size(gpui::px(10.), gpui::px(20.)),
+            hotspot: gpui::point(gpui::px(2.), gpui::px(8.)),
+            images: vec![CursorImage {
+                size: gpui::size(DevicePixels(10), DevicePixels(20)),
+                rgba: [10, 20, 30, 255].repeat(200),
+            }],
+            fallback: CursorStyle::Crosshair,
+        })?;
+        let (displayed, restored, scale) =
+            with_custom_title_bar(move |window, hwnd, _, platform| {
+                // SAFETY: The message targets the live test HWND and carries only scalar values.
+                // Neither cursor is ever destroyed.
+                let show = || unsafe {
+                    let previous = SetCursor(None);
+                    SendMessageW(
+                        hwnd,
+                        WM_SETCURSOR,
+                        Some(WPARAM(hwnd.0 as usize)),
+                        Some(LPARAM(HTCLIENT as isize)),
+                    );
+                    SetCursor((!previous.is_invalid()).then_some(previous))
+                };
+                platform.set_cursor_style(cursor.into());
+                let displayed = show();
+                platform.set_cursor_style(CursorStyle::Crosshair.into());
+                (displayed, show(), window.scale_factor())
+            })?;
+        assert_eq!(restored, crate::util::load_cursor(CursorStyle::Crosshair)?);
+        assert_ne!(displayed, restored);
+
+        let mut info = ICONINFO::default();
+        let mut bitmap = BITMAP::default();
+        let mut pixel = [0u8; 4];
+        // SAFETY: The cursor is alive, the outputs outlive the calls that write them, and the
+        // bitmaps GetIconInfo creates are freed once.
+        unsafe {
+            GetIconInfo(HICON(displayed.0), &mut info)?;
+            let _mask = windows::core::Owned::new(info.hbmMask);
+            let color = windows::core::Owned::new(info.hbmColor);
+            GetObjectW(
+                (*color).into(),
+                size_of::<BITMAP>() as i32,
+                Some((&raw mut bitmap).cast()),
+            );
+            GetBitmapBits(*color, 4, pixel.as_mut_ptr().cast());
+        }
+        let scaled = |length: f32| (length * scale).round() as i32;
+        assert_eq!(
+            (bitmap.bmWidth, bitmap.bmHeight),
+            (scaled(10.), scaled(20.))
+        );
+        assert_eq!(
+            (info.xHotspot as i32, info.yHotspot as i32),
+            (scaled(2.), scaled(8.))
+        );
+        assert_eq!(pixel, [30, 20, 10, 255]);
         Ok(())
     }
 

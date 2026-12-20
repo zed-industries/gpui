@@ -63,10 +63,10 @@ use crate::linux::{
 };
 
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
+    AnyWindowHandle, Bounds, ClipboardItem, Cursor, CursorStyle, CustomCursor, FileDropEvent,
+    FrameRequestSource, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
     WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
@@ -235,8 +235,8 @@ pub(crate) struct X11ClientState {
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
-    pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
-    pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
+    pub(crate) cursor_styles: FxHashMap<xproto::Window, Cursor>,
+    pub(crate) cursor_cache: FxHashMap<Cursor, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
@@ -1383,13 +1383,14 @@ impl X11Client {
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
                     // when the window is blocked
-                    let style = CursorStyle::Arrow;
+                    let style = Cursor::from(CursorStyle::Arrow);
 
                     let current_style = state
                         .cursor_styles
                         .get(&window.x_window)
-                        .unwrap_or(&CursorStyle::Arrow);
-                    if *current_style != style
+                        .copied()
+                        .unwrap_or_default();
+                    if current_style != style
                         && let Some(cursor) = state.get_cursor_icon(style)
                     {
                         state.cursor_styles.insert(window.x_window, style);
@@ -1785,7 +1786,7 @@ impl X11Client {
         Ok(Box::new(window))
     }
 
-    pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
+    pub(crate) fn set_cursor_style(&self, style: Cursor) {
         let mut state = self.0.borrow_mut();
         let Some(focused_window) = state.mouse_focused_window else {
             return;
@@ -1793,14 +1794,15 @@ impl X11Client {
         let current_style = state
             .cursor_styles
             .get(&focused_window)
-            .unwrap_or(&CursorStyle::Arrow);
+            .copied()
+            .unwrap_or_default();
 
         let window = state
             .mouse_focused_window
             .and_then(|w| state.windows.get(&w));
 
-        let should_change = *current_style != style
-            && (window.is_none() || window.is_some_and(|w| !w.is_blocked()));
+        let should_change =
+            current_style != style && (window.is_none() || window.is_some_and(|w| !w.is_blocked()));
 
         if !should_change {
             return;
@@ -2125,11 +2127,27 @@ impl X11ClientState {
             .expect("Failed to initialize window refresh timer")
     }
 
-    fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
-        if let Some(cursor) = self.cursor_cache.get(&style) {
+    fn get_cursor_icon(&mut self, cursor: Cursor) -> Option<xproto::Cursor> {
+        if let Some(cursor) = self.cursor_cache.get(&cursor) {
             return *cursor;
         }
+        let icon = match cursor {
+            Cursor::Style(style) => self.load_cursor_icon(style),
+            Cursor::Custom(custom) => create_custom_cursor(
+                &self.xcb_connection,
+                self.x_root_index,
+                custom,
+                self.scale_factor,
+            )
+            .context("X11: failed to create a custom cursor")
+            .log_err()
+            .or_else(|| self.get_cursor_icon(custom.fallback().into())),
+        };
+        self.cursor_cache.insert(cursor, icon);
+        icon
+    }
 
+    fn load_cursor_icon(&self, style: CursorStyle) -> Option<xproto::Cursor> {
         let result = 'outer: {
             let mut errors = String::new();
             let cursor_icon_names = cursor_style_to_icon_names(style);
@@ -2160,7 +2178,7 @@ impl X11ClientState {
             }
         };
 
-        let cursor = match result {
+        match result {
             Ok(cursor) => Some(cursor),
             Err(err) => {
                 match self
@@ -2183,10 +2201,7 @@ impl X11ClientState {
                     }
                 }
             }
-        };
-
-        self.cursor_cache.insert(style, cursor);
-        cursor
+        }
     }
 
     fn get_or_create_invisible_cursor(&mut self) -> Option<xproto::Cursor> {
@@ -2234,7 +2249,7 @@ impl X11ClientState {
             .cursor_styles
             .get(&hidden_window)
             .copied()
-            .unwrap_or(CursorStyle::Arrow);
+            .unwrap_or_default();
         let Some(cursor) = self.get_cursor_icon(style) else {
             log::warn!(
                 "X11: no cursor icon available to restore {:?} after hide; cursor may stay invisible",
@@ -2255,6 +2270,102 @@ impl X11ClientState {
         .log_err();
         self.xcb_connection.flush().log_err();
     }
+}
+
+/// Creates a cursor with the RENDER extension, as x11rb does for cursors from a theme.
+fn create_custom_cursor(
+    connection: &XCBConnection,
+    root_index: usize,
+    cursor: CustomCursor,
+    scale_factor: f32,
+) -> anyhow::Result<xproto::Cursor> {
+    anyhow::ensure!(
+        connection
+            .extension_information(render::X11_EXTENSION_NAME)?
+            .is_some(),
+        "the server doesn't support the RENDER extension"
+    );
+    let format = render::query_pict_formats(connection)?
+        .reply()?
+        .formats
+        .into_iter()
+        .find(|format| {
+            let render::Directformat {
+                red_shift,
+                red_mask,
+                green_shift,
+                green_mask,
+                blue_shift,
+                blue_mask,
+                alpha_shift,
+                alpha_mask,
+            } = format.direct;
+            format.type_ == render::PictType::DIRECT
+                && format.depth == 32
+                && [alpha_shift, red_shift, green_shift, blue_shift] == [24, 16, 8, 0]
+                && [alpha_mask, red_mask, green_mask, blue_mask] == [0xff; 4]
+        })
+        .context("the server has no ARGB picture format")?
+        .id;
+
+    let (image, hotspot) = cursor.image_at_scale(scale_factor);
+    let (width, height) = (
+        u16::try_from(image.size.width.0)?,
+        u16::try_from(image.size.height.0)?,
+    );
+    let setup = connection.setup();
+    let mut pixels = image.premultiplied_bgra();
+    if setup.image_byte_order == xproto::ImageOrder::MSB_FIRST {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.reverse();
+        }
+    }
+
+    let pixmap = xproto::PixmapWrapper::create_pixmap(
+        connection,
+        32,
+        setup.roots[root_index].root,
+        width,
+        height,
+    )?;
+    let context =
+        xproto::GcontextWrapper::create_gc(connection, pixmap.pixmap(), &Default::default())?;
+    // A large cursor can exceed the longest request the server takes.
+    let row_length = usize::from(width) * 4;
+    let rows_per_request = (connection.maximum_request_bytes().saturating_sub(64) / row_length)
+        .clamp(1, usize::from(height));
+    for (index, rows) in pixels.chunks(rows_per_request * row_length).enumerate() {
+        xproto::put_image(
+            connection,
+            xproto::ImageFormat::Z_PIXMAP,
+            pixmap.pixmap(),
+            context.gcontext(),
+            width,
+            (rows.len() / row_length) as u16,
+            0,
+            (index * rows_per_request) as i16,
+            0,
+            32,
+            rows,
+        )?
+        .check()?;
+    }
+    let picture = render::PictureWrapper::create_picture(
+        connection,
+        pixmap.pixmap(),
+        format,
+        &Default::default(),
+    )?;
+    let id = connection.generate_id()?;
+    render::create_cursor(
+        connection,
+        id,
+        picture.picture(),
+        hotspot.x.0 as u16,
+        hotspot.y.0 as u16,
+    )?
+    .check()?;
+    Ok(id)
 }
 
 // Adapted from:

@@ -10,14 +10,14 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
-    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
-    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, Cursor, CursorImage, CursorStyle,
+    CustomCursor, CustomCursorSpec, DisplayId, ExternalDragPayload, ExternalPaths, FileDropEvent,
+    ForegroundExecutor, FrameRequestSource, KeyDownEvent, KeybindingKeystroke, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -27,7 +27,7 @@ use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
 use gpui_platform_apple::display_link::DisplayLinkFrames;
-use gpui_util::ResultExt;
+use gpui_util::{ResultExt, collections::FxHashMap};
 use objc2::{
     AnyThread, MainThreadMarker, Message, class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -41,14 +41,14 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
-    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
-    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSBackingStoreType, NSBeep, NSBitmapFormat, NSBitmapImageRep, NSButton, NSColor, NSCursor,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType, NSImage,
+    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -60,7 +60,7 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -387,7 +387,7 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
 /// This function is not thread safe. Callers must ensure this is called on the AppKit main
 /// thread because it reads the active AppKit window and updates GPUI window state associated
 /// with Objective-C objects.
-pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
+pub(crate) unsafe fn set_active_window_cursor_style(style: Cursor) {
     // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
     // window has our WINDOW_STATE_IVAR before reading it.
     unsafe {
@@ -674,7 +674,7 @@ struct MacWindowState {
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
-    cursor_style: CursorStyle,
+    cursor_style: Cursor,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
@@ -1204,7 +1204,7 @@ impl MacWindow {
                     native_view: native_view_ptr,
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
-                    cursor_style: CursorStyle::Arrow,
+                    cursor_style: CursorStyle::Arrow.into(),
                     cursor_visible,
                     frame_source,
                     renderer,
@@ -2943,7 +2943,14 @@ fn add_mouse_tracking_area(native_view: &NSView) {
 /// # Safety
 ///
 /// Must be called on the AppKit main thread.
-pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
+pub(crate) unsafe fn native_cursor(cursor: Cursor) -> *mut AnyObject {
+    let style = match cursor {
+        Cursor::Style(style) => style,
+        Cursor::Custom(cursor) => match custom_cursor(cursor) {
+            Some(cursor) => return cursor,
+            None => cursor.fallback(),
+        },
+    };
     // SAFETY: Each selector is an `NSCursor` class method returning a cursor.
     unsafe {
         match style {
@@ -2986,6 +2993,74 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
         }
     }
+}
+
+/// Returns the `NSCursor` for a custom cursor. It stays alive, like the cursor's registration, for
+/// the rest of the process.
+fn custom_cursor(cursor: CustomCursor) -> Option<*mut AnyObject> {
+    thread_local! {
+        static CURSORS: RefCell<FxHashMap<CustomCursor, Option<Retained<NSCursor>>>> =
+            RefCell::default();
+    }
+    CURSORS.with_borrow_mut(|cursors| {
+        cursors
+            .entry(cursor)
+            .or_insert_with(|| {
+                let native = make_custom_cursor(cursor.spec());
+                if native.is_none() {
+                    log::error!("AppKit could not create an image for {cursor:?}");
+                }
+                native
+            })
+            .as_ref()
+            .map(|cursor| Retained::as_ptr(cursor).cast_mut().cast())
+    })
+}
+
+/// AppKit picks the representation that fits the display the cursor is on.
+fn make_custom_cursor(spec: &CustomCursorSpec) -> Option<Retained<NSCursor>> {
+    let size = NSSize::new(
+        spec.size.width.as_f32().into(),
+        spec.size.height.as_f32().into(),
+    );
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    for CursorImage { size: pixels, rgba } in &spec.images {
+        // SAFETY: A null plane pointer makes AppKit allocate the pixels itself.
+        let representation = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                ptr::null_mut(),
+                pixels.width.0 as isize,
+                pixels.height.0 as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::AlphaNonpremultiplied,
+                pixels.width.0 as isize * 4,
+                32,
+            )
+        }?;
+        let data = representation.bitmapData();
+        if data.is_null() {
+            return None;
+        }
+        // SAFETY: The bitmap has `width * 4` bytes per row, and registering the cursor checked
+        // that `rgba` holds exactly `height` such rows.
+        unsafe { ptr::copy_nonoverlapping(rgba.as_ptr(), data, rgba.len()) };
+        representation.setSize(size);
+        image.addRepresentation(&representation);
+    }
+    let hotspot = NSPoint::new(
+        spec.hotspot.x.as_f32().into(),
+        spec.hotspot.y.as_f32().into(),
+    );
+    Some(NSCursor::initWithImage_hotSpot(
+        NSCursor::alloc(),
+        &image,
+        hotspot,
+    ))
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
@@ -4639,6 +4714,36 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_cursors_keep_their_size_hotspot_and_pixels() {
+        let images =
+            [(2, [255, 0, 0, 255]), (4, [0, 0, 255, 128])].map(|(length, color)| CursorImage {
+                size: size(gpui::DevicePixels(length), gpui::DevicePixels(length)),
+                rgba: color.repeat((length * length) as usize),
+            });
+        let cursor = make_custom_cursor(&CustomCursorSpec {
+            size: size(px(2.), px(2.)),
+            hotspot: point(px(1.), px(2.)),
+            images: images.to_vec(),
+            fallback: CursorStyle::Arrow,
+        })
+        .unwrap();
+        assert_eq!(cursor.hotSpot(), NSPoint::new(1., 2.));
+        let image = cursor.image();
+        assert_eq!(image.size(), NSSize::new(2., 2.));
+        let representations = image.representations();
+        assert_eq!(representations.len(), images.len());
+        for (representation, expected) in representations.iter().zip(&images) {
+            assert_eq!(representation.size(), NSSize::new(2., 2.));
+            let bitmap = representation.downcast::<NSBitmapImageRep>().unwrap();
+            assert_eq!(bitmap.pixelsWide(), expected.size.width.0 as isize);
+            // SAFETY: The bitmap was created with exactly as many bytes as `rgba`.
+            let pixels =
+                unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), expected.rgba.len()) };
+            assert_eq!(pixels, expected.rgba);
+        }
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {

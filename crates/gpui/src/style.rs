@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
-    CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
+    Cursor, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
     FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
@@ -286,8 +286,8 @@ pub struct Style {
     #[refineable]
     pub text: TextStyleRefinement,
 
-    /// The mouse cursor style shown when the mouse pointer is over an element.
-    pub mouse_cursor: Option<CursorStyle>,
+    /// The mouse cursor shown when the mouse pointer is over an element.
+    pub mouse_cursor: Option<Cursor>,
 
     /// The opacity of this element
     pub opacity: Option<f32>,

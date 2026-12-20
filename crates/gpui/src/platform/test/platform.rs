@@ -1,8 +1,8 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
-    PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
-    SystemNotificationResponse, Task, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, Cursor, ForegroundExecutor,
+    Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
+    PlatformTextSystem, PromptButton, SharedString, SystemNotification, SystemNotificationResponse,
+    Task, WindowAppearance, WindowParams,
     platform::test::{TestDisplay, TestWindow},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -35,7 +35,7 @@ pub(crate) struct TestPlatform {
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
-    active_cursor: Mutex<CursorStyle>,
+    active_cursor: Mutex<Cursor>,
     cursor_visible: Cell<bool>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -94,7 +94,7 @@ impl TestPlatform {
     }
 
     #[cfg(test)]
-    pub(crate) fn cursor_style(&self) -> CursorStyle {
+    pub(crate) fn cursor_style(&self) -> Cursor {
         *self.active_cursor.lock()
     }
 
@@ -715,8 +715,8 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn set_cursor_style(&self, style: crate::CursorStyle) {
-        *self.active_cursor.lock() = style;
+    fn set_cursor_style(&self, cursor: Cursor) {
+        *self.active_cursor.lock() = cursor;
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

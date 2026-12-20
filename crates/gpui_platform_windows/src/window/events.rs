@@ -1364,8 +1364,8 @@ impl WindowsWindowInner {
                 | HTBOTTOMRIGHT
         );
         self.state.resizing_cursor.set(resizing);
-        self.apply_cursor(self.resources.platform.upgrade()?.cursor_handle())
-            .then_some(1)
+        let platform = self.resources.platform.upgrade()?;
+        self.apply_cursor(&platform).then_some(1)
     }
 
     fn handle_system_settings_changed(
@@ -1720,7 +1720,7 @@ impl WindowsWindowInner {
         if let Some(platform) = self.resources.platform.upgrade()
             && platform.restore_cursor_visibility()
         {
-            self.apply_cursor(platform.cursor_handle());
+            self.apply_cursor(&platform);
         }
     }
 

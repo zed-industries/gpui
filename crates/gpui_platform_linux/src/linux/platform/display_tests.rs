@@ -43,6 +43,11 @@ async fn exercise_display(cx: &mut AsyncApp) {
         std::env::var(display).unwrap()
     );
 
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        check_custom_cursor(cx).await;
+    }
+
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
         focus,
@@ -82,6 +87,83 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+#[cfg(feature = "x11")]
+async fn check_custom_cursor(cx: &mut AsyncApp) {
+    use gpui::{CursorImage, CursorStyle, CustomCursor, CustomCursorSpec, DevicePixels, size};
+    use x11rb::protocol::xfixes;
+
+    struct CursorProbe(CustomCursor);
+
+    impl Render for CursorProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().cursor(self.0)
+        }
+    }
+
+    // Wide enough that the pixels don't fit in one request without BIG-REQUESTS.
+    let (width, height) = (300, 250);
+    let cursor = CustomCursor::register(CustomCursorSpec {
+        size: size(px(width as f32), px(height as f32)),
+        hotspot: point(px(3.), px(7.)),
+        images: vec![CursorImage {
+            size: size(DevicePixels(width), DevicePixels(height)),
+            rgba: (0..width * height)
+                .flat_map(|index| [(index / width) as u8, 0, 0, 255])
+                .collect(),
+        }],
+        fallback: CursorStyle::Crosshair,
+    })
+    .unwrap();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |_| CursorProbe(cursor)).await;
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let id = x11_window(handle, cx);
+    for position in ["50", "60"] {
+        let status = Command::new("xdotool")
+            .args(["mousemove", "--window", &id, position, position])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    xfixes::query_version(&connection, 5, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let expected = cursor.image_at_scale(scale);
+    // The caller's timeout ends the wait if the cursor never changes.
+    loop {
+        let shown = xfixes::get_cursor_image(&connection)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let (image, hotspot) = &expected;
+        if i32::from(shown.width) == image.size.width.0 {
+            assert_eq!(i32::from(shown.height), image.size.height.0);
+            assert_eq!(
+                (i32::from(shown.xhot), i32::from(shown.yhot)),
+                (hotspot.x.0, hotspot.y.0)
+            );
+            let pixels: Vec<_> = shown
+                .cursor_image
+                .iter()
+                .flat_map(|pixel| pixel.to_le_bytes())
+                .collect();
+            assert!(pixels == image.premultiplied_bgra(), "the pixels differ");
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[cfg(feature = "x11")]

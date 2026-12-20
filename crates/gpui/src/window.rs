@@ -11,7 +11,7 @@ use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
+    BoxShadow, Capslock, ContentMask, Context, Corners, Cursor, CursorHideMode, Decorations,
     DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
@@ -573,7 +573,7 @@ impl AnyMouseListener {
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
+    pub(crate) style: Cursor,
 }
 
 #[derive(Default, Eq, PartialEq)]
@@ -890,7 +890,7 @@ pub(crate) struct FrameOracleSnapshot {
     pub(crate) dispatch: Vec<crate::key_dispatch::DispatchSnapshot>,
     pub(crate) tabs: Vec<tab_stop::TabStopSnapshot>,
     pub(crate) focus: Option<usize>,
-    pub(crate) cursor_styles: Vec<(Option<usize>, CursorStyle)>,
+    pub(crate) cursor_styles: Vec<(Option<usize>, Cursor)>,
     pub(crate) tooltips: Vec<bool>,
     pub(crate) input_handlers: Vec<bool>,
     pub(crate) images: Vec<(crate::ImageId, usize)>,
@@ -1048,7 +1048,7 @@ impl Frame {
         }
     }
 
-    pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
+    pub(crate) fn cursor_style(&self, window: &Window) -> Option<Cursor> {
         let mut style = None;
         self.records
             .cursor_styles_rev(|request| match request.hitbox_id {
@@ -4723,13 +4723,13 @@ impl Window {
 
     /// Updates the cursor style at the platform level. This method should only be called
     /// during the paint phase of element drawing.
-    pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
+    pub fn set_cursor_style(&mut self, style: impl Into<Cursor>, hitbox: &Hitbox) {
         self.invalidator.debug_assert_paint();
         self.rendered_frame
             .records
             .push_cursor_style(CursorStyleRequest {
                 hitbox_id: Some(hitbox.id),
-                style,
+                style: style.into(),
             });
     }
 
@@ -4737,13 +4737,13 @@ impl Window {
     /// style using this method will have precedence over any cursor style set using
     /// `set_cursor_style`. This method should only be called during the paint
     /// phase of element drawing.
-    pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
+    pub fn set_window_cursor_style(&mut self, style: impl Into<Cursor>) {
         self.invalidator.debug_assert_paint();
         self.rendered_frame
             .records
             .push_cursor_style(CursorStyleRequest {
                 hitbox_id: None,
-                style,
+                style: style.into(),
             });
     }
 
@@ -6429,7 +6429,7 @@ impl Window {
             let style = cx
                 .active_drag_cursor_style()
                 .or_else(|| self.rendered_frame.cursor_style(self))
-                .unwrap_or(CursorStyle::Arrow);
+                .unwrap_or_default();
             cx.platform.set_cursor_style(style);
         }
     }
@@ -12549,7 +12549,7 @@ mod tests {
             // Asserted here because leaving this update flushes effects, which paints a frame.
             assert_eq!(
                 cursor_observer.test_platform().cursor_style(),
-                CursorStyle::ResizeColumn
+                CursorStyle::ResizeColumn.into()
             );
 
             window.draw(cx).clear(cx);
@@ -12570,8 +12570,42 @@ mod tests {
         );
         assert_eq!(
             cursor_observer.test_platform().cursor_style(),
-            CursorStyle::IBeam
+            CursorStyle::IBeam.into()
         );
+    }
+
+    #[gpui::test]
+    fn hovering_an_element_shows_its_custom_cursor(cx: &mut TestAppContext) {
+        struct Canvas(crate::CustomCursor);
+
+        impl Render for Canvas {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(50.)).cursor(self.0)
+            }
+        }
+
+        let cursor = crate::CustomCursor::register(crate::CustomCursorSpec {
+            size: crate::size(px(1.), px(1.)),
+            hotspot: point(px(0.), px(0.)),
+            images: vec![crate::CursorImage {
+                size: crate::size(crate::DevicePixels(1), crate::DevicePixels(1)),
+                rgba: vec![0xff; 4],
+            }],
+            fallback: crate::CursorStyle::Crosshair,
+        })
+        .unwrap();
+        let (_, cx) = cx.add_window_view(|_, _| Canvas(cursor));
+        cx.update(|window, cx| {
+            window.hovered.set(true);
+            window.draw(cx).clear(cx);
+        });
+        for (position, expected) in [
+            (point(px(10.), px(10.)), crate::Cursor::Custom(cursor)),
+            (point(px(80.), px(80.)), crate::CursorStyle::Arrow.into()),
+        ] {
+            cx.simulate_mouse_move(position, None, crate::Modifiers::default());
+            assert_eq!(cx.test_platform().cursor_style(), expected);
+        }
     }
 
     struct FnView(Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>);

@@ -11,13 +11,15 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, Cursor, CursorStyle, CustomCursor, ForegroundExecutor,
+    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_util::collections::FxHashMap;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
@@ -42,7 +44,10 @@ pub struct WebPlatform {
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<Cow<'static, str>>>,
+    /// CSS values for custom cursors, by the device pixel ratio they were made for. `None` if the
+    /// browser can't show one.
+    custom_cursor_css: RefCell<FxHashMap<(CustomCursor, u64), Option<String>>>,
     gestures: Rc<WebGestures>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
@@ -140,6 +145,26 @@ struct WebPlatformCallbacks {
 }
 
 impl WebPlatform {
+    fn custom_cursor_css(&self, cursor: CustomCursor) -> Cow<'static, str> {
+        let device_pixel_ratio = self.browser_window.device_pixel_ratio();
+        let css = self
+            .custom_cursor_css
+            .borrow_mut()
+            .entry((cursor, device_pixel_ratio.to_bits()))
+            .or_insert_with(|| {
+                create_custom_cursor_css(&self.browser_window, cursor, device_pixel_ratio)
+                    .unwrap_or_else(|error| {
+                        log::error!("Failed to create a custom cursor: {error:?}");
+                        None
+                    })
+            })
+            .clone();
+        css.map_or_else(
+            || Cow::Borrowed(css_cursor_keyword(cursor.fallback())),
+            Cow::Owned,
+        )
+    }
+
     pub fn new(allow_multi_threading: bool) -> Self {
         Self::new_with_backend(allow_multi_threading, WebBackendPreference::Auto)
     }
@@ -178,7 +203,7 @@ impl WebPlatform {
             Rc::new(WebDisplay::new(browser_window.clone()));
 
         let cursor_visible = Rc::new(Cell::new(true));
-        let last_cursor_css = Rc::new(Cell::new("default"));
+        let last_cursor_css = Rc::new(RefCell::new(Cow::Borrowed("default")));
         let cursor_restore_listeners = cursor_restore_listeners(
             &browser_window,
             cursor_visible.clone(),
@@ -202,6 +227,7 @@ impl WebPlatform {
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
             last_cursor_css,
+            custom_cursor_css: RefCell::default(),
             gestures,
             clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
@@ -528,35 +554,15 @@ impl Platform for WebPlatform {
         ))
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
-        let css_cursor = match style {
-            CursorStyle::Arrow => "default",
-            CursorStyle::IBeam => "text",
-            CursorStyle::Crosshair => "crosshair",
-            CursorStyle::ClosedHand => "grabbing",
-            CursorStyle::OpenHand => "grab",
-            CursorStyle::PointingHand => "pointer",
-            CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
-                "ew-resize"
-            }
-            CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => {
-                "ns-resize"
-            }
-            CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
-            CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
-            CursorStyle::ResizeColumn => "col-resize",
-            CursorStyle::ResizeRow => "row-resize",
-            CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
-            CursorStyle::OperationNotAllowed => "not-allowed",
-            CursorStyle::DragLink => "alias",
-            CursorStyle::DragCopy => "copy",
-            CursorStyle::ContextualMenu => "context-menu",
+    fn set_cursor_style(&self, cursor: Cursor) {
+        let css_cursor = match cursor {
+            Cursor::Style(style) => Cow::Borrowed(css_cursor_keyword(style)),
+            Cursor::Custom(cursor) => self.custom_cursor_css(cursor),
         };
-
-        self.last_cursor_css.set(css_cursor);
         if self.cursor_visible.get() {
-            set_body_cursor(&self.browser_window, css_cursor);
+            set_body_cursor(&self.browser_window, &css_cursor);
         }
+        self.last_cursor_css.replace(css_cursor);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -761,7 +767,7 @@ fn log_clipboard_entry_error(type_key: &str, error: &JsValue) {
 fn cursor_restore_listeners(
     browser_window: &web_sys::Window,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<Cow<'static, str>>>,
 ) -> Vec<EventListenerHandle> {
     let mut handles = Vec::new();
     let Some(document) = browser_window.document() else {
@@ -777,7 +783,7 @@ fn cursor_restore_listeners(
             event_name,
             move |_event: JsValue| {
                 if !cursor_visible.replace(true) {
-                    set_body_cursor(&browser_window, last_cursor_css.get());
+                    set_body_cursor(&browser_window, &last_cursor_css.borrow());
                 }
             },
         ));
@@ -808,6 +814,70 @@ fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &a
         "Failed to initialize browser graphics: {error}"
     )));
     body.append_child(&message).ok();
+}
+
+fn css_cursor_keyword(style: CursorStyle) -> &'static str {
+    match style {
+        CursorStyle::Arrow => "default",
+        CursorStyle::IBeam => "text",
+        CursorStyle::Crosshair => "crosshair",
+        CursorStyle::ClosedHand => "grabbing",
+        CursorStyle::OpenHand => "grab",
+        CursorStyle::PointingHand => "pointer",
+        CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
+            "ew-resize"
+        }
+        CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => "ns-resize",
+        CursorStyle::ResizeUpLeftDownRight => "nesw-resize",
+        CursorStyle::ResizeUpRightDownLeft => "nwse-resize",
+        CursorStyle::ResizeColumn => "col-resize",
+        CursorStyle::ResizeRow => "row-resize",
+        CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
+        CursorStyle::OperationNotAllowed => "not-allowed",
+        CursorStyle::DragLink => "alias",
+        CursorStyle::DragCopy => "copy",
+        CursorStyle::ContextualMenu => "context-menu",
+    }
+}
+
+/// Returns a CSS `cursor` value that shows `cursor` at its size in CSS pixels, or `None` if the
+/// browser doesn't accept it.
+fn create_custom_cursor_css(
+    browser_window: &web_sys::Window,
+    cursor: CustomCursor,
+    device_pixel_ratio: f64,
+) -> Result<Option<String>, JsValue> {
+    let (image, _) = cursor.image_at_scale(device_pixel_ratio as f32);
+    let (width, height) = (image.size.width.0 as u32, image.size.height.0 as u32);
+    let canvas: web_sys::HtmlCanvasElement = browser_window
+        .document()
+        .ok_or("no document")?
+        .create_element("canvas")?
+        .dyn_into()?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    let context: web_sys::CanvasRenderingContext2d = canvas
+        .get_context("2d")?
+        .ok_or("no 2d canvas context")?
+        .dyn_into()?;
+    // `ImageData` can't use the shared memory of a multithreaded build, so copy the pixels out.
+    let pixels = js_sys::Uint8ClampedArray::new_with_length(image.rgba.len() as u32);
+    pixels.copy_from(&image.rgba);
+    let image_data = web_sys::ImageData::new_with_js_u8_clamped_array(&pixels, width)?;
+    context.put_image_data(&image_data, 0., 0.)?;
+
+    let hotspot = cursor.spec().hotspot;
+    let css = format!(
+        "image-set(url({}) {device_pixel_ratio}x) {} {}, {}",
+        canvas.to_data_url()?,
+        hotspot.x.as_f32(),
+        hotspot.y.as_f32(),
+        css_cursor_keyword(cursor.fallback()),
+    );
+    // Browsers ignore values they can't parse. Find out on an element that isn't in the page.
+    canvas.style().set_property("cursor", &css)?;
+    let accepted = !canvas.style().get_property_value("cursor")?.is_empty();
+    Ok(accepted.then_some(css))
 }
 
 fn set_body_cursor(browser_window: &web_sys::Window, css_cursor: &str) {

@@ -233,6 +233,10 @@ name = "input"
 path = "examples/input.rs"
 
 [[example]]
+name = "custom_cursor"
+path = "examples/custom_cursor.rs"
+
+[[example]]
 name = "on_window_close_quit"
 path = "examples/on_window_close_quit.rs"
 

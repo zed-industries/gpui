@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot::Receiver};
-use gpui_util::{ResultExt, get_powershell, new_std_command};
+use gpui_util::{ResultExt, collections::FxHashMap, get_powershell, new_std_command};
 use itertools::Itertools;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -50,7 +50,9 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{
+    create_custom_cursor, get_window_long, load_cursor, set_window_long, system_appearance,
+};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -105,7 +107,11 @@ pub(crate) struct WindowsPlatformInner {
 struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     jump_list: RefCell<JumpList>,
-    current_cursor: Cell<(CursorStyle, HCURSOR)>,
+    /// The cursor to show, and the system cursor for its style or fallback.
+    current_cursor: Cell<(Cursor, HCURSOR)>,
+    /// Custom cursors by the DPI they were made for. Like their registrations, they are kept for
+    /// the rest of the process. `None` if Windows couldn't create one.
+    custom_cursors: RefCell<FxHashMap<(CustomCursor, u32), Option<HCURSOR>>>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
     vsync: RefCell<Option<Arc<VsyncWorker>>>,
@@ -132,7 +138,11 @@ impl WindowsPlatformState {
         Ok(Self {
             callbacks,
             jump_list: RefCell::default(),
-            current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
+            current_cursor: Cell::new((
+                CursorStyle::Arrow.into(),
+                load_cursor(CursorStyle::Arrow)?,
+            )),
+            custom_cursors: RefCell::default(),
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
             vsync: RefCell::new(None),
@@ -961,17 +971,21 @@ impl Platform for WindowsPlatform {
         gpui_util::sibling_executable(name)
     }
 
-    fn set_cursor_style(&self, style: CursorStyle) {
+    fn set_cursor_style(&self, cursor: Cursor) {
         let state = &self.inner.state;
-        let (previous_style, previous_handle) = state.current_cursor.get();
-        if style == previous_style {
+        let (previous, previous_handle) = state.current_cursor.get();
+        if cursor == previous {
             return;
         }
-        let Some(handle) = load_cursor(style).log_err() else {
+        let Some(handle) = load_cursor(cursor.system_style()).log_err() else {
             return;
         };
-        state.current_cursor.set((style, handle));
-        if handle == previous_handle || !state.cursor_visible.get() {
+        state.current_cursor.set((cursor, handle));
+        let looks_the_same = match (previous, cursor) {
+            (Cursor::Style(_), Cursor::Style(_)) => handle == previous_handle,
+            (Cursor::Custom(_), _) | (_, Cursor::Custom(_)) => false,
+        };
+        if looks_the_same || !state.cursor_visible.get() {
             return;
         }
         self.request_cursor_refresh();
@@ -1162,9 +1176,31 @@ impl WindowsPlatformInner {
         }))
     }
 
-    pub(crate) fn cursor_handle(&self) -> Option<HCURSOR> {
-        let (_, handle) = self.state.current_cursor.get();
-        self.state.cursor_visible.get().then_some(handle)
+    /// The cursor to show in a window with the given scale factor, or `None` while it's hidden.
+    pub(crate) fn cursor_handle(&self, scale_factor: f32) -> Option<HCURSOR> {
+        if !self.state.cursor_visible.get() {
+            return None;
+        }
+        let (cursor, system_handle) = self.state.current_cursor.get();
+        Some(match cursor {
+            Cursor::Style(_) => system_handle,
+            Cursor::Custom(cursor) => self
+                .custom_cursor_handle(cursor, scale_factor)
+                .unwrap_or(system_handle),
+        })
+    }
+
+    fn custom_cursor_handle(&self, cursor: CustomCursor, scale_factor: f32) -> Option<HCURSOR> {
+        let dpi = (scale_factor * USER_DEFAULT_SCREEN_DPI as f32).round() as u32;
+        *self
+            .state
+            .custom_cursors
+            .borrow_mut()
+            .entry((cursor, dpi))
+            .or_insert_with(|| {
+                let (image, hotspot) = cursor.image_at_scale(scale_factor);
+                create_custom_cursor(&image, hotspot).log_err()
+            })
     }
 
     /// Returns whether the cursor was hidden before this call.
@@ -1193,7 +1229,7 @@ impl WindowsPlatformInner {
         if capture.is_invalid() && !window.is_hovered() {
             return;
         }
-        window.apply_cursor(self.cursor_handle());
+        window.apply_cursor(self);
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {

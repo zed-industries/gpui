@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, Cursor, Empty,
     ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
 };
 use std::{any::Any, mem, sync::Arc};
@@ -18,7 +18,7 @@ pub struct AnyDrag {
     pub cursor_offset: Point<Pixels>,
 
     /// The cursor style to use while dragging
-    pub cursor_style: Option<CursorStyle>,
+    pub cursor_style: Option<Cursor>,
 
     /// Resolves the payload to offer the platform if the drag leaves the window.
     /// Invoked at most once per drag gesture, at promotion time.
@@ -61,7 +61,7 @@ impl App {
     }
 
     /// Gets the cursor style of the currently active drag operation.
-    pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
+    pub fn active_drag_cursor_style(&self) -> Option<Cursor> {
         self.drag.active.as_ref().and_then(|drag| drag.cursor_style)
     }
 
@@ -84,13 +84,13 @@ impl App {
     /// Sets the cursor style for the currently active drag operation.
     pub fn set_active_drag_cursor_style(
         &mut self,
-        cursor_style: CursorStyle,
+        cursor_style: impl Into<Cursor>,
         window: &mut Window,
     ) -> bool {
         let Some(drag) = &mut self.drag.active else {
             return false;
         };
-        drag.cursor_style = Some(cursor_style);
+        drag.cursor_style = Some(cursor_style.into());
         window.refresh();
         true
     }
@@ -116,7 +116,7 @@ impl App {
     pub(crate) fn style_drag_over(
         &mut self,
         style: impl FnOnce(&dyn Any, &mut App),
-    ) -> Option<Option<CursorStyle>> {
+    ) -> Option<Option<Cursor>> {
         self.with_active_drag_hidden(|drag, cx| {
             style(drag.value.as_ref(), cx);
             drag.cursor_style

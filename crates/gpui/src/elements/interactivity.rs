@@ -4147,7 +4147,7 @@ mod tests {
         cx.simulate_mouse_move(position, None, Modifiers::default());
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.cursor_style(window)),
-            Some(crate::CursorStyle::PointingHand)
+            Some(crate::CursorStyle::PointingHand.into())
         );
         cx.simulate_click(position, Modifiers::default());
         assert_eq!(clicks.get(), 1);

@@ -17,7 +17,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, Cursor, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
     PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
@@ -371,7 +371,7 @@ impl Platform for IosPlatform {
         Ok(app_path.join(name))
     }
 
-    fn set_cursor_style(&self, _style: CursorStyle) {
+    fn set_cursor_style(&self, _cursor: Cursor) {
         // iOS doesn't have visible cursors (except for Apple Pencil hover on iPad)
     }
 

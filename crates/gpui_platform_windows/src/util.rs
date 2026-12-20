@@ -8,7 +8,7 @@ use windows::{
     },
     Win32::{
         Foundation::*,
-        Graphics::Dwm::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{
             Com::{COINIT, CoInitializeEx, CoUninitialize},
             SystemInformation::OSVERSIONINFOW,
@@ -116,6 +116,85 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
     };
     // SAFETY: All names are predefined system cursors. Windows owns the shared handle.
     unsafe { LoadCursorW(None, name) }
+}
+
+/// Creates a cursor from the pixels of a [`CustomCursor`]. The caller owns the handle.
+pub(crate) fn create_custom_cursor(
+    image: &CursorImage,
+    hotspot: Point<DevicePixels>,
+) -> windows::core::Result<HCURSOR> {
+    let (width, height) = (image.size.width.0, image.size.height.0);
+    let header = BITMAPV5HEADER {
+        bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: width,
+        // A negative height puts the top row first.
+        bV5Height: -height,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5RedMask: 0x00ff_0000,
+        bV5GreenMask: 0x0000_ff00,
+        bV5BlueMask: 0x0000_00ff,
+        bV5AlphaMask: 0xff00_0000,
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: The header outlives the call and describes a bitmap without a color table.
+    let color = unsafe {
+        windows::core::Owned::new(CreateDIBSection(
+            None,
+            (&raw const header).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )?)
+    };
+    if bits.is_null() {
+        return Err(E_OUTOFMEMORY.into());
+    }
+    // SAFETY: A 32-bit DIB section has `width * 4` bytes per row, and registering the cursor
+    // checked that `rgba` holds exactly `height` such rows. GDI hasn't used the bitmap yet.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), image.rgba.len()) };
+
+    // The mask has one bit per pixel in rows of whole words. A set bit keeps the screen, which
+    // matters when every pixel is transparent: Windows then ignores the alpha channel.
+    let mask_stride = (width as usize).div_ceil(16) * 2;
+    let mut mask = vec![0u8; mask_stride * height as usize];
+    for (index, (target, &[r, g, b, a])) in pixels
+        .as_chunks_mut()
+        .0
+        .iter_mut()
+        .zip(image.rgba.as_chunks().0)
+        .enumerate()
+    {
+        if a == 0 {
+            *target = [0; 4];
+            let (x, y) = (index % width as usize, index / width as usize);
+            mask[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
+        } else {
+            *target = [b, g, r, a];
+        }
+    }
+    // SAFETY: `mask` holds `height` word-aligned rows, and Windows copies it.
+    let mask = unsafe {
+        windows::core::Owned::new(CreateBitmap(
+            width,
+            height,
+            1,
+            1,
+            Some(mask.as_ptr().cast()),
+        ))
+    };
+    let info = ICONINFO {
+        fIcon: false.into(),
+        xHotspot: hotspot.x.0 as u32,
+        yHotspot: hotspot.y.0 as u32,
+        hbmMask: *mask,
+        hbmColor: *color,
+    };
+    // SAFETY: Both bitmaps outlive the call, and Windows copies them.
+    unsafe { CreateIconIndirect(&info) }.map(|icon| HCURSOR(icon.0))
 }
 
 /// Configures dark mode for the built-in title bar.

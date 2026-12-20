@@ -160,170 +160,171 @@ pub(crate) fn cursor_style_methods(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as StyleableMacroInput);
     let visibility = input.method_visibility;
     let output = quote! {
-        /// Set the cursor style when hovering over this element
-        #visibility fn cursor(mut self, cursor: CursorStyle) -> Self {
-            self.style().mouse_cursor = Some(cursor);
+        /// Sets the cursor shown when hovering over this element: a [`CursorStyle`](::gpui::CursorStyle)
+        /// or a [`CustomCursor`](::gpui::CustomCursor).
+        #visibility fn cursor(mut self, cursor: impl Into<::gpui::Cursor>) -> Self {
+            self.style().mouse_cursor = Some(cursor.into());
             self
         }
 
         /// Sets the cursor style when hovering an element to `default`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_default(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::Arrow);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::Arrow.into());
             self
         }
 
         /// Sets the cursor style when hovering an element to `pointer`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_pointer(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::PointingHand);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::PointingHand.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `text`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_text(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::IBeam);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::IBeam.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `move`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_move(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ClosedHand);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ClosedHand.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `not-allowed`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_not_allowed(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::OperationNotAllowed);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::OperationNotAllowed.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `context-menu`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_context_menu(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ContextualMenu);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ContextualMenu.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `crosshair`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_crosshair(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::Crosshair);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::Crosshair.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `vertical-text`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_vertical_text(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::IBeamCursorForVerticalLayout);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::IBeamCursorForVerticalLayout.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `alias`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_alias(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::DragLink);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::DragLink.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `copy`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_copy(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::DragCopy);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::DragCopy.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `no-drop`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_no_drop(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::OperationNotAllowed);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::OperationNotAllowed.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `grab`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_grab(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::OpenHand);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::OpenHand.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `grabbing`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_grabbing(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ClosedHand);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ClosedHand.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `ew-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_ew_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeLeftRight);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeLeftRight.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `ns-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_ns_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpDown);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpDown.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `nesw-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_nesw_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpRightDownLeft);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpRightDownLeft.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `nwse-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_nwse_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpLeftDownRight);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUpLeftDownRight.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `col-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_col_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeColumn);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeColumn.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `row-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_row_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeRow);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeRow.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `n-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_n_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUp);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeUp.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `e-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_e_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeRight);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeRight.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `s-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_s_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeDown);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeDown.into());
             self
         }
 
         /// Sets cursor style when hovering over an element to `w-resize`.
         /// [Docs](https://tailwindcss.com/docs/cursor)
         #visibility fn cursor_w_resize(mut self) -> Self {
-            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeLeft);
+            self.style().mouse_cursor = Some(::gpui::CursorStyle::ResizeLeft.into());
             self
         }
 
