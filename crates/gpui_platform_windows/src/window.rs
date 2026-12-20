@@ -2368,13 +2368,14 @@ fn system_backdrop(
     use WindowBackgroundAppearance::*;
 
     match next {
+        Blurred => Some(DWMSBT_TRANSIENTWINDOW),
         MicaBackdrop => Some(DWMSBT_MAINWINDOW),
         MicaAltBackdrop => Some(DWMSBT_TABBEDWINDOW),
         // The accent policy doesn't clear a system backdrop. Leave DWM's default
-        // alone until the window has used Mica.
-        Opaque | Transparent | Blurred => match previous {
-            MicaBackdrop | MicaAltBackdrop => Some(DWMSBT_NONE),
-            Opaque | Transparent | Blurred => None,
+        // alone until the window has used one.
+        Opaque | Transparent => match previous {
+            MicaBackdrop | MicaAltBackdrop | Blurred => Some(DWMSBT_NONE),
+            Opaque | Transparent => None,
         },
     }
 }
@@ -2405,8 +2406,12 @@ fn apply_background_appearance(
     match next {
         Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
         Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
-        Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
-        MicaBackdrop | MicaAltBackdrop => {}
+        Blurred if build_number < 22621 => {
+            set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4)
+        }
+        Blurred | MicaBackdrop | MicaAltBackdrop => {
+            set_window_composition_attribute(hwnd, build_number, None, 0)
+        }
     }
     Ok(())
 }
@@ -4487,11 +4492,17 @@ mod tests {
     #[test]
     fn test_system_backdrop_transitions() {
         use gpui::WindowBackgroundAppearance::*;
-        use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW};
+        use windows::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+        };
 
-        let ordinary = [Opaque, Transparent, Blurred];
-        let mica = [MicaBackdrop, MicaAltBackdrop];
-        for previous in ordinary.into_iter().chain(mica) {
+        let ordinary = [Opaque, Transparent];
+        let system = [Blurred, MicaBackdrop, MicaAltBackdrop];
+        for previous in ordinary.into_iter().chain(system) {
+            assert_eq!(
+                system_backdrop(previous, Blurred),
+                Some(DWMSBT_TRANSIENTWINDOW)
+            );
             assert_eq!(
                 system_backdrop(previous, MicaBackdrop),
                 Some(DWMSBT_MAINWINDOW)
@@ -4502,7 +4513,7 @@ mod tests {
             );
         }
         for next in ordinary {
-            for previous in mica {
+            for previous in system {
                 assert_eq!(system_backdrop(previous, next), Some(DWMSBT_NONE));
             }
             for previous in ordinary {
