@@ -31,7 +31,6 @@ use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_ini
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_region,
 };
@@ -397,13 +396,10 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
-    axis_source: AxisSource,
     pub(super) mouse_location: Option<Point<Pixels>>,
-    continuous_scroll_delta: Option<Point<Pixels>>,
-    discrete_scroll_delta: Option<Point<f32>>,
+    pending_scroll: PendingScroll,
     vertical_modifier: f32,
     horizontal_modifier: f32,
-    scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -537,6 +533,114 @@ fn file_uri_list(paths: &FileDragPaths) -> String {
             list.push_str("\r\n");
             list
         })
+}
+
+/// Pointer state that `PendingScroll` reads when it handles an axis or frame
+/// event.
+struct PointerScrollContext {
+    position: Option<Point<Pixels>>,
+    modifiers: Modifiers,
+    vertical_modifier: f32,
+    horizontal_modifier: f32,
+}
+
+impl PointerScrollContext {
+    /// Returns the axis to scroll and the sign to apply to its value. Shift
+    /// turns vertical scrolling horizontal.
+    fn resolve_axis(&self, axis: wl_pointer::Axis) -> (wl_pointer::Axis, f32) {
+        let axis = if self.modifiers.shift {
+            wl_pointer::Axis::HorizontalScroll
+        } else {
+            axis
+        };
+        let axis_modifier = match axis {
+            wl_pointer::Axis::VerticalScroll => self.vertical_modifier,
+            wl_pointer::Axis::HorizontalScroll => self.horizontal_modifier,
+            _ => unreachable!(),
+        };
+        (axis, axis_modifier)
+    }
+}
+
+/// Scroll amounts from `wl_pointer` axis events, accumulated until the `frame`
+/// event that ends their group.
+#[derive(Default)]
+struct PendingScroll {
+    continuous: Option<Point<Pixels>>,
+    discrete: Option<Point<f32>>,
+}
+
+impl PendingScroll {
+    /// Handles a `wl_pointer` axis or frame event and returns the scroll event
+    /// to dispatch when a frame ends a group of axis events.
+    ///
+    /// `axis` is recorded for every axis source. Some compositors send it for
+    /// mouse wheels without `axis_discrete` or `axis_value120`, or send it
+    /// before `axis_source`, so it can't be skipped for wheels. Wheel steps
+    /// take precedence over the `axis` values sent alongside them.
+    fn handle_event(
+        &mut self,
+        event: &wl_pointer::Event,
+        context: &PointerScrollContext,
+    ) -> Option<ScrollEvent> {
+        match event {
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                let (axis, axis_modifier) = context.resolve_axis(*axis);
+                let delta = self.continuous.get_or_insert(point(px(0.0), px(0.0)));
+                let amount = px(*value as f32 * 3.0 * axis_modifier);
+                match axis {
+                    wl_pointer::Axis::VerticalScroll => delta.y += amount,
+                    wl_pointer::Axis::HorizontalScroll => delta.x += amount,
+                    _ => unreachable!(),
+                }
+                None
+            }
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } => {
+                self.add_steps(*axis, *discrete as f32, context);
+                None
+            }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => {
+                self.add_steps(*axis, *value120 as f32 / 120.0, context);
+                None
+            }
+            wl_pointer::Event::Frame => {
+                let continuous = self.continuous.take();
+                let discrete = self.discrete.take();
+                let delta = discrete
+                    .map(ScrollDelta::Lines)
+                    .or(continuous.map(ScrollDelta::Pixels))?;
+                Some(ScrollEvent {
+                    position: context.position?,
+                    delta,
+                    modifiers: context.modifiers,
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn add_steps(&mut self, axis: wl_pointer::Axis, steps: f32, context: &PointerScrollContext) {
+        let (axis, axis_modifier) = context.resolve_axis(axis);
+        let delta = self.discrete.get_or_insert(point(0.0, 0.0));
+        let amount = steps * axis_modifier * SCROLL_LINES;
+        match axis {
+            wl_pointer::Axis::VerticalScroll => delta.y += amount,
+            wl_pointer::Axis::HorizontalScroll => delta.x += amount,
+            _ => unreachable!(),
+        }
+    }
 }
 
 struct ClickState {
@@ -1120,11 +1224,8 @@ impl WaylandConnection {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
             mouse_location: None,
-            continuous_scroll_delta: None,
-            discrete_scroll_delta: None,
+            pending_scroll: PendingScroll::default(),
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
@@ -2666,130 +2767,22 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
 
             // Axis Events
-            wl_pointer::Event::AxisSource {
-                axis_source: WEnum::Value(axis_source),
-            } => {
-                state.axis_source = axis_source;
-            }
-            wl_pointer::Event::Axis {
-                axis: WEnum::Value(axis),
-                value,
-                ..
-            } => {
-                // Always record `Axis` into `continuous_scroll_delta`. In `Frame`,
-                // `discrete_scroll_delta` (from `AxisDiscrete` / `AxisValue120`) takes
-                // precedence when present, so compositors that emit `Axis` without
-                // discrete events (or emit `Axis` before `AxisSource`) still scroll.
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
+            wl_pointer::Event::AxisSource { .. }
+            | wl_pointer::Event::Axis { .. }
+            | wl_pointer::Event::AxisDiscrete { .. }
+            | wl_pointer::Event::AxisValue120 { .. }
+            | wl_pointer::Event::Frame => {
+                let context = PointerScrollContext {
+                    position: state.mouse_location,
+                    modifiers: state.modifiers,
+                    vertical_modifier: state.vertical_modifier,
+                    horizontal_modifier: state.horizontal_modifier,
                 };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-                state.scroll_event_received = true;
-                let scroll_delta = state
-                    .continuous_scroll_delta
-                    .get_or_insert(point(px(0.0), px(0.0)));
-                let modifier = 3.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            wl_pointer::Event::AxisDiscrete {
-                axis: WEnum::Value(axis),
-                discrete,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => 1.0,
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += discrete as f32 * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            wl_pointer::Event::AxisValue120 {
-                axis: WEnum::Value(axis),
-                value120,
-            } => {
-                state.scroll_event_received = true;
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                let axis_modifier = match axis {
-                    wl_pointer::Axis::VerticalScroll => state.vertical_modifier,
-                    wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
-                    _ => unreachable!(),
-                };
-
-                let scroll_delta = state.discrete_scroll_delta.get_or_insert(point(0.0, 0.0));
-                let wheel_percent = value120 as f32 / 120.0;
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += wheel_percent * axis_modifier * SCROLL_LINES;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            wl_pointer::Event::Frame => {
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    if let Some(discrete) = discrete
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
-                            source: ScrollSource::Pointer,
-                        });
-                        drop(state);
-                        window.handle_input(input);
-                    } else if let Some(continuous) = continuous
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Pixels(continuous),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
-                            source: ScrollSource::Pointer,
-                        });
-                        drop(state);
-                        window.handle_input(input);
-                    }
+                if let Some(scroll) = state.pending_scroll.handle_event(&event, &context)
+                    && let Some(window) = state.mouse_focused_window.clone()
+                {
+                    drop(state);
+                    window.handle_input(PlatformInput::Scroll(scroll));
                 }
             }
             _ => {}
@@ -3619,5 +3612,148 @@ mod tests {
         std::fs::remove_file(&path).expect("remove keymap file");
         file.write_all(contents).expect("write keymap file");
         OwnedFd::from(file)
+    }
+
+    fn scroll_context(shift: bool) -> PointerScrollContext {
+        PointerScrollContext {
+            position: Some(point(px(5.0), px(7.0))),
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            vertical_modifier: -1.0,
+            horizontal_modifier: -1.0,
+        }
+    }
+
+    /// Feeds `events` through the handler that `wl_pointer` dispatch uses and
+    /// returns the scroll events it emits.
+    fn dispatch_pointer_events(
+        events: impl IntoIterator<Item = wl_pointer::Event>,
+        context: &PointerScrollContext,
+    ) -> Vec<ScrollEvent> {
+        let mut pending = PendingScroll::default();
+        events
+            .into_iter()
+            .filter_map(|event| pending.handle_event(&event, context))
+            .collect()
+    }
+
+    fn wheel_source() -> wl_pointer::Event {
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(wl_pointer::AxisSource::Wheel),
+        }
+    }
+
+    fn axis(axis: wl_pointer::Axis, value: f64) -> wl_pointer::Event {
+        wl_pointer::Event::Axis {
+            time: 0,
+            axis: WEnum::Value(axis),
+            value,
+        }
+    }
+
+    fn value120(axis: wl_pointer::Axis, value120: i32) -> wl_pointer::Event {
+        wl_pointer::Event::AxisValue120 {
+            axis: WEnum::Value(axis),
+            value120,
+        }
+    }
+
+    fn assert_scrolls(events: &[ScrollEvent], expected: ScrollDelta) {
+        let [event] = events else {
+            panic!("expected one scroll event, got {events:?}");
+        };
+        let ScrollEvent {
+            position,
+            delta,
+            modifiers: _,
+            touch_phase,
+            source,
+        } = event;
+        assert_eq!(*position, point(px(5.0), px(7.0)));
+        match (delta, expected) {
+            (ScrollDelta::Pixels(actual), ScrollDelta::Pixels(expected)) => {
+                assert_eq!(*actual, expected)
+            }
+            (ScrollDelta::Lines(actual), ScrollDelta::Lines(expected)) => {
+                assert_eq!(*actual, expected)
+            }
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+        }
+        assert_eq!(*touch_phase, TouchPhase::Moved);
+        assert_eq!(*source, ScrollSource::Pointer);
+    }
+
+    #[test]
+    fn wheel_axis_without_discrete_steps_scrolls_by_pixels() {
+        let events = dispatch_pointer_events(
+            [
+                wheel_source(),
+                axis(wl_pointer::Axis::VerticalScroll, 10.0),
+                wl_pointer::Event::Frame,
+            ],
+            &scroll_context(false),
+        );
+
+        assert_scrolls(&events, ScrollDelta::Pixels(point(px(0.0), px(-30.0))));
+    }
+
+    #[test]
+    fn wheel_axis_before_axis_source_scrolls_by_pixels() {
+        let events = dispatch_pointer_events(
+            [
+                axis(wl_pointer::Axis::VerticalScroll, 10.0),
+                wheel_source(),
+                wl_pointer::Event::Frame,
+            ],
+            &scroll_context(false),
+        );
+
+        assert_scrolls(&events, ScrollDelta::Pixels(point(px(0.0), px(-30.0))));
+    }
+
+    #[test]
+    fn wheel_steps_take_precedence_over_axis_in_the_same_frame() {
+        let events = dispatch_pointer_events(
+            [
+                wheel_source(),
+                axis(wl_pointer::Axis::VerticalScroll, 15.0),
+                value120(wl_pointer::Axis::VerticalScroll, 120),
+                wl_pointer::Event::Frame,
+            ],
+            &scroll_context(false),
+        );
+
+        assert_scrolls(&events, ScrollDelta::Lines(point(0.0, -SCROLL_LINES)));
+    }
+
+    #[test]
+    fn shift_turns_wheel_axis_horizontal() {
+        let events = dispatch_pointer_events(
+            [
+                wheel_source(),
+                axis(wl_pointer::Axis::VerticalScroll, 10.0),
+                wl_pointer::Event::Frame,
+            ],
+            &scroll_context(true),
+        );
+
+        assert_scrolls(&events, ScrollDelta::Pixels(point(px(-30.0), px(0.0))));
+    }
+
+    #[test]
+    fn each_frame_scrolls_only_its_own_axis_events() {
+        let events = dispatch_pointer_events(
+            [
+                wheel_source(),
+                axis(wl_pointer::Axis::VerticalScroll, 10.0),
+                wl_pointer::Event::Frame,
+                wl_pointer::Event::Frame,
+            ],
+            &scroll_context(false),
+        );
+
+        assert_scrolls(&events, ScrollDelta::Pixels(point(px(0.0), px(-30.0))));
     }
 }
