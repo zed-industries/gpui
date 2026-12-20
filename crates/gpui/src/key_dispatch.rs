@@ -82,6 +82,19 @@ pub(crate) struct DispatchTree {
     action_registry: Rc<ActionRegistry>,
 }
 
+pub(crate) struct DispatchTreeCheckpoint {
+    pending_updates: usize,
+    node_stack: usize,
+    view_stack: usize,
+    context_stack: usize,
+    active_node: Option<(
+        DispatchNodeId,
+        Option<EntityId>,
+        Option<FocusId>,
+        Option<KeyContext>,
+    )>,
+}
+
 enum PendingDispatchUpdate {
     Focus(FocusId, DispatchNodeId),
     View(EntityId, DispatchNodeId),
@@ -303,12 +316,30 @@ impl DispatchTree {
         self.pending_updates.clear();
     }
 
-    pub(crate) fn pending_updates_len(&self) -> usize {
-        self.pending_updates.len()
+    pub(crate) fn checkpoint(&self) -> DispatchTreeCheckpoint {
+        DispatchTreeCheckpoint {
+            pending_updates: self.pending_updates.len(),
+            node_stack: self.node_stack.len(),
+            view_stack: self.view_stack.len(),
+            context_stack: self.context_stack.len(),
+            active_node: self.node_stack.last().copied().map(|node_id| {
+                let node = &self.nodes[node_id.0];
+                (node_id, node.view_id, node.focus_id, node.context.clone())
+            }),
+        }
     }
 
-    pub(crate) fn truncate_pending_updates(&mut self, len: usize) {
-        self.pending_updates.truncate(len);
+    pub(crate) fn rollback_checkpoint(&mut self, checkpoint: DispatchTreeCheckpoint) {
+        self.pending_updates.truncate(checkpoint.pending_updates);
+        self.node_stack.truncate(checkpoint.node_stack);
+        self.view_stack.truncate(checkpoint.view_stack);
+        self.context_stack.truncate(checkpoint.context_stack);
+        if let Some((node_id, view_id, focus_id, context)) = checkpoint.active_node {
+            let node = &mut self.nodes[node_id.0];
+            node.view_id = view_id;
+            node.focus_id = focus_id;
+            node.context = context;
+        }
     }
 
     fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
@@ -483,6 +514,10 @@ impl DispatchTree {
                 map.remove(key);
             }
         }
+    }
+
+    pub(crate) fn view_ids(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.view_node_ids.keys().copied()
     }
 
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {

@@ -4,7 +4,6 @@ use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
     TextStyle, Window,
 };
-use gpui_util::collections::FxHashSet;
 use std::ops::Range;
 
 struct ViewRecording {
@@ -12,8 +11,6 @@ struct ViewRecording {
     prepaint_layouts: (u64, Range<LineLayoutIndex>),
     paint_layouts: (u64, Range<LineLayoutIndex>),
     cache_key: ViewCacheKey,
-    /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
-    accessed_entities: FxHashSet<EntityId>,
 }
 
 #[derive(PartialEq)]
@@ -62,13 +59,12 @@ impl Window {
                     && !window.is_a11y_active()
                 {
                     window.reuse_prepaint_record(recording.record);
-                    cx.replay_accessed_entities(&recording.accessed_entities);
                     return None;
                 }
 
                 let layout_start = window.text_system.layout_index();
-                let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
-                    cx.detect_accessed_entities(|cx| {
+                let (record, element) = window.record_prepaint(|window| {
+                    window.record_accessed_entities(Some(entity_id), cx, |window, cx| {
                         let mut element = render(window, cx);
                         element.layout_as_root(
                             Size::<AvailableSpace>::from(bounds.size),
@@ -89,7 +85,6 @@ impl Window {
                     prepaint_layouts,
                     paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
                     cache_key,
-                    accessed_entities,
                 });
                 Some(element)
             })
@@ -122,12 +117,11 @@ impl Window {
                     // output and schedule a correction if replay used a different opacity.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
-                        let accessed_entities = window.record_paint(recording.record, |window| {
-                            let ((), accessed_entities) =
-                                cx.detect_accessed_entities(|cx| element.paint(window, cx));
-                            accessed_entities
+                        window.record_paint(recording.record, |window| {
+                            window.record_accessed_entities(Some(entity_id), cx, |window, cx| {
+                                element.paint(window, cx);
+                            });
                         });
-                        recording.accessed_entities.extend(accessed_entities);
                         recording.paint_layouts = (
                             window.rendered_frame.records.generation(),
                             layout_start..window.text_system.layout_index(),

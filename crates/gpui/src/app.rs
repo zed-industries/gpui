@@ -1081,6 +1081,7 @@ pub struct App {
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    last_drawn_window: Option<WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1184,6 +1185,7 @@ impl App {
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
                 current_window_by_entity: FxHashMap::default(),
+                last_drawn_window: None,
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
@@ -1634,50 +1636,62 @@ impl App {
         )
     }
 
-    pub(crate) fn detect_accessed_entities<R>(
+    #[inline]
+    pub(crate) fn push_access_scope(&mut self, ignored_view: Option<EntityId>) {
+        self.entities.push_access_scope(ignored_view);
+    }
+
+    #[inline]
+    pub(crate) fn pop_access_scope(&mut self, on_entities: impl FnOnce(&[EntityId])) {
+        self.entities.pop_access_scope(on_entities);
+    }
+
+    pub(crate) fn begin_accessed_entities_frame(
         &mut self,
-        callback: impl FnOnce(&mut App) -> R,
-    ) -> (R, FxHashSet<EntityId>) {
-        self.entities.push_access_scope();
-        let result = callback(self);
-        (result, self.entities.pop_access_scope())
-    }
-
-    pub(crate) fn clear_accessed_entities(&mut self) {
-        self.entities.clear_accessed();
-    }
-
-    pub(crate) fn replay_accessed_entities(&mut self, entities: &FxHashSet<EntityId>) {
-        self.entities.extend_accessed(entities.iter().copied());
+    ) -> entity_map::AccessedEntitiesFrameGuard {
+        self.entities.begin_accessed_frame()
     }
 
     pub(crate) fn record_frame_entity_accesses(
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
+        live_views: impl IntoIterator<Item = EntityId>,
+        live_external: impl IntoIterator<Item = EntityId>,
     ) {
-        let entities = self.entities.take_accessed();
+        let mut entities = self.entities.take_accessed();
+        self.entities
+            .extend_live_into(&mut entities, live_views.into_iter().chain(live_external));
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
         for entity in tracked_entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .and_modify(|windows| {
-                    windows.remove(&window_handle.id);
-                });
+            if !entities.contains(entity) {
+                self.window_invalidators_by_entity
+                    .entry(*entity)
+                    .and_modify(|windows| {
+                        windows.remove(&window_handle.id);
+                    });
+            }
         }
+        let same_last_window = self.last_drawn_window == Some(window_handle.id);
+        self.last_drawn_window = Some(window_handle.id);
         for entity in entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .or_default()
-                .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
+            if !tracked_entities.contains(entity) {
+                self.window_invalidators_by_entity
+                    .entry(*entity)
+                    .or_default()
+                    .insert(window_handle.id, invalidator.clone());
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            } else if !same_last_window {
+                self.current_window_by_entity
+                    .insert(*entity, window_handle.id);
+            }
         }
-        tracked_entities.clear();
-        tracked_entities.extend(entities.iter().copied());
+        std::mem::swap(&mut tracked_entities, &mut entities);
         self.tracked_entities
             .insert(window_handle.id, tracked_entities);
+        entities.clear();
         self.entities.restore_accessed(entities);
     }
 
@@ -2528,13 +2542,16 @@ impl App {
                 break;
             }
 
-            for (entity_id, mut entity) in dropped {
+            for (entity_id, entity) in dropped {
                 self.observers.remove(&entity_id);
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
-                for release_callback in self.release_listeners.remove(&entity_id) {
-                    release_callback(entity.as_mut(), self);
+                let release_callbacks = self.release_listeners.remove(&entity_id);
+                if let Some(mut entity) = entity {
+                    for release_callback in release_callbacks {
+                        release_callback(entity.as_mut(), self);
+                    }
                 }
             }
         }
@@ -2614,7 +2631,14 @@ impl App {
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
         if let Some(id) = window {
-            self.current_window_by_entity.insert(entity.entity_id(), id);
+            let entity_id = entity.entity_id();
+            let has_drawn = self
+                .window_invalidators_by_entity
+                .get(&entity_id)
+                .is_some_and(|windows| !windows.is_empty());
+            if !has_drawn {
+                self.current_window_by_entity.insert(entity_id, id);
+            }
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {
@@ -3467,6 +3491,7 @@ impl App {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.last_drawn_window = None;
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
                             if let Some(windows) =
