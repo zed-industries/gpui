@@ -24,14 +24,35 @@
 //!   assert!(true)
 //! }
 //! ```
-use crate::{Entity, Subscription, TestAppContext, TestDispatcher, calculate_seeds};
+mod entity;
+mod executor;
+
+pub use entity::TestEntityExt;
+pub use executor::TestBackgroundExecutorExt;
+#[cfg(not(target_family = "wasm"))]
+pub use executor::TestForegroundExecutorExt;
+
+use crate::{Entity, Subscription, TestAppContext, calculate_seeds};
 use futures::StreamExt as _;
+use gpui_scheduler::{TestScheduler, TestSchedulerConfig};
 use proptest::prelude::{Just, Strategy, any};
 use std::{
     env,
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
+    sync::Arc,
 };
+
+pub(crate) fn default_seed() -> u64 {
+    env::var("SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn new_scheduler(seed: u64) -> Arc<TestScheduler> {
+    Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(seed)))
+}
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed
 /// given to the scheduler. Doesn't shrink, since all scheduler seeds are
@@ -56,11 +77,7 @@ pub fn seed_strategy() -> impl Strategy<Value = u64> {
 pub fn apply_seed_to_proptest_config(
     mut config: proptest::test_runner::Config,
 ) -> proptest::test_runner::Config {
-    let seed = env::var("SEED")
-        .ok()
-        .and_then(|val| val.parse::<u64>().ok())
-        .unwrap_or(0);
-    config.rng_seed = proptest::test_runner::RngSeed::Fixed(seed);
+    config.rng_seed = proptest::test_runner::RngSeed::Fixed(default_seed());
     config
 }
 
@@ -79,13 +96,12 @@ fn init_logger() {
 /// proptest.
 pub fn run_test_once<R>(
     seed: u64,
-    test_fn: Box<dyn UnwindSafe + FnOnce(TestDispatcher) -> R>,
+    test_fn: Box<dyn UnwindSafe + FnOnce(Arc<TestScheduler>) -> R>,
 ) -> R {
     init_logger();
     let result = panic::catch_unwind(|| {
-        let dispatcher = TestDispatcher::new(seed);
-        let scheduler = dispatcher.scheduler().clone();
-        let res = test_fn(dispatcher);
+        let scheduler = new_scheduler(seed);
+        let res = test_fn(scheduler.clone());
         scheduler.end_test();
         res
     });
@@ -103,7 +119,7 @@ pub fn run_test(
     num_iterations: usize,
     explicit_seeds: &[u64],
     max_retries: usize,
-    test_fn: &mut (dyn RefUnwindSafe + Fn(TestDispatcher, u64)),
+    test_fn: &mut (dyn RefUnwindSafe + Fn(Arc<TestScheduler>, u64)),
     on_fail_fn: Option<fn()>,
 ) {
     init_logger();
@@ -116,9 +132,8 @@ pub fn run_test(
                 eprintln!("seed = {seed}");
             }
             let result = panic::catch_unwind(|| {
-                let dispatcher = TestDispatcher::new(seed);
-                let scheduler = dispatcher.scheduler().clone();
-                test_fn(dispatcher, seed);
+                let scheduler = new_scheduler(seed);
+                test_fn(scheduler.clone(), seed);
                 scheduler.end_test();
             });
 
@@ -149,10 +164,19 @@ pub fn run_test(
     }
 }
 
-/// A test struct for converting an observation callback into a stream.
+/// A test stream that unsubscribes from its source when dropped.
 pub struct Observation<T> {
     rx: Pin<Box<async_channel::Receiver<T>>>,
     _subscription: Subscription,
+}
+
+impl<T> Observation<T> {
+    pub(crate) fn new(rx: async_channel::Receiver<T>, subscription: Subscription) -> Self {
+        Self {
+            rx: Box::pin(rx),
+            _subscription: subscription,
+        }
+    }
 }
 
 impl<T: 'static> futures::Stream for Observation<T> {
@@ -166,15 +190,19 @@ impl<T: 'static> futures::Stream for Observation<T> {
     }
 }
 
-/// observe returns a stream of the change events from the given `Entity`
+impl<T: 'static> futures::stream::FusedStream for Observation<T> {
+    fn is_terminated(&self) -> bool {
+        self.rx.is_terminated()
+    }
+}
+
+/// Observes entity notifications until the entity is released or the stream is dropped.
 pub fn observe<T: 'static>(entity: &Entity<T>, cx: &mut TestAppContext) -> Observation<()> {
     let (tx, rx) = async_channel::unbounded();
-    let _subscription = cx.update(|cx| {
+    let subscription = cx.update(|cx| {
         cx.observe(entity, move |_, _| {
-            let _ = gpui::block_on(tx.send(()));
+            let _ = tx.try_send(());
         })
     });
-    let rx = Box::pin(rx);
-
-    Observation { rx, _subscription }
+    Observation::new(rx, subscription)
 }

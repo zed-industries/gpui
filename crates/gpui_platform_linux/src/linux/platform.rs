@@ -1792,7 +1792,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext};
+        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
         use std::{
             sync::{
                 Arc,

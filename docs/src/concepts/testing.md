@@ -34,10 +34,33 @@ and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
-Use `VisualTestContext` to test window behavior or rendered elements. Call
-`VisualTestContext::from_window(window.into(), cx)` with the window opened
-in the test. The visual context's `update` method gives you both `&mut Window`
-and `&mut App`.
+In a plain `#[test]`, create a context with `TestAppContext::single()`. Use
+`TestAppContext::builder()` if you need to supply a seed, assets, a text system
+or a renderer factory. For screenshots, use `cx.open_headless_window(...)` and
+`cx.capture_screenshot(...)` with a renderer configured.
+
+`#[gpui::test]` shuts down the apps it supplies when the test returns. If you
+create an app yourself, including with `cx.new_app()`, dropping the context
+doesn't run quit observers. To test shutdown, call `cx.quit()` and then
+`cx.run_until_parked()` outside any app read or update. Keep the context alive
+until the scheduler processes the request.
+
+Use `VisualTestContext` to test window behavior or rendered elements.
+`cx.add_empty_window()` returns an owned visual context, and
+`cx.add_window_view(...)` returns the root entity and an owned visual context.
+Bind the visual context as `mut` for window updates and simulated input, and
+pass `&mut cx` to helpers that need to update the context.
+
+When you need a typed `WindowHandle`, open the window with `cx.add_window(...)`
+and use `VisualTestContext::from_window(window.into(), cx)` for input simulation.
+Use the typed handle to access the root view. The visual context's `update`
+method gives you both `&mut Window` and `&mut App`.
+
+Use `cx.platform()` to inspect or control the simulated operating system. For
+example, `cx.platform().simulate_prompt_answer("Save")` answers a prompt.
+On a `VisualTestContext`, use `cx.platform_window()` to access its simulated
+window. If the window might already be closed, use the fallible lookup
+`cx.platform().window(window.into())` instead.
 
 ## Simulate input {#simulate-input}
 
@@ -55,7 +78,13 @@ in the element tree without relying on a key binding or pointer coordinates.
 - Use `simulate_input` to type text into the focused element.
 
 These helpers simulate input inside GPUI. They don't exercise native input or
-screen-reader integration.
+screen-reader integration. Dispatching input to a closed test window or
+passing an invalid keystroke panics at the helper's call site.
+
+Use `cx.simulate_mouse_move` on `VisualTestContext` to deliver pending layout
+changes before hit testing and restore a cursor hidden while typing. Inside a
+window update, `window.dispatch_mouse_move(position, cx)` runs the handlers
+directly without delivering frames or changing platform cursor visibility.
 
 ## Run queued work {#run-queued-work}
 
@@ -73,7 +102,8 @@ scheduler can't drive, such as real network I/O. Prefer replacing external
 systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
 task's creation site.
 
-For a test that intentionally waits on work GPUI doesn't control, call
+Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for test
+executor methods. For a test that waits on work GPUI doesn't control, call
 `cx.executor().allow_parking()`. In `test_allow_parking`, this lets the test
 wait for a value sent from an OS thread.
 
@@ -85,9 +115,28 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-> **Note:** `VisualTestContext::run_until_parked()` can advance to the next GPUI
-> timer after runnable work is exhausted. Use `TestAppContext` to separate
-> running ready work from advancing time when checking a timer boundary.
+## Drive simulated frames {#drive-simulated-frames}
+
+On `TestAppContext` and `VisualTestContext`, `cx.run_until_parked()` drains ready
+tasks without delivering frames. To inspect layout, call `cx.run_frame()` between
+updates. It delivers one tick to each scheduled window in the app. It does not
+drain tasks or advance virtual time.
+
+Use `cx.run_until_parked_with_frame()` to drain ready tasks, deliver one display
+tick, then drain tasks started by the tick. Follow-up frames wait for another
+tick. Use the separate operations to inspect intermediate states, such as a
+loading indicator before a task completes.
+
+To tick just the selected window, use
+`visual.platform_window().simulate_scheduled_frame()`. Scheduled ticks bypass
+the inactive window limit so consecutive frames can run at the same virtual
+time. To exercise ordinary pacing, use
+`visual.platform_window().simulate_frame_request(Default::default())`.
+
+Simulated pointer input delivers a pending tick before hit testing. Action
+and keyboard helpers redraw a dirty window to use the current handlers
+without delivering a display tick. To dispatch an action against the last
+rendered tree instead, use `window.dispatch_action(...)` in a window update.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 
