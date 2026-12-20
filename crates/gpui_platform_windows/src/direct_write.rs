@@ -112,6 +112,7 @@ struct DirectWriteState {
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
+    text_formats: FxHashMap<(FontId, u32, bool), IDWriteTextFormat1>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
@@ -169,6 +170,7 @@ impl DirectWriteTextSystem {
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
+                text_formats: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
@@ -784,29 +786,40 @@ impl DirectWriteState {
                 let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
                 let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
-                if let Some(tab_interval) = tab_interval {
-                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
-                }
-                // DirectWrite lays every paragraph out left to right unless told otherwise.
-                if right_to_left {
-                    format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
-                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                }
+                let format_key = (
+                    first_run.font_id,
+                    font_size.as_f32().to_bits(),
+                    right_to_left,
+                );
+                let format = if let Some(format) = self.text_formats.get(&format_key) {
+                    format.clone()
+                } else {
+                    let format: IDWriteTextFormat1 = components
+                        .factory
+                        .CreateTextFormat(
+                            &font_info.font_family_h,
+                            collection,
+                            font_info.font_face.GetWeight(),
+                            font_info.font_face.GetStyle(),
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size.as_f32(),
+                            &components.locale,
+                        )?
+                        .cast()?;
+                    if let Some(ref fallbacks) = font_info.fallbacks {
+                        format.SetFontFallback(fallbacks)?;
+                    }
+                    if let Some(tab_interval) = tab_interval {
+                        format.SetIncrementalTabStop(tab_interval.as_f32())?;
+                    }
+                    // DirectWrite lays every paragraph out left to right unless told otherwise.
+                    if right_to_left {
+                        format.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    }
+                    self.text_formats.insert(format_key, format.clone());
+                    format
+                };
 
                 // A right-to-left paragraph starts at the layout's right edge, so an infinite
                 // width would put it at infinity. It doesn't wrap, so start with no width and set
@@ -2628,6 +2641,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn text_formats_are_cached_by_font_size_and_direction() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let runs = [FontRun { font_id, len: 5 }];
+
+        fonts.layout_line("hello", px(16.0), &runs);
+        assert_eq!(fonts.state.read().text_formats.len(), 1);
+        fonts.layout_line("world", px(16.0), &runs);
+        assert_eq!(fonts.state.read().text_formats.len(), 1);
+        fonts.layout_line("hello", px(24.0), &runs);
+        assert_eq!(fonts.state.read().text_formats.len(), 2);
+
         Ok(())
     }
 
