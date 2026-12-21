@@ -116,6 +116,9 @@ pub(super) struct WaylandWindowState {
     viewport: Option<wp_viewport::WpViewport>,
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
+    /// The output for `WindowOptions::display_id`, which fullscreen request ask for.
+    /// CLeared once the window gets there or moves to another output.
+    pending_output: Option<wl_output::WlOutput>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
@@ -618,6 +621,7 @@ impl WaylandWindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
+        pending_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<Self> {
         let mut bounds = options.window_bounds.get_bounds();
         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
@@ -675,6 +679,7 @@ impl WaylandWindowState {
             globals,
             outputs: FxHashMap::default(),
             display: None,
+            pending_output,
             renderer: Some(renderer),
             bounds,
             scale: 1.0,
@@ -707,6 +712,13 @@ impl WaylandWindowState {
     pub(super) fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+    }
+
+    /// The output to name fullscreen request, or `None` to let the compositor pick.
+    fn fullscreen_output(&self) -> Option<&wl_output::WlOutput> {
+        self.pending_output
+            .as_ref()
+            .filter(|output| output.is_alive())
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -874,7 +886,7 @@ impl WaylandWindow {
             &params,
             parent.clone(),
             popup_grab,
-            target_output,
+            target_output.clone(),
         )?;
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
@@ -900,6 +912,7 @@ impl WaylandWindow {
                 compositor_gpu,
                 params,
                 parent,
+                target_output,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
@@ -1397,6 +1410,22 @@ impl WaylandWindowStatePtr {
         match event {
             wl_surface::Event::Enter { output } => {
                 let id = output.id();
+                let arrived = state.pending_output.as_ref() == Some(&output);
+                // A hidden window enters same output again when it's shown.
+                let moved = state
+                    .display
+                    .as_ref()
+                    .is_some_and(|(display_id, _)| *display_id != id);
+                if arrived || moved {
+                    state.pending_output = None;
+                } else if state.display.is_none()
+                    && state.fullscreen
+                    && let Some(toplevel) = state.surface_state.toplevel()
+                    && let Some(output) = state.fullscreen_output()
+                {
+                    // Mutter ignores output of fullscreen request made before window is shown.
+                    toplevel.set_fullscreen(Some(output));
+                }
 
                 let Some(output) = outputs.get(&id) else {
                     return;
@@ -1980,7 +2009,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             if !state.fullscreen {
-                toplevel.set_fullscreen(None);
+                toplevel.set_fullscreen(state.fullscreen_output());
             } else {
                 toplevel.unset_fullscreen();
             }

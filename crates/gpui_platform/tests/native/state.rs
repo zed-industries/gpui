@@ -65,6 +65,171 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
     }
 }
 
+/// `WindowOptions::display_id` on Wayland, where only a fullscreen request can name an output.
+/// The cases use every display as the requested one, so at least one isn't Sway's own choice.
+mod requested_display {
+    use super::{
+        AsyncApp, Bounds, Completion, EmptyView, Pixels, WindowBounds, WindowHandle, change_bounds,
+        test,
+    };
+    use crate::{
+        desktop::window_options,
+        transition::{open_with_options, wait_for_wayland_presentation},
+    };
+    use futures::channel::oneshot;
+    use gpui::{App, DisplayId, Window, WindowOptions};
+
+    const SKIPPED: &str = "Only the Wayland test desktop have several displays";
+
+    fn displays(cx: &mut AsyncApp) -> Vec<DisplayId> {
+        let displays: Vec<_> =
+            cx.update(|cx| cx.displays().iter().map(|display| display.id()).collect());
+        assert!(displays.len() > 1, "expected several displays");
+        displays
+    }
+
+    fn current_display(window: &Window, cx: &App) -> Option<DisplayId> {
+        window.display(cx).map(|display| display.id())
+    }
+
+    async fn open_on(
+        display_id: DisplayId,
+        bounds: fn(Bounds<Pixels>) -> WindowBounds,
+        cx: &mut AsyncApp,
+    ) -> WindowHandle<EmptyView> {
+        let options = window_options();
+        open_with_options(
+            WindowOptions {
+                window_bounds: options
+                    .window_bounds
+                    .map(|window_bounds| bounds(window_bounds.get_bounds())),
+                display_id: Some(display_id),
+                ..options
+            },
+            cx,
+        )
+        .await
+    }
+
+    async fn toggle_fullscreen(
+        handle: WindowHandle<EmptyView>,
+        cx: &mut AsyncApp,
+    ) -> Option<DisplayId> {
+        let entering = !handle
+            .update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap();
+        change_bounds(
+            handle,
+            |window| window.toggle_fullscreen(),
+            move |window| (window.is_fullscreen() == entering).then_some(()),
+            cx,
+        )
+        .await;
+        wait_for_wayland_presentation(handle, cx).await;
+        handle
+            .update(cx, |_, window, cx| current_display(window, cx))
+            .unwrap()
+    }
+
+    /// Asks Sway to move the window, as a user would.
+    async fn move_to_next_display(
+        handle: WindowHandle<EmptyView>,
+        cx: &mut AsyncApp,
+    ) -> Option<DisplayId> {
+        let (send, moved) = oneshot::channel();
+        let _subscription = handle
+            .update(cx, |_, window, cx| {
+                let before = current_display(window, cx);
+                let mut send = Some(send);
+                cx.observe_window_display(window, move |_, window, cx| {
+                    let display = current_display(window, cx);
+                    if display != before
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(display);
+                    }
+                })
+            })
+            .unwrap();
+        let output = async_process::Command::new("swaymsg")
+            .arg(r#"[app_id="^gpui-native-test$"] move container to output right"#)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        moved.await.unwrap()
+    }
+
+    #[test(window_manager)]
+    async fn applies_to_a_window_opened_fullscreen(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() != "Wayland") {
+            return Completion::ignored_with(SKIPPED);
+        }
+        for requested in displays(cx) {
+            let handle = open_on(requested, WindowBounds::Fullscreen, cx).await;
+            let sample = |cx: &mut AsyncApp| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        (window.is_fullscreen(), current_display(window, cx))
+                    })
+                    .unwrap()
+            };
+            // Mutter shows the window on its own choice of display for a few frames.
+            for _ in 0..10 {
+                if sample(cx).1 == Some(requested) {
+                    break;
+                }
+                wait_for_wayland_presentation(handle, cx).await;
+            }
+            assert_eq!(sample(cx), (true, Some(requested)));
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        Completion::Completed
+    }
+
+    #[test(window_manager)]
+    async fn applies_when_an_open_window_enters_fullscreen(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() != "Wayland") {
+            return Completion::ignored_with(SKIPPED);
+        }
+        for requested in displays(cx) {
+            let handle = open_on(requested, WindowBounds::Windowed, cx).await;
+            assert_eq!(toggle_fullscreen(handle, cx).await, Some(requested));
+            // The compositor picks where the window goes when it leaves fullscreen.
+            // KWin moves it back to its first display.
+            let windowed = toggle_fullscreen(handle, cx).await;
+            assert_eq!(toggle_fullscreen(handle, cx).await, windowed);
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        Completion::Completed
+    }
+
+    #[test(window_manager)]
+    async fn does_not_pull_back_a_moved_window(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() != "Wayland") {
+            return Completion::ignored_with(SKIPPED);
+        }
+        for requested in displays(cx) {
+            let handle = open_on(requested, WindowBounds::Windowed, cx).await;
+            // With three displays, one case stops at a display that isn't the first one
+            // or the requested one.
+            for _ in 0..2 {
+                let moved_to = move_to_next_display(handle, cx).await;
+                assert_eq!(toggle_fullscreen(handle, cx).await, moved_to);
+                assert_eq!(toggle_fullscreen(handle, cx).await, moved_to);
+            }
+            handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+        Completion::Completed
+    }
+}
+
 async fn maximize(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> Bounds<Pixels> {
     let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
     let (frame, saved) = change_bounds(
