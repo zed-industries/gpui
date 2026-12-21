@@ -3005,6 +3005,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn initial_instance_buffer_reserves_one_mib() -> anyhow::Result<()> {
+        let renderer = WgpuHeadlessRenderer::new()?;
+        if let InstanceData::Storage(buffer) = &renderer.core.resources.instance_data {
+            assert_eq!(buffer.size(), 1024 * 1024);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let target_texture = |renderer: &WgpuHeadlessRenderer| {
