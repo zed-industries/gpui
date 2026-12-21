@@ -91,6 +91,78 @@ const MAX_XIM_PROTOCOL_ERROR_RECONNECTS: u8 = 3;
 /// hasn't completed. Approximately 1-2 seconds of typical event flow.
 const MAX_XIM_RECONNECT_EVENTS: u16 = 100;
 
+/// Tracks XIM reconnect attempts within a single keyboard focus session.
+#[derive(Default)]
+struct XimReconnectState {
+    /// Whether a focus-triggered reconnect was already attempted in this focus session.
+    attempted_for_focus: bool,
+    /// Protocol-error reconnect attempts in this focus session, including retries triggered
+    /// when a handshake does not complete.
+    protocol_error_reconnect_count: u8,
+    /// Events processed since the last protocol-error reconnect opened a connection while its
+    /// handshake is pending.
+    protocol_error_reconnect_event_count: u16,
+    /// Whether the pending handshake belongs to a protocol-error reconnect. Focus-opened
+    /// connections are preserved rather than retried when their handshake stalls.
+    pending_protocol_error_handshake: bool,
+}
+
+impl XimReconnectState {
+    /// Starts a protocol-error reconnect attempt, returning its 1-based attempt number.
+    /// Returns `None` once the per-focus-session limit is reached.
+    fn begin_protocol_error_reconnect(&mut self) -> Option<u8> {
+        self.pending_protocol_error_handshake = false;
+        self.protocol_error_reconnect_event_count = 0;
+        if self.protocol_error_reconnect_count >= MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
+            return None;
+        }
+        self.protocol_error_reconnect_count += 1;
+        Some(self.protocol_error_reconnect_count)
+    }
+
+    /// Marks the handshake for the connection opened by `reconnect_xim_after_protocol_error`
+    /// as pending.
+    fn protocol_error_handshake_started(&mut self) {
+        self.pending_protocol_error_handshake = true;
+    }
+
+    /// Starts the one reconnect allowed on window focus per focus session.
+    fn begin_focus_reconnect(&mut self) -> bool {
+        if self.attempted_for_focus {
+            return false;
+        }
+        self.attempted_for_focus = true;
+        self.protocol_error_reconnect_event_count = 0;
+        self.pending_protocol_error_handshake = false;
+        true
+    }
+
+    fn focus_reconnect_attempted(&self) -> bool {
+        self.attempted_for_focus
+    }
+
+    /// Accounts for an event handled while a protocol-error reconnect handshake is pending.
+    /// Returns `true` when the handshake has not completed within `MAX_XIM_RECONNECT_EVENTS`.
+    fn record_pending_handshake_event(&mut self) -> bool {
+        if !self.pending_protocol_error_handshake {
+            return false;
+        }
+        self.protocol_error_reconnect_event_count += 1;
+        self.protocol_error_reconnect_event_count >= MAX_XIM_RECONNECT_EVENTS
+    }
+
+    /// Restores the full reconnect budget once the handshake completes.
+    fn handshake_completed(&mut self) {
+        self.protocol_error_reconnect_count = 0;
+        self.protocol_error_reconnect_event_count = 0;
+        self.pending_protocol_error_handshake = false;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
@@ -241,15 +313,8 @@ pub(crate) struct X11ClientState {
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
-    /// Whether we already tried to reconnect XIM during the current keyboard focus session.
-    /// Reset on FocusOut so each refocus gets a single reconnect attempt.
-    xim_reconnect_attempted_for_focus: bool,
-    /// Protocol-error reconnect attempts in the current focus session. Reset on FocusOut and
-    /// after a successful reconnect.
-    xim_protocol_error_reconnect_count: u8,
-    /// Events processed since the last protocol-error reconnect while handshake is still pending.
-    /// When this exceeds MAX_XIM_RECONNECT_EVENTS, trigger another reconnect attempt.
-    xim_protocol_error_reconnect_event_count: u16,
+    /// XIM reconnect bookkeeping for the current keyboard focus session.
+    xim_reconnect: XimReconnectState,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
@@ -582,9 +647,7 @@ impl X11Connection {
                 pre_edit_text: None,
                 pre_key_char_down: None,
                 composing: false,
-                xim_reconnect_attempted_for_focus: false,
-                xim_protocol_error_reconnect_count: 0,
-                xim_protocol_error_reconnect_event_count: 0,
+                xim_reconnect: XimReconnectState::default(),
 
                 cursor_handle,
                 cursor_styles: FxHashMap::default(),
@@ -833,28 +896,25 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
 
-                if state.xim_protocol_error_reconnect_count > 0 {
-                    if let Some(handler) = state.xim_handler.as_ref() {
-                        if !handler.connected {
-                            state.xim_protocol_error_reconnect_event_count += 1;
-                            if state.xim_protocol_error_reconnect_event_count
-                                >= MAX_XIM_RECONNECT_EVENTS
-                            {
-                                drop(state);
-                                log::warn!(
-                                    "XIM handshake did not complete after {MAX_XIM_RECONNECT_EVENTS} events, retrying reconnect"
-                                );
-                                if !self.reconnect_xim_after_protocol_error() {
-                                    log::warn!(
-                                        "IME input unavailable: XIM handshake retry failed; refocus the window or restart Zed to retry"
-                                    );
-                                }
-                                continue;
-                            }
-                        } else {
-                            state.xim_protocol_error_reconnect_event_count = 0;
+                let handshake_pending = state
+                    .xim_handler
+                    .as_ref()
+                    .is_some_and(|handler| !handler.connected);
+                if handshake_pending {
+                    if state.xim_reconnect.record_pending_handshake_event() {
+                        drop(state);
+                        log::warn!(
+                            "XIM handshake did not complete after {MAX_XIM_RECONNECT_EVENTS} events, retrying reconnect"
+                        );
+                        if !self.reconnect_xim_after_protocol_error() {
+                            log::warn!(
+                                "IME input unavailable: XIM handshake retry failed; refocus the window or restart Zed to retry"
+                            );
                         }
+                        continue;
                     }
+                } else if state.xim_handler.is_some() {
+                    state.xim_reconnect.handshake_completed();
                 }
                 drop(state);
 
@@ -912,16 +972,13 @@ impl X11Client {
     /// Returns false when the per-focus-session attempt limit is reached.
     fn reconnect_xim_after_protocol_error(&self) -> bool {
         let mut state = self.0.borrow_mut();
-        if state.xim_protocol_error_reconnect_count >= MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
+        let Some(attempt) = state.xim_reconnect.begin_protocol_error_reconnect() else {
             log::warn!(
                 "Giving up on XIM reconnect after {MAX_XIM_PROTOCOL_ERROR_RECONNECTS} protocol errors this focus session; refocus the window to retry"
             );
             state.discard_xim();
             return false;
-        }
-
-        state.xim_protocol_error_reconnect_count += 1;
-        let attempt = state.xim_protocol_error_reconnect_count;
+        };
         log::warn!(
             "Attempting XIM reconnect after protocol error ({attempt}/{MAX_XIM_PROTOCOL_ERROR_RECONNECTS})"
         );
@@ -931,27 +988,25 @@ impl X11Client {
             return false;
         }
 
+        state.xim_reconnect.protocol_error_handshake_started();
         log::warn!("XIM reconnect initiated, async handshake pending");
-        state.xim_protocol_error_reconnect_count = 0;
-        state.xim_protocol_error_reconnect_event_count = 0;
         true
     }
 
     /// Ensures an XIM connection exists when a window gains keyboard focus.
-    /// At most one reconnect is attempted per focus session (until FocusOut).
+    /// At most one focus-triggered reconnect is attempted per focus session (until FocusOut).
     fn ensure_xim_connection_on_focus(&self) -> bool {
         let mut state = self.0.borrow_mut();
         if state.has_xim() {
             return true;
         }
-        if state.xim_reconnect_attempted_for_focus {
+        if !state.xim_reconnect.begin_focus_reconnect() {
             log::warn!(
                 "IME unavailable: XIM not connected and reconnect already attempted for this focus session"
             );
             return false;
         }
 
-        state.xim_reconnect_attempted_for_focus = true;
         log::warn!("Attempting XIM reconnect on window focus");
 
         if !state.open_xim_connection() {
@@ -959,20 +1014,23 @@ impl X11Client {
             return false;
         }
 
-        log::warn!("XIM connection re-established");
+        log::warn!("XIM reconnect initiated, async handshake pending");
         true
     }
 
     pub(crate) fn enable_ime(&self) {
-        if !self.ensure_xim_connection_on_focus() {
+        let mut state = self.0.borrow_mut();
+        if !state.has_xim() {
+            drop(state);
+            self.ensure_xim_connection_on_focus();
             return;
         }
 
-        let mut state = self.0.borrow_mut();
         let Some((mut ximc, xim_handler)) = state.take_xim() else {
             return;
         };
         let keyboard_focused_window = state.keyboard_focused_window;
+        let focus_reconnect_attempted = state.xim_reconnect.focus_reconnect_attempted();
         drop(state);
         log::trace!(
             "enable_ime: im_id={}, ic_id={}, connected={}, handler_window={}",
@@ -983,10 +1041,17 @@ impl X11Client {
         );
 
         if !xim_handler.connected {
-            // The async handshake hasn't completed. If the XIM server never
-            // responded (e.g. fcitx restarted), this connection is dead and
-            // will never become connected. Discard it so the next FocusIn can
-            // attempt a fresh reconnect, rather than staying stuck forever.
+            if focus_reconnect_attempted {
+                // The handshake for the connection opened by this focus session is still
+                // pending; later events can complete it.
+                let mut state = self.0.borrow_mut();
+                state.restore_xim(ximc, xim_handler);
+                return;
+            }
+
+            // A connection that predates this focus session (e.g. fcitx restarted
+            // before we saw a disconnect) is dead. Discard it and make this session's
+            // focus reconnect attempt, rather than staying stuck forever.
             drop(ximc);
             drop(xim_handler);
             let mut state = self.0.borrow_mut();
@@ -2165,9 +2230,7 @@ impl X11ClientState {
     }
 
     fn reset_xim_reconnect_state(&mut self) {
-        self.xim_reconnect_attempted_for_focus = false;
-        self.xim_protocol_error_reconnect_count = 0;
-        self.xim_protocol_error_reconnect_event_count = 0;
+        self.xim_reconnect.reset();
     }
 
     /// Opens a new XIM connection to the input method server (e.g. Fcitx).
@@ -3144,6 +3207,91 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xim_protocol_error_reconnect_budget_counts_handshake_retries() {
+        let mut reconnect = XimReconnectState::default();
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(1));
+        reconnect.protocol_error_handshake_started();
+
+        for attempt in 2..=MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
+            for _ in 1..MAX_XIM_RECONNECT_EVENTS {
+                assert!(!reconnect.record_pending_handshake_event());
+            }
+            assert!(reconnect.record_pending_handshake_event());
+            assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(attempt));
+            reconnect.protocol_error_handshake_started();
+        }
+
+        for _ in 1..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+        assert!(reconnect.record_pending_handshake_event());
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), None);
+        for _ in 0..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+    }
+
+    #[test]
+    fn xim_completed_handshake_restores_protocol_error_reconnect_budget() {
+        let mut reconnect = XimReconnectState::default();
+        for _ in 0..MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
+            assert!(reconnect.begin_protocol_error_reconnect().is_some());
+            reconnect.protocol_error_handshake_started();
+            reconnect.handshake_completed();
+        }
+        for _ in 0..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(1));
+    }
+
+    #[test]
+    fn xim_focus_reconnect_is_attempted_once_per_focus_session() {
+        let mut reconnect = XimReconnectState::default();
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(1));
+        reconnect.protocol_error_handshake_started();
+        for _ in 1..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+        assert!(reconnect.record_pending_handshake_event());
+
+        assert!(reconnect.begin_focus_reconnect());
+        assert!(reconnect.focus_reconnect_attempted());
+        for _ in 0..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+        assert!(!reconnect.begin_focus_reconnect());
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(2));
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(3));
+
+        reconnect.reset();
+
+        assert!(!reconnect.focus_reconnect_attempted());
+        assert!(reconnect.begin_focus_reconnect());
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(1));
+    }
+
+    #[test]
+    fn xim_focus_reconnect_does_not_inherit_exhausted_protocol_budget() {
+        let mut reconnect = XimReconnectState::default();
+        for attempt in 1..=MAX_XIM_PROTOCOL_ERROR_RECONNECTS {
+            assert_eq!(reconnect.begin_protocol_error_reconnect(), Some(attempt));
+            reconnect.protocol_error_handshake_started();
+            for _ in 1..MAX_XIM_RECONNECT_EVENTS {
+                assert!(!reconnect.record_pending_handshake_event());
+            }
+            assert!(reconnect.record_pending_handshake_event());
+        }
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), None);
+
+        assert!(reconnect.begin_focus_reconnect());
+        for _ in 0..MAX_XIM_RECONNECT_EVENTS {
+            assert!(!reconnect.record_pending_handshake_event());
+        }
+        assert_eq!(reconnect.begin_protocol_error_reconnect(), None);
+    }
 
     #[test]
     fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
