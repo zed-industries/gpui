@@ -92,8 +92,9 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
-    reveal_path_internal,
+    modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    platform::LaunchResultSender,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -554,8 +555,8 @@ pub(crate) struct KeyRepeat {
 }
 
 pub(crate) enum PendingActivation {
-    /// URI to open in the web browser.
-    Uri(String),
+    /// URI to open with the desktop's handler.
+    Uri(String, Option<LaunchResultSender>),
     /// Path to open in the file explorer.
     Path(PathBuf),
     /// A window from ourselves to raise.
@@ -1416,14 +1417,16 @@ impl WaylandConnection {
         self.0.borrow().cursor_hidden_window.is_none()
     }
 
-    pub(crate) fn open_uri(&self, uri: &str) {
+    pub(crate) fn open_uri(&self, uri: &str, result: Option<LaunchResultSender>) {
         let state = self.0.borrow();
         if let (Some(activation), Some(context)) = (
             state.globals.activation.clone(),
             state.serial_tracker.activation_context(),
         ) {
-            let token = activation
-                .get_activation_token(&state.globals.qh, PendingActivation::Uri(uri.to_string()));
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Uri(uri.to_string(), result),
+            );
             token.set_serial(context.serial.as_raw(), &state.wl_seat);
             token.set_surface(&context.requesting_surface);
             token.commit();
@@ -1433,7 +1436,13 @@ impl WaylandConnection {
                 .borrow()
                 .foreground_executor
                 .background_executor();
-            open_uri_internal(executor, uri, None, state.graphical_environment.clone());
+            open_uri_internal(
+                executor,
+                uri,
+                None,
+                state.graphical_environment.clone(),
+                result,
+            );
         }
     }
 
@@ -1963,8 +1972,8 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 .background_executor();
             let environment = state.graphical_environment.clone();
             match pending_activation {
-                PendingActivation::Uri(uri) => {
-                    open_uri_internal(executor, uri, Some(token), environment)
+                PendingActivation::Uri(uri, result) => {
+                    open_uri_internal(executor, uri, Some(token), environment, result.clone())
                 }
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)

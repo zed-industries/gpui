@@ -777,7 +777,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        self.connection.borrow().open_uri(url);
+        self.connection.borrow().open_uri(url, LAUNCH_RESULT.take());
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
@@ -1156,32 +1156,71 @@ pub(super) fn open_uri_internal(
     uri: &str,
     activation_token: Option<String>,
     environment: GraphicalEnvironment,
+    result: Option<LaunchResultSender>,
 ) {
     if let Some(uri) = ashpd::Uri::parse(uri).log_err() {
         executor
             .spawn(async move {
-                let opened = run_open_commands(
+                let mut handled = run_open_commands(
                     uri.as_str().as_ref(),
                     activation_token.as_deref(),
                     &environment,
                 )
                 .await;
-                if !opened {
-                    match ashpd::desktop::open_uri::OpenFileRequest::default()
+                if !handled {
+                    handled = match ashpd::desktop::open_uri::OpenFileRequest::default()
                         .activation_token(activation_token.map(ashpd::ActivationToken::from))
                         .send_uri(&uri)
                         .await
-                        .and_then(|e| e.response())
+                        .and_then(|request| request.response())
                     {
-                        Ok(()) => {}
-                        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {}
+                        Ok(())
+                        | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled))
+                        | Err(ashpd::Error::Portal(ashpd::PortalError::Cancelled(_))) => true,
                         Err(e) => {
                             log::error!("Failed to open with dbus: {}", e);
+                            false
                         }
-                    }
+                    };
+                }
+                if let Some(result) = result {
+                    let _ = result.unbounded_send(handled);
                 }
             })
             .detach();
+    }
+}
+
+pub(super) type LaunchResultSender = futures::channel::mpsc::UnboundedSender<bool>;
+
+thread_local! {
+    static LAUNCH_RESULT: std::cell::Cell<Option<LaunchResultSender>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hands a URI to the desktop. Handler acceptance and portal cancellation
+/// count as handled, not as proof that the content was displayed. Call from
+/// the input handler so Wayland can use its serial.
+pub fn open_url_with_result(cx: &gpui::App, url: &str) -> impl Future<Output = bool> + use<> {
+    with_launch_result(&|| cx.open_url(url))
+}
+
+fn with_launch_result(launch: &dyn Fn()) -> impl Future<Output = bool> + use<> {
+    let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+    // The App dispatches synchronously to LinuxPlatform. Pass the sender just
+    // for this call so the GPUI Platform trait and other callers stay unchanged.
+    struct ResetResult;
+    impl Drop for ResetResult {
+        fn drop(&mut self) {
+            LAUNCH_RESULT.take();
+        }
+    }
+    LAUNCH_RESULT.set(Some(sender));
+    let _reset = ResetResult;
+    launch();
+    async move {
+        futures::StreamExt::next(&mut receiver)
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1785,6 +1824,35 @@ mod tests {
             zero,
             Point::new(px(5.0), px(5.1))
         ),);
+    }
+
+    #[test]
+    fn launch_result_reports_the_platform_outcome_and_resets() {
+        for handled in [true, false] {
+            let reported = super::with_launch_result(&|| {
+                let sender = super::LAUNCH_RESULT
+                    .take()
+                    .expect("the launch sender is installed for the call");
+                assert!(sender.unbounded_send(handled).is_ok());
+            });
+            assert_eq!(async_io::block_on(reported), handled);
+            assert!(super::LAUNCH_RESULT.take().is_none());
+        }
+    }
+
+    #[test]
+    fn launch_result_without_a_report_is_a_failure_and_resets_after_a_panic() {
+        let unreported = super::with_launch_result(&|| {
+            let sender = super::LAUNCH_RESULT.take().expect("sender installed");
+            drop(sender);
+        });
+        assert!(!async_io::block_on(unreported));
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = super::with_launch_result(&|| panic!("launcher failed"));
+        }));
+        assert!(panic.is_err());
+        assert!(super::LAUNCH_RESULT.take().is_none());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

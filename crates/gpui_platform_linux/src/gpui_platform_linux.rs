@@ -3,4 +3,4 @@
 
 mod linux;
 
-pub use linux::{current_platform, linux_platform};
+pub use linux::{current_platform, linux_platform, open_url_with_result};
