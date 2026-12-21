@@ -1417,15 +1417,28 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
 const LEVEL_THREE: &str = "LevelThree";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+fn level_three_mask(keymap: &xkb::Keymap) -> Option<u32> {
+    let index = keymap.mod_get_index(LEVEL_THREE);
+    if index == xkb::MOD_INVALID || index >= u32::BITS {
+        return None;
+    }
+
+    // Older xkbcommon versions only report the real modifier as active or
+    // consumed. Resolve it through the keymap instead of assuming Mod5.
+    let virtual_mask = 1u32 << index;
+    let mut probe = State::new(keymap);
+    probe.update_mask(virtual_mask, 0, 0, 0, 0, 0);
+    Some(virtual_mask | probe.serialize_mods(xkb::STATE_MODS_EFFECTIVE))
+}
+
+#[cfg(all(test, feature = "x11"))]
 pub(super) fn altgr_from_xkb(state: &State) -> bool {
-    state.mod_name_is_active(LEVEL_THREE, xkb::STATE_MODS_EFFECTIVE)
+    level_three_mask(&state.get_keymap())
+        .is_some_and(|mask| state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & mask != 0)
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 fn altgr_char_from_xkb(state: &State, keycode: Keycode, keysym: Keysym) -> Option<char> {
-    if !altgr_from_xkb(state) {
-        return None;
-    }
     let character = char::from_u32(xkb::keysym_to_utf32(keysym)).filter(|c| !c.is_control())?;
     let layout = state.key_get_layout(keycode);
     let level = state.key_get_level(keycode, layout);
@@ -1433,18 +1446,19 @@ fn altgr_char_from_xkb(state: &State, keycode: Keycode, keysym: Keysym) -> Optio
         return None;
     }
     let keymap = state.get_keymap();
-    let index = keymap.mod_get_index(LEVEL_THREE);
-    if !state.mod_index_is_consumed(keycode, index) {
+    let mask = level_three_mask(&keymap)?;
+    if state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & mask == 0 {
+        return None;
+    }
+    let consumed = (0..u32::BITS)
+        .any(|bit| mask & (1u32 << bit) != 0 && state.mod_index_is_consumed(keycode, bit));
+    if !consumed {
         return None;
     }
 
-    // Resolve the virtual modifier to its real mask. The same symbol can
-    // appear at several levels, so preserve Shift, Caps Lock and the group
-    // in the comparison rather than comparing to all the lower levels.
+    // The same symbol can appear at several levels, so preserve Shift,
+    // Caps Lock and the group when comparing without LevelThree.
     let mut without_level_three = State::new(&keymap);
-    let virtual_mask = 1 << index;
-    without_level_three.update_mask(virtual_mask, 0, 0, 0, 0, 0);
-    let mask = virtual_mask | without_level_three.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
     without_level_three.update_mask(
         state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & !mask,
         state.serialize_mods(xkb::STATE_MODS_LATCHED) & !mask,
