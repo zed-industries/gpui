@@ -468,7 +468,7 @@ where
     Window: Clone,
 {
     fn handle_motion(&mut self, position: Point<Pixels>) -> Option<(Window, PlatformInput)> {
-        // Motion can arrive before the file list gives us a window to notify.
+        // Save the position for `Entered` even if the file list is still loading.
         self.position = position;
         let window = self.window.clone()?;
         Some((
