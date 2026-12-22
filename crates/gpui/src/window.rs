@@ -6,6 +6,7 @@ use crate::Inspector;
 use crate::WindowDecorations;
 #[cfg(feature = "profiler")]
 use crate::profiler;
+use crate::scene_damage::PaintLogEntry;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    Scene, SceneDamage, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -1302,6 +1303,11 @@ pub struct Window {
     image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     freed_records: FreedRecords,
+    /// Damage from draws since the last present.
+    render_damage: Option<SceneDamage>,
+    /// The paint log of the last drawn scene, if it was recorded.
+    previous_paint_log: Option<Vec<PaintLogEntry>>,
+    presented_animation_bounds: Bounds<ScaledPixels>,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
@@ -2474,6 +2480,9 @@ impl Window {
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             freed_records: FreedRecords::default(),
+            render_damage: None,
+            previous_paint_log: None,
+            presented_animation_bounds: Bounds::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
@@ -3955,6 +3964,7 @@ impl Window {
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
             }
+            self.rendered_frame.scene.record_paint_log = self.platform_window.wants_render_damage();
             self.draw_roots(cx);
         }
 
@@ -4005,9 +4015,11 @@ impl Window {
                 );
             }
             self.rendered_frame.scene.finish();
+            self.accumulate_render_damage();
         } else {
             self.rendered_frame.scene.clear();
             self.rendered_frame.tab_stops.clear();
+            self.previous_paint_log = None;
         }
         self.rendered_frame
             .records
@@ -4117,13 +4129,47 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    fn accumulate_render_damage(&mut self) {
+        let scene = &mut self.rendered_frame.scene;
+        if !scene.record_paint_log {
+            self.previous_paint_log = None;
+            return;
+        }
+        let damage = match &self.previous_paint_log {
+            Some(previous) => SceneDamage::between(previous, &scene.paint_log),
+            None => SceneDamage::Full,
+        };
+        self.render_damage = Some(
+            self.render_damage
+                .map_or(damage, |pending| pending.union(damage)),
+        );
+        mem::swap(
+            self.previous_paint_log.get_or_insert_default(),
+            &mut scene.paint_log,
+        );
+    }
+
     #[profiling::function]
     fn present(&mut self) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        // Animated sprites move without the scene changing, so damage their old and new bounds.
+        let damage = self.platform_window.wants_render_damage().then(|| {
+            let animated = self.rendered_frame.scene.animated_sprite_bounds();
+            let damage = self
+                .render_damage
+                .take()
+                .unwrap_or(SceneDamage::Unchanged)
+                .with_bounds(self.presented_animation_bounds)
+                .with_bounds(animated);
+            self.presented_animation_bounds = animated;
+            damage
+        });
+        let outcome = self
+            .platform_window
+            .draw_with_damage(&self.rendered_frame.scene, damage);
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]

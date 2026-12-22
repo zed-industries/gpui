@@ -1464,6 +1464,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
+    fn wants_render_damage(&self) -> bool {
+        false
+    }
+    /// Like [`Self::draw`], with the region that changed since the last present.
+    fn draw_with_damage(&self, scene: &Scene, _damage: Option<crate::SceneDamage>) -> DrawOutcome {
+        self.draw(scene)
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

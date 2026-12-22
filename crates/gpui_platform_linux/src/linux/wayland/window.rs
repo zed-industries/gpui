@@ -46,7 +46,9 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{
+    CompositorGpuHint, PresentOutcome, WgpuRenderer, WgpuSurfaceConfig, wgpu,
+};
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -2040,6 +2042,21 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        self.draw_with_damage(scene, None)
+    }
+
+    fn wants_render_damage(&self) -> bool {
+        self.borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.damage_enabled())
+    }
+
+    fn draw_with_damage(
+        &self,
+        scene: &Scene,
+        damage: Option<gpui::SceneDamage>,
+    ) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
@@ -2074,12 +2091,17 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
-            state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
-        } else {
-            state.presentation = state.presentation.failed();
-            self.0.frame_loop.set(FrameLoop::PresentationFailed);
+        match renderer.draw_with_damage(scene, damage) {
+            PresentOutcome::Presented => {
+                state.presentation = PresentationState::Presented;
+                self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            }
+            // No buffer was attached, so don't wait for a frame callback.
+            PresentOutcome::Unchanged => state.surface.commit(),
+            PresentOutcome::Failed => {
+                state.presentation = state.presentation.failed();
+                self.0.frame_loop.set(FrameLoop::PresentationFailed);
+            }
         }
 
         if renderer.needs_redraw() {

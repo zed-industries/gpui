@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
     Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    scene_damage::PaintLogEntry,
 };
 use smallvec::SmallVec;
 use std::{
@@ -99,6 +100,10 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
+    /// Whether to record [`Self::paint_log`] for damage tracking.
+    pub(crate) record_paint_log: bool,
+    /// What was painted, in paint order, independent of cached view boundaries.
+    pub(crate) paint_log: Vec<PaintLogEntry>,
 }
 
 #[expect(missing_docs)]
@@ -119,6 +124,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.paint_log.clear();
     }
 
     /// How long the window may wait between presents of this scene while only
@@ -149,6 +155,15 @@ impl Scene {
         }
     }
 
+    pub(crate) fn animated_sprite_bounds(&self) -> Bounds<ScaledPixels> {
+        self.animations
+            .iter()
+            .filter_map(|animation| self.monochrome_sprites.get(animation.sprite_index))
+            .fold(Bounds::default(), |bounds, sprite| {
+                bounds.join(&Primitive::MonochromeSprite(*sprite).clipped_bounds())
+            })
+    }
+
     pub fn len(&self) -> usize {
         self.shadows.len()
             + self.quads.len()
@@ -162,6 +177,9 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if self.record_paint_log {
+            self.paint_log.push(PaintLogEntry::StartLayer);
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -173,6 +191,9 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if self.record_paint_log {
+            self.paint_log.push(PaintLogEntry::EndLayer);
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
@@ -255,6 +276,10 @@ impl Scene {
             return false;
         }
 
+        if self.record_paint_log {
+            self.paint_log
+                .push(PaintLogEntry::Primitive(primitive.as_ref().clone()));
+        }
         let kind = primitive.kind();
         if let Primitive::NativeView(native_view) = primitive.as_ref()
             && !self
@@ -345,10 +370,20 @@ impl Scene {
                                 header.max_kind,
                                 header.max_shared_kind,
                             );
+                            if self.record_paint_log {
+                                self.paint_log.push(PaintLogEntry::StartLayer);
+                            }
                             for op in &rest[..body_len] {
                                 if let PaintOperation::Primitive(primitive) = op {
+                                    if self.record_paint_log {
+                                        self.paint_log
+                                            .push(PaintLogEntry::Primitive(primitive.clone()));
+                                    }
                                     self.push_primitive(primitive, order);
                                 }
+                            }
+                            if self.record_paint_log {
+                                self.paint_log.push(PaintLogEntry::EndLayer);
                             }
                         }
                         // Skip the layer body and its matching trailing EndLayer.
@@ -1033,8 +1068,7 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -1054,8 +1088,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -1077,8 +1110,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1111,7 +1143,7 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1176,7 +1208,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1195,7 +1227,7 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
@@ -1295,8 +1327,7 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1309,13 +1340,27 @@ pub struct PathPaint {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
     paint: PathPaint,
+}
+
+impl PartialEq for PaintedPath {
+    fn eq(&self, other: &Self) -> bool {
+        let PaintedPath {
+            order,
+            bounds,
+            tiles,
+            paint,
+        } = self;
+        *order == other.order
+            && *bounds == other.bounds
+            && *paint == other.paint
+            && (Rc::ptr_eq(tiles, &other.tiles) || *tiles == other.tiles)
+    }
 }
 
 #[expect(missing_docs)]
