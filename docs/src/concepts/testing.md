@@ -34,7 +34,15 @@ and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
-Use `VisualTestContext` to test window behavior or rendered elements. Call
+`#[gpui::test]` shuts down the apps it supplies when the test returns. For
+apps you create with `TestAppContext::single()` or `cx.new_app()`, call
+`cx.quit()` and then `cx.run_until_parked()` outside app updates to run quit
+observers. Dropping the context alone doesn't request shutdown.
+
+Use `VisualTestContext` to test window behavior or rendered elements.
+`cx.add_empty_window()` returns an owned visual context. `cx.add_window_view()`
+returns the root entity and an owned visual context. Bind it as `mut` and pass
+`&mut cx` to helpers that need a mutable context. For an existing window, call
 `VisualTestContext::from_window(window.into(), cx)` with the window opened
 in the test. The visual context's `update` method gives you both `&mut Window`
 and `&mut App`.
