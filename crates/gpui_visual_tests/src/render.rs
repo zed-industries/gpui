@@ -287,7 +287,7 @@ impl SceneRenderer {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -296,7 +296,7 @@ impl SceneRenderer {
         self.cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 }

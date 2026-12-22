@@ -17,3 +17,5 @@ system access and `AppContext` for shared window and global operations.
   `cx.platform().write_to_clipboard(item)` for clipboard access.
 - Input and action dispatch now panic if the window has closed instead of
   silently skipping the event. Screenshot capture still returns an error.
+- Pointer input, actions and screenshots redraw dirty windows first so they
+  use the current layout and handlers.

@@ -62,7 +62,8 @@ For headless rendering, configure `TestAppContext::builder()` with
 `with_text_system`, `with_assets` and `with_renderer_factory` as needed.
 Call `open_headless_window` to create a hidden, unfocused window. To capture
 its rendered scene with `capture_screenshot`, the factory must return a
-renderer. Use `cx.new_app_builder()` to configure a second app on the same
+renderer. Capture delivers a pending frame for that window before readback.
+Use `cx.new_app_builder()` to configure a second app on the same
 scheduler. It starts with default resources, not the first app's resources.
 
 ## Simulate input {#simulate-input}
@@ -84,6 +85,27 @@ in the element tree without relying on a key binding or pointer coordinates.
 
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
+
+## Drive a frame {#drive-a-frame}
+
+Opening a simulated window draws its root. Subsequent updates flush effects
+and schedule work without redrawing the window. Before checking layout or
+paint after an update, choose the work your test needs:
+
+- `cx.run_until_parked()` runs ready tasks without delivering display ticks.
+- `cx.run_frame()` delivers one tick to each scheduled window in this app,
+  even on a visual context. It doesn't run queued tasks.
+- `cx.run_until_parked_with_frame()` drains tasks, delivers one tick and
+  drains tasks started by the tick.
+
+Call these between updates. None advances the clock or loops until an
+animation finishes. A callback that requests another frame waits for the
+next tick. To tick only one window, use
+`visual.platform_window().simulate_scheduled_frame()`.
+
+Simulated pointer events deliver a pending frame before hit testing.
+`dispatch_action` redraws a dirty window before resolving the focused
+handler. To inspect what changed after the handler ran, drive another frame.
 
 ## Run queued work {#run-queued-work}
 

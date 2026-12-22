@@ -18,7 +18,9 @@ Omit `.with_renderer_factory(...)` for tests that previously used `new` or
 asset source. Use `open_headless_window` instead of `open_window` to create
 a hidden, unfocused window with the same fallible constructor.
 
-`capture_screenshot` reads the rendered scene without delivering a display tick.
+`capture_screenshot` delivers one pending frame for that window before
+readback. This can run next-frame callbacks and change the captured scene.
+Use `Window::render_to_image()` to read the last rendered scene without a tick.
 Call `run_until_parked` separately to settle tasks. Import
 `gpui::AppContext` for `update_window`, and use the executor accessors instead
 of the former public executor fields. With `gpui::TestBackgroundExecutorExt`

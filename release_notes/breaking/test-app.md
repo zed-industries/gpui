@@ -28,7 +28,7 @@ let window = app.add_window(MyView::new);
 let mut cx = VisualTestContext::from_window(window.into(), &app);
 
 window.update(&mut cx, |view, _, cx| view.refresh(cx)).unwrap();
-cx.run_until_parked();
+cx.run_until_parked_with_frame();
 assert_eq!(cx.window_title().as_deref(), Some("Ready"));
 ```
 
@@ -50,7 +50,8 @@ if parsing fails. Deactivating a closed visual window now panics.
 
 Unlike `TestApp::update` and `TestAppWindow::update`, app and window updates
 flush synchronous effects without draining ready tasks. Call `run_until_parked()`
-after opening or updating a window if you need those tasks to finish.
+for tasks only, `run_frame()` for one scheduled display tick or
+`run_until_parked_with_frame()` for tasks before and after the tick.
 Use `cx.background_executor().spawn(...)` for background work. Import
 `gpui::TestBackgroundExecutorExt` for `cx.background_executor().advance_clock(...)`.
 
@@ -70,7 +71,9 @@ let mut cx = VisualTestContext::from_window(window.into(), &app);
 ```
 
 Replace `TestAppWindow::draw()` with
-`cx.update(|window, app| window.draw(app).clear(app))` on the visual context.
+`cx.platform_window().force_frame()` on the visual context for a forced
+redraw and presentation. To draw without presenting, use
+`cx.update(|window, app| window.draw(app).clear(app))`.
 Use `cx.simulate_scroll(position, delta)` for trackpad scrolling.
 
 An owned `VisualTestContext` keeps the app alive after you drop the parent

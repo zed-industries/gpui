@@ -369,7 +369,7 @@ impl FrameContext<'_> {
     /// Advances the clock that animations read.
     pub fn advance_clock(&mut self, duration: Duration) {
         self.cx.background_executor().advance_clock(duration);
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
     }
 
     /// Updates the scene's root view, which must be a `V`.
@@ -386,7 +386,7 @@ impl FrameContext<'_> {
         self.cx.update_window(self.window, |_, window, cx| {
             view.update(cx, |view, cx| update(view, window, cx));
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -394,7 +394,7 @@ impl FrameContext<'_> {
     pub fn update_window(&mut self, update: impl FnOnce(&mut Window, &mut App)) -> Result<()> {
         self.cx
             .update_window(self.window, |_, window, cx| update(window, cx))?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 
@@ -402,7 +402,7 @@ impl FrameContext<'_> {
         self.cx.update_window(self.window, |_, window, cx| {
             window.dispatch_event(event, cx);
         })?;
-        self.cx.run_until_parked();
+        self.cx.run_until_parked_with_frame();
         Ok(())
     }
 }
