@@ -39,6 +39,12 @@ apps you create with `TestAppContext::single()` or `cx.new_app()`, call
 `cx.quit()` and then `cx.run_until_parked()` outside app updates to run quit
 observers. Dropping the context alone doesn't request shutdown.
 
+Cloning a context keeps its app and foreground session. Use `cx.new_app()`
+for a separate app on the same scheduler. Pass `cx.scheduler().clone()` to a
+test dependency that needs to share the virtual clock and task queue.
+`TestAppContext::builder().with_seed(42).build()` creates an independent
+scheduler with a fixed seed.
+
 Use `VisualTestContext` to test window behavior or rendered elements.
 `cx.add_empty_window()` returns an owned visual context. `cx.add_window_view()`
 returns the root entity and an owned visual context. Bind it as `mut` and pass
@@ -81,7 +87,8 @@ scheduler can't drive, such as real network I/O. Prefer replacing external
 systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
 task's creation site.
 
-For a test that intentionally waits on work GPUI doesn't control, call
+Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for
+executor controls. For a test that waits on work GPUI doesn't control, call
 `cx.executor().allow_parking()`. In `test_allow_parking`, this lets the test
 wait for a value sent from an OS thread.
 
@@ -93,9 +100,8 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-> **Note:** `VisualTestContext::run_until_parked()` can advance to the next GPUI
-> timer after runnable work is exhausted. Use `TestAppContext` to separate
-> running ready work from advancing time when checking a timer boundary.
+`VisualTestContext::run_until_parked()` also drains ready work without
+advancing the clock.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 
