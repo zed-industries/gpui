@@ -5,9 +5,7 @@ fields. [Use executor methods and the test app builder](#migration) instead.
 
 Replace `cx.background_executor` and `cx.foreground_executor` with
 `cx.background_executor()` and `cx.foreground_executor()`.
-On `VisualTestAppContext`,
-use `cx.application_handle().background_executor()` and
-`cx.application_handle().foreground_executor()` for borrowed executors.
+For the macOS `VisualTestAppContext`, see [native visual tests](#visual-test-app-context).
 
 Import `gpui::prelude::*` or bring the extension traits you need into scope:
 
@@ -16,9 +14,11 @@ Import `gpui::prelude::*` or bring the extension traits you need into scope:
 - `gpui::TestEntityExt` for `next_event`, `next_notification` and `condition`
   on entities.
 
-Use `cx.new_app()` or `cx.new_app_builder().with_text_system(text).build()`
-to create another application on the same scheduler. Setting `with_seed`
-explicitly selects a new, independent scheduler.
+Use `cx.new_app_builder().with_text_system(text).build()` for a second app
+with a custom text system. The builder shares the scheduler but starts
+with default assets, the default text system and no renderer.
+`with_seed` selects an independent scheduler. If you also call
+`with_scheduler`, the last call wins.
 
 The hidden `TestDispatcher` wrapper has been removed. Replace
 `cx.dispatcher.scheduler()` with `cx.scheduler()` to share the same
@@ -33,6 +33,4 @@ let peer = gpui::TestAppContext::builder()
 ```
 
 `run_test` and `run_test_once` pass `Arc<gpui_scheduler::TestScheduler>`
-directly. On `VisualTestAppContext`, use `cx.advance_clock(...)` and
-`cx.run_until_parked()` instead of `cx.platform().dispatcher()`. `wait_for`
-now measures its timeout and polling intervals on the same virtual clock.
+directly to the test function.

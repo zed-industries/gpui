@@ -5,13 +5,12 @@ through the test platform](#migration) without borrowing the application.
 
 On `TestAppContext`, use `cx.platform().window(handle)` with an
 `AnyWindowHandle` or pass `handle.into()` for a typed `WindowHandle`.
-On `VisualTestContext`, use `cx.platform_window()` for its own window.
-Use `visual.simulate_resize(size)` for a visual context and
-`cx.platform().simulate_display_added(id, interval)` for display changes.
+On `VisualTestContext`, use `visual.platform_window()` for its own window.
 
 For example, replace a downcast to check for pending work with
 `visual.platform_window().frame_scheduled()`. Use `draw_count()` to count
-platform draw calls and `simulate_move_to_display(id)` to move the window.
+platform draw calls. For methods that moved off `TestAppContext`, see
+[test platform and window calls](#test-platform-access).
 
 Use the platform that opened the window. Lookup returns `None` after the
 window closes, even if you kept a `TestWindow` for inspection. The visual

@@ -50,9 +50,13 @@ need a redraw and presentation even without a pending request.
 and their count, use `window.run_next_frame_callbacks(cx)` inside the update.
 
 `VisualTestContext::simulate_event` delivers a pending frame for its window
-before hit testing. High-level action dispatch redraws dirty windows before
-resolving the focused handler. To use the last rendered tree instead, call
-`Window::dispatch_event` or `Window::dispatch_action` inside a window update.
+before hit testing. To test pointer input against the last rendered layout,
+call `Window::dispatch_event` inside a window update with a pointer event.
+
+The test context's `dispatch_action` and keystroke helpers redraw a dirty
+window before resolving the focused handler, without delivering a display
+tick. To dispatch an action without that redraw, use `Window::dispatch_action`
+inside a window update. Direct key events still redraw a dirty window.
 
 Scheduled test ticks bypass the inactive-window limit, including for windows
 opened by application code. To test normal pacing, use
