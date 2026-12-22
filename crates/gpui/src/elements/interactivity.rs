@@ -2252,6 +2252,7 @@ impl Interactivity {
                 drag.drag_listener.is_some()
                     || !drag.drop_listeners.is_empty()
                     || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
             })
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
@@ -4819,6 +4820,61 @@ mod tests {
             assert_eq!(column.handle.offset().y, -distance);
             column.origin = point(px(7.), px(31.));
         }
+    }
+
+    #[gpui::test]
+    fn group_drag_over_applies_to_elements_without_other_interactivity(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div().size(px(50.)).group("target").child(
+                            div()
+                                .size(px(10.))
+                                .bg(crate::red())
+                                .group_drag_over::<DraggedItem>("target", |style| {
+                                    style.bg(crate::blue())
+                                }),
+                        ),
+                    )
+            }
+        }
+
+        fn paints(cx: &mut VisualTestContext, color: crate::Hsla) -> bool {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == color.into())
+            })
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(15.), px(15.)), left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+
+        // Over the group, but not over the styled child.
+        cx.simulate_mouse_move(point(px(40.), px(60.)), left, Modifiers::none());
+        assert!(paints(cx, crate::blue()) && !paints(cx, crate::red()));
+
+        cx.simulate_mouse_move(point(px(200.), px(200.)), left, Modifiers::none());
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
     }
 
     #[gpui::test]
