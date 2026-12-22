@@ -17,9 +17,8 @@ cx.quit();
 cx.run_until_parked();
 ```
 
-For `VisualTestAppContext`, `HeadlessAppContext` and `TestApp`, use
-`cx.read(gpui::App::quit)` followed by `cx.run_until_parked()`. In particular,
-dropping `HeadlessAppContext` no longer invokes shutdown observers.
+For `VisualTestAppContext`, use `cx.read(gpui::App::quit)` followed by
+`cx.run_until_parked()`.
 Run the scheduler outside app reads and updates.
 It can run ready tasks from every app sharing the scheduler. If you process
 the request while the app is borrowed, shutdown cannot start. Request quit

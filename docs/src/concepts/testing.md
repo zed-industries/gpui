@@ -28,14 +28,14 @@ cargo test --manifest-path crates/gpui/Cargo.toml --example testing --features t
 
 ## Choose a test context {#choose-a-test-context}
 
-Use `TestAppContext` to test code that doesn't need a window. In
+Use `TestAppContext` to drive a simulated application. In
 `basic_testing`, `cx.new` creates an entity, `update` changes its state,
 and `read_with` reads the result. The test emits `CounterEvent` in a second
 update. The subscriber registered by `Counter::new` changes the count to `999`
 after the update closure returns, before the next assertion.
 
 `#[gpui::test]` shuts down the apps it supplies when the test returns. For
-apps you create with `TestAppContext::single()` or `cx.new_app()`, call
+apps you create with `TestAppContext::single()`, a builder or `cx.new_app()`, call
 `cx.quit()` and then `cx.run_until_parked()` outside app updates to run quit
 observers. Dropping the context alone doesn't request shutdown.
 
@@ -53,6 +53,18 @@ returns the root entity and an owned visual context. Bind it as `mut` and pass
 in the test. The visual context's `update` method gives you both `&mut Window`
 and `&mut App`.
 
+Use `cx.platform()` for app-wide controls such as answering a dialog or
+connecting a display. For one window, call `visual.platform_window()` on its
+visual context or `cx.platform().window(handle.into())` on the app context.
+The lookup returns `None` after the window closes.
+
+For headless rendering, configure `TestAppContext::builder()` with
+`with_text_system`, `with_assets` and `with_renderer_factory` as needed.
+Call `open_headless_window` to create a hidden, unfocused window. To capture
+its rendered scene with `capture_screenshot`, the factory must return a
+renderer. Use `cx.new_app_builder()` to configure a second app on the same
+scheduler. It starts with default resources, not the first app's resources.
+
 ## Simulate input {#simulate-input}
 
 `test_counter_in_window` dispatches `Increment` through the counter's rendered
@@ -64,9 +76,11 @@ in the element tree without relying on a key binding or pointer coordinates.
 ```
 
 - Use `simulate_click` to exercise hit testing and a click handler together.
-- Use `simulate_keystrokes` with space-separated keystrokes, such as
+- Use `simulate_keystrokes` with whitespace-separated keystrokes, such as
   `"enter escape"`, to exercise key bindings and focus.
-- Use `simulate_input` to type text into the focused element.
+- Use `simulate_input` to type literal text into the focused element. For
+  example, `simulate_input("enter")` types five letters instead of pressing
+  the Enter key.
 
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
@@ -100,8 +114,8 @@ the GPUI test clock can drive. Call `cx.run_until_parked()` on `TestAppContext`
 to start ready tasks without advancing time, then
 `cx.executor().advance_clock(duration)` to move the clock forward.
 
-`VisualTestContext::run_until_parked()` also drains ready work without
-advancing the clock.
+You can also call `run_until_parked()` on a `VisualTestContext` through
+its `TestAppContext`.
 
 ## Reproduce a failure by seed {#reproduce-a-failure-by-seed}
 

@@ -4,7 +4,7 @@ access](#migration) to read app state and flush effects after updates.
 
 ## Replace raw application borrows in tests
 
-`TestAppContext`, `HeadlessAppContext` and `VisualTestAppContext` no longer
+`TestAppContext` and `VisualTestAppContext` no longer
 expose `.app`. Replace `cx.app.borrow()` and `cx.app.borrow_mut()` with
 `cx.read(|app| ...)` and `cx.update(|app| ...)`. To retain a strong handle
 across callbacks, use `cx.application_handle().clone()`. Use

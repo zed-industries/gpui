@@ -6,7 +6,8 @@ through the test platform](#migration) without borrowing the application.
 On `TestAppContext`, use `cx.platform().window(handle)` with an
 `AnyWindowHandle` or pass `handle.into()` for a typed `WindowHandle`.
 On `VisualTestContext`, use `cx.platform_window()` for its own window.
-Existing context helpers for resizing, input and display changes still work.
+Use `visual.simulate_resize(size)` for a visual context and
+`cx.platform().simulate_display_added(id, interval)` for display changes.
 
 For example, replace a downcast to check for pending work with
 `visual.platform_window().frame_scheduled()`. Use `draw_count()` to count

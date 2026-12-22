@@ -5,7 +5,7 @@ fields. [Use executor methods and the test app builder](#migration) instead.
 
 Replace `cx.background_executor` and `cx.foreground_executor` with
 `cx.background_executor()` and `cx.foreground_executor()`.
-On `HeadlessAppContext`, make the same replacements. On `VisualTestAppContext`,
+On `VisualTestAppContext`,
 use `cx.application_handle().background_executor()` and
 `cx.application_handle().foreground_executor()` for borrowed executors.
 
