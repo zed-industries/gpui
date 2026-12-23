@@ -1,6 +1,6 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::discard_local,
+    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::DropThread,
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
@@ -304,6 +304,9 @@ impl TestScheduler {
     }
 
     /// Create a local executor for this scheduler.
+    ///
+    /// Panics on any thread other than the one that created the scheduler.
+    #[track_caller]
     pub fn foreground(self: &Arc<Self>) -> LocalExecutor {
         LocalExecutor::for_session(self.clone(), self.allocate_session_id())
     }
@@ -470,6 +473,17 @@ impl TestScheduler {
         };
 
         if let Some(runnable) = runnable {
+            // Copied out to release the lock, which destructors may take.
+            let phase = self.state.lock().phase;
+            match phase {
+                Phase::Running => {}
+                Phase::Closing | Phase::Closed | Phase::Finished => {
+                    // A destructor is driving the scheduler. Cancel the task, so
+                    // that waiting for it still makes progress.
+                    drop(runnable);
+                    return true;
+                }
+            }
             let is_foreground = runnable.session_id.is_some();
             let was_main_thread = self.state.lock().is_main_thread;
             self.state.lock().is_main_thread = is_foreground;
@@ -501,7 +515,7 @@ impl TestScheduler {
             Phase::Running => {
                 state.parked.insert(key, waker);
             }
-            Phase::Closed | Phase::Finished => {
+            Phase::Closing | Phase::Closed | Phase::Finished => {
                 // The task dropped the runtime while it ran, so it is the only
                 // one left. Waking it cancels it.
                 drop(state);
@@ -518,6 +532,13 @@ impl TestScheduler {
     /// queued or parked on a wake source outside the scheduler, then rejects new
     /// ones. Only the runtime calls this, so it runs on the scheduler's thread.
     fn close(&self) {
+        {
+            let mut state = self.state.lock();
+            match state.phase {
+                Phase::Running | Phase::Closing => state.phase = Phase::Closing,
+                Phase::Closed | Phase::Finished => return,
+            }
+        }
         // Destructors may spawn or wake tasks. Keep queueing those until nothing
         // is left, so that no task is destroyed inside the call that wakes it.
         loop {
@@ -526,10 +547,7 @@ impl TestScheduler {
             let timers = mem::take(&mut state.timers);
             let parked = mem::take(&mut state.parked);
             if runnables.is_empty() && timers.is_empty() && parked.is_empty() {
-                match state.phase {
-                    Phase::Running => state.phase = Phase::Closed,
-                    Phase::Closed | Phase::Finished => {}
-                }
+                state.phase = Phase::Closed;
                 break;
             }
             drop(state);
@@ -553,21 +571,39 @@ impl TestScheduler {
         );
     }
 
+    /// A local task is bound to the thread that spawns it. The scheduler can't
+    /// run a task from another thread, and dropping it would abort the process.
+    #[track_caller]
+    pub(crate) fn assert_can_create_local_executor(&self) {
+        assert_eq!(
+            thread::current().id(),
+            self.thread.id(),
+            "a test scheduler's local executors can only be created on the thread that created it"
+        );
+    }
+
+    pub(crate) fn schedule_session(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        drop_thread: DropThread,
+    ) {
+        self.schedule(Some(session_id), Priority::default(), runnable, drop_thread);
+    }
+
     fn schedule(
         &self,
         session_id: Option<SessionId>,
         priority: Priority,
         runnable: Runnable<RunnableMeta>,
+        drop_thread: DropThread,
     ) {
         let mut state = self.state.lock();
         match state.phase {
-            Phase::Running => {}
+            Phase::Running | Phase::Closing => {}
             Phase::Closed | Phase::Finished => {
                 drop(state);
-                match session_id {
-                    Some(_) => discard_local(runnable, self.thread.id()),
-                    None => drop(runnable),
-                }
+                drop_thread.discard(runnable, self.thread.id());
                 assert_correct_thread(&self.thread, &mut self.state.lock());
                 return;
             }
@@ -751,7 +787,9 @@ fn assert_correct_thread(expected: &Thread, state: &mut SchedulerState) {
         expected.id(),
     );
     match state.phase {
-        Phase::Running => state.non_determinism_error = Some((message, Backtrace::new())),
+        Phase::Running | Phase::Closing => {
+            state.non_determinism_error = Some((message, Backtrace::new()))
+        }
         // Nobody can report the error.
         Phase::Closed => {}
         Phase::Finished => panic!("{}", message),
@@ -790,7 +828,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        self.schedule(Some(session_id), Priority::default(), runnable);
+        self.schedule_session(session_id, runnable, DropThread::Session);
     }
 
     fn schedule_background_with_priority(
@@ -798,7 +836,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         priority: Priority,
     ) {
-        self.schedule(None, priority, runnable);
+        self.schedule(None, priority, runnable, DropThread::Any);
     }
 
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
@@ -807,7 +845,7 @@ impl Scheduler for TestScheduler {
             let mut state = self.state.lock();
             let use_pool = match state.phase {
                 Phase::Running => state.blocking.enabled,
-                Phase::Closed | Phase::Finished => false,
+                Phase::Closing | Phase::Closed | Phase::Finished => false,
             };
             state.blocking.pending += usize::from(use_pool);
             use_pool
@@ -878,12 +916,10 @@ impl Scheduler for TestScheduler {
         let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
         let thread = self.thread.id();
-        crate::DedicatedExecutor::simulated(session_id, move |runnable| {
+        crate::DedicatedExecutor::simulated(session_id, move |runnable, drop_thread| {
             match weak_scheduler.upgrade() {
-                Some(scheduler) => {
-                    scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal)
-                }
-                None => discard_local(runnable, thread),
+                Some(scheduler) => scheduler.schedule_session(session_id, runnable, drop_thread),
+                None => drop_thread.discard(runnable, thread),
             }
         })
     }
@@ -956,6 +992,9 @@ struct BlockingTasks {
 enum Phase {
     /// The runtime exists and accepts work.
     Running,
+    /// The runtime is cancelling its tasks. Destructors can still queue work,
+    /// but it is cancelled without running.
+    Closing,
     /// The runtime is gone. New work is cancelled.
     Closed,
     /// As `Closed`, but nondeterministic activity was already checked for, so

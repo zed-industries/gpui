@@ -1933,6 +1933,122 @@ fn work_submitted_after_the_runtime_is_cancelled_without_running() {
 }
 
 #[test]
+fn send_futures_submitted_from_another_thread_after_the_runtime_are_cancelled() {
+    // Returns the executor too, so that dropping it isn't what cancels the task.
+    type Submit = Box<dyn FnOnce(DropProbe) -> (Task<()>, Option<DedicatedExecutor>) + Send>;
+    type Prepare = fn(&TestRuntime) -> Submit;
+    let submits: [(&str, Prepare); 5] = [
+        ("background", |runtime| {
+            let background = runtime.scheduler().background();
+            Box::new(move |probe| (background.spawn(async move { drop(probe) }), None))
+        }),
+        ("send local", |runtime| {
+            let local = runtime.scheduler().foreground().to_send();
+            Box::new(move |probe| (local.spawn(async move { drop(probe) }), None))
+        }),
+        ("dedicated", |runtime| {
+            let background = runtime.scheduler().background();
+            Box::new(move |probe| {
+                let task = background.spawn_dedicated(move |_| async move { drop(probe) });
+                (task, None)
+            })
+        }),
+        ("dedicated executor", |runtime| {
+            let background = runtime.scheduler().background();
+            let dedicated = background.dedicated().executor();
+            Box::new(move |probe| {
+                let task = dedicated.spawn(async move { drop(probe) });
+                drop(background);
+                (task, Some(dedicated))
+            })
+        }),
+        ("dedicated executor without a scheduler", |runtime| {
+            let dedicated = runtime.scheduler().background().dedicated().executor();
+            Box::new(move |probe| {
+                let task = dedicated.spawn(async move { drop(probe) });
+                (task, Some(dedicated))
+            })
+        }),
+    ];
+    for (name, prepare) in submits {
+        let runtime = TestRuntime::new(TestSchedulerConfig::default());
+        let submit = prepare(&runtime);
+        drop(runtime);
+
+        let probe = DropProbe::new();
+        let task_probe = probe.share();
+        let (task, _dedicated) = std::thread::spawn(move || submit(task_probe))
+            .join()
+            .unwrap();
+        assert_eq!(probe.drops.lock().len(), 1, "{name}");
+        assert_eq!(task.fallible().now_or_never(), Some(None), "{name}");
+    }
+}
+
+#[test]
+fn tasks_spawned_by_destructors_during_teardown_never_run() {
+    for outer in OuterTask::ALL {
+        for use_blocking_threads in [false, true] {
+            let runtime = TestRuntime::new(TestSchedulerConfig::default());
+            let scheduler = runtime.scheduler().clone();
+            if use_blocking_threads {
+                scheduler.allow_blocking_threads();
+            }
+            let (ran, on_run) = std::sync::mpsc::channel();
+            let probe = DropProbe::new();
+            let task_probe = probe.share();
+            let spawn_on_drop = mem::DropGuard::new(scheduler.clone(), move |scheduler| {
+                // Destructors can use the scheduler while it cancels their task.
+                let use_on_drop = mem::DropGuard::new(scheduler.background(), |background| {
+                    background.spawn(async {}).detach();
+                });
+                let _dedicated = outer.spawn_detached(&scheduler, async move {
+                    ran.send(()).unwrap();
+                    drop((task_probe, use_on_drop));
+                });
+                scheduler.run();
+            });
+            scheduler
+                .background()
+                .spawn(async move { drop(spawn_on_drop) })
+                .detach();
+            drop(runtime);
+            // Fails once every sender is gone, so this also waits for a worker.
+            assert!(on_run.recv().is_err(), "{outer:?}");
+            assert_eq!(
+                *probe.drops.lock(),
+                [DropRecord {
+                    thread: std::thread::current().id(),
+                    inside_wake: false,
+                }],
+                "{outer:?}"
+            );
+            assert!(!scheduler.has_pending_tasks(), "{outer:?}");
+        }
+    }
+}
+
+#[test]
+fn local_executors_can_only_be_created_on_the_scheduler_thread() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let creates: [fn(Arc<TestScheduler>); 2] = [
+        |scheduler| drop(scheduler.foreground()),
+        |scheduler| {
+            let session_id = scheduler.allocate_session_id();
+            drop(LocalExecutor::for_session(scheduler, session_id));
+        },
+    ];
+    for create in creates {
+        let scheduler = runtime.scheduler().clone();
+        let panic = std::thread::spawn(move || create(scheduler))
+            .join()
+            .unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("created it"), "{message}");
+    }
+}
+
+#[test]
 fn local_wake_racing_with_teardown_does_not_drop_the_task_on_the_waking_thread() {
     let runtime = TestRuntime::new(TestSchedulerConfig::default());
     let scheduler = runtime.scheduler().clone();

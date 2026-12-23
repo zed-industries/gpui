@@ -46,4 +46,7 @@ let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
 let platform = VisualTestPlatform::new(platform, runtime.scheduler().foreground().into());
 ```
 
-Running a scheduler on a thread other than the one that created it now panics.
+Running a scheduler or creating a local executor for it, such as with
+`foreground()`, now panics on a thread other than the one that created it. To
+submit work from another thread, create the executor on the test's thread and
+send its `to_send()` handle.
