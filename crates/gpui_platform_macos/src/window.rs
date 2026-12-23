@@ -11,13 +11,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
-    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
-    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    ExternalDragPayload, ExternalPaths, FileDropEffect, FileDropEvent, ForegroundExecutor,
+    FrameRequestSource, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -707,6 +707,7 @@ struct MacWindowState {
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
+    file_drop_effect: Option<FileDropEffect>,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     // When true, the whole content view is reported as app-owned titlebar content via
@@ -1239,6 +1240,7 @@ impl MacWindow {
                     keystroke_for_do_command: None,
                     do_command_handled: None,
                     external_files_dragged: false,
+                    file_drop_effect: None,
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
@@ -2711,6 +2713,10 @@ impl PlatformWindow for MacWindow {
             );
             started
         }
+    }
+
+    fn set_file_drop_effect(&self, effect: FileDropEffect) {
+        self.0.lock().file_drop_effect = Some(effect);
     }
 
     fn play_system_bell(&self) {
@@ -4210,22 +4216,44 @@ fn is_drag_from_this_window(this: &AnyObject, dragging_info: *mut AnyObject) -> 
     std::ptr::eq(source as *const AnyObject, this as *const AnyObject)
 }
 
+fn resolve_drag_operation(
+    effect: Option<FileDropEffect>,
+    is_source_window: bool,
+    source_mask: NSDragOperation,
+) -> NSDragOperation {
+    let desired = match effect {
+        Some(FileDropEffect::None) => NSDragOperation::None,
+        Some(FileDropEffect::Copy) => NSDragOperation::Copy,
+        Some(FileDropEffect::Move) => NSDragOperation::Move,
+        Some(FileDropEffect::Link) => NSDragOperation::Link,
+        None if is_source_window => NSDragOperation::Move,
+        None => NSDragOperation::Copy,
+    };
+    desired & source_mask
+}
+
+fn dragging_source_operation_mask(dragging_info: *mut AnyObject) -> NSDragOperation {
+    // SAFETY: AppKit passes a live `id<NSDraggingInfo>` object to dragging callbacks.
+    unsafe { msg_send![dragging_info, draggingSourceOperationMask] }
+}
+
 extern "C" fn dragging_entered(
     this: &AnyObject,
     _: Sel,
     dragging_info: *mut AnyObject,
 ) -> NSDragOperation {
     let is_source_window = is_drag_from_this_window(this, dragging_info);
+    // SAFETY: `this` is a `GPUIView` initialized with its window state ivar.
     let window_state = unsafe { get_window_state(this) };
+    window_state.lock().file_drop_effect = None;
     let position = drag_event_position(&window_state, dragging_info);
     let paths = external_paths_from_event(dragging_info);
     if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
-        && send_file_drop_event(window_state, event)
+        && send_file_drop_event(window_state.clone(), event)
     {
-        if is_source_window {
-            return NSDragOperation::Move;
-        }
-        return NSDragOperation::Copy;
+        let effect = window_state.lock().file_drop_effect;
+        let source_mask = dragging_source_operation_mask(dragging_info);
+        return resolve_drag_operation(effect, is_source_window, source_mask);
     }
     NSDragOperation::None
 }
@@ -4236,21 +4264,22 @@ extern "C" fn dragging_updated(
     dragging_info: *mut AnyObject,
 ) -> NSDragOperation {
     let is_source_window = is_drag_from_this_window(this, dragging_info);
+    // SAFETY: `this` is a `GPUIView` initialized with its window state ivar.
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    if send_file_drop_event(window_state, FileDropEvent::Pending { position }) {
-        if is_source_window {
-            NSDragOperation::Move
-        } else {
-            NSDragOperation::Copy
-        }
+    if send_file_drop_event(window_state.clone(), FileDropEvent::Pending { position }) {
+        let effect = window_state.lock().file_drop_effect;
+        let source_mask = dragging_source_operation_mask(dragging_info);
+        resolve_drag_operation(effect, is_source_window, source_mask)
     } else {
         NSDragOperation::None
     }
 }
 
 extern "C" fn dragging_exited(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // SAFETY: `this` is a `GPUIView` initialized with its window state ivar.
     let window_state = unsafe { get_window_state(this) };
+    window_state.lock().file_drop_effect = None;
     send_file_drop_event(window_state, FileDropEvent::Exited);
 }
 
@@ -4259,7 +4288,13 @@ extern "C" fn perform_drag_operation(
     _: Sel,
     dragging_info: *mut AnyObject,
 ) -> Bool {
+    // SAFETY: `this` is a `GPUIView` initialized with its window state ivar.
     let window_state = unsafe { get_window_state(this) };
+    let effect = window_state.lock().file_drop_effect.take();
+    if effect == Some(FileDropEffect::None) {
+        send_file_drop_event(window_state, FileDropEvent::Exited);
+        return Bool::NO;
+    }
     let position = drag_event_position(&window_state, dragging_info);
     send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
 }
@@ -4284,7 +4319,9 @@ fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPa
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // SAFETY: `this` is a `GPUIView` initialized with its window state ivar.
     let window_state = unsafe { get_window_state(this) };
+    window_state.lock().file_drop_effect = None;
     send_file_drop_event(window_state, FileDropEvent::Exited);
 }
 
@@ -4736,5 +4773,38 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+
+    #[test]
+    fn resolve_drag_operation_respects_effect_source_and_mask() {
+        let all = NSDragOperation::Copy | NSDragOperation::Move | NSDragOperation::Link;
+        assert_eq!(
+            resolve_drag_operation(None, false, all),
+            NSDragOperation::Copy
+        );
+        assert_eq!(
+            resolve_drag_operation(None, true, all),
+            NSDragOperation::Move
+        );
+        assert_eq!(
+            resolve_drag_operation(Some(FileDropEffect::None), false, all),
+            NSDragOperation::None
+        );
+        assert_eq!(
+            resolve_drag_operation(Some(FileDropEffect::Copy), true, all),
+            NSDragOperation::Copy
+        );
+        assert_eq!(
+            resolve_drag_operation(Some(FileDropEffect::Move), false, all),
+            NSDragOperation::Move
+        );
+        assert_eq!(
+            resolve_drag_operation(Some(FileDropEffect::Link), false, all),
+            NSDragOperation::Link
+        );
+        assert_eq!(
+            resolve_drag_operation(Some(FileDropEffect::Move), false, NSDragOperation::Copy),
+            NSDragOperation::None
+        );
     }
 }

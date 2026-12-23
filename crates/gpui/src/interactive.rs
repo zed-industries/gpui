@@ -903,6 +903,21 @@ impl FileDragPaths {
     }
 }
 
+/// The drop operation reported to the operating system while external files
+/// are dragged over a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FileDropEffect {
+    /// Reject the drop.
+    None,
+    /// Copy the dragged files. This is the default when no effect is set explicitly.
+    #[default]
+    Copy,
+    /// Move the dragged files.
+    Move,
+    /// Create a link or shortcut to the dragged files.
+    Link,
+}
+
 /// A file drop event from the platform, generated when files are dragged and dropped onto the window.
 #[derive(Debug, Clone)]
 pub enum FileDropEvent {

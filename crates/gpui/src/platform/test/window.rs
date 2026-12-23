@@ -1,10 +1,11 @@
 use crate::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult, DisplayId,
-    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, platform::test::TestPlatform,
+    DrawOutcome, FileDropEffect, GpuSpecs, HeadlessAtlas, KeyDownEvent, Modifiers, NativeViewId,
+    Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size,
+    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -79,6 +80,7 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    file_drop_effect: FileDropEffect,
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -216,6 +218,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            file_drop_effect: FileDropEffect::default(),
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
     }
@@ -790,6 +793,10 @@ impl PlatformWindow for TestWindow {
             }
         }
         state.start_external_drag_result
+    }
+
+    fn set_file_drop_effect(&self, effect: FileDropEffect) {
+        self.0.lock().file_drop_effect = effect;
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}

@@ -63,10 +63,10 @@ use crate::linux::{
 };
 
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
+    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEffect, FileDropEvent,
+    FrameRequestSource, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
     WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
@@ -159,8 +159,12 @@ impl From<xim::ClientError> for EventHandlerError {
 
 #[derive(Debug, Default)]
 struct Xdnd {
+    target_window: xproto::Window,
     other_window: xproto::Window,
     drag_type: u32,
+    requested_action: u32,
+    drop_effect: Option<FileDropEffect>,
+    status_pending: bool,
     retrieved: bool,
     position: Point<Pixels>,
 }
@@ -281,6 +285,33 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+    }
+
+    pub(super) fn set_file_drop_effect(&self, window: xproto::Window, effect: FileDropEffect) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        let mut state = client.0.borrow_mut();
+        if state.xdnd_state.target_window != window || state.xdnd_state.other_window == 0 {
+            return;
+        }
+        state.xdnd_state.drop_effect = Some(effect);
+        if state.xdnd_state.status_pending {
+            return;
+        }
+        let (accepted, action) = xdnd_status_fields(
+            state.xdnd_state.drop_effect,
+            state.xdnd_state.requested_action,
+            &state.atoms,
+        );
+        xdnd_send_status(
+            &state.xcb_connection,
+            &state.atoms,
+            window,
+            state.xdnd_state.other_window,
+            accepted,
+            action,
+        );
     }
 
     pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -956,6 +987,8 @@ impl X11Client {
                 }
 
                 if event.type_ == state.atoms.XdndEnter {
+                    state.xdnd_state = Xdnd::default();
+                    state.xdnd_state.target_window = event.window;
                     state.xdnd_state.other_window = atom;
                     let atoms = &state.atoms;
                     let supported_text = [
@@ -997,6 +1030,8 @@ impl X11Client {
                             px(pos.win_y as f32 / state.scale_factor),
                         );
                     }
+                    state.xdnd_state.target_window = event.window;
+                    state.xdnd_state.requested_action = arg4;
                     if !state.xdnd_state.retrieved {
                         check_reply(
                             || "Failed to convert selection for drag and drop",
@@ -1010,28 +1045,53 @@ impl X11Client {
                         )
                         .log_err();
                     }
-                    xdnd_send_status(
-                        &state.xcb_connection,
-                        &state.atoms,
-                        event.window,
-                        state.xdnd_state.other_window,
-                        arg4,
-                    );
                     let position = state.xdnd_state.position;
+                    state.xdnd_state.status_pending = true;
                     drop(state);
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+                    let mut state = self.0.borrow_mut();
+                    state.xdnd_state.status_pending = false;
+                    if state.xdnd_state.target_window == event.window
+                        && state.xdnd_state.other_window != 0
+                    {
+                        let (accepted, action) = xdnd_status_fields(
+                            state.xdnd_state.drop_effect,
+                            state.xdnd_state.requested_action,
+                            &state.atoms,
+                        );
+                        xdnd_send_status(
+                            &state.xcb_connection,
+                            &state.atoms,
+                            event.window,
+                            state.xdnd_state.other_window,
+                            accepted,
+                            action,
+                        );
+                    }
                 } else if event.type_ == state.atoms.XdndDrop {
+                    let (accepted, action) = xdnd_status_fields(
+                        state.xdnd_state.drop_effect,
+                        state.xdnd_state.requested_action,
+                        &state.atoms,
+                    );
                     xdnd_send_finished(
                         &state.xcb_connection,
                         &state.atoms,
                         event.window,
                         state.xdnd_state.other_window,
+                        accepted,
+                        action,
                     );
                     let position = state.xdnd_state.position;
                     drop(state);
-                    window
-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                    if accepted {
+                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit {
+                            position,
+                        }));
+                    } else {
+                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
+                    }
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
                 }
             }
@@ -2420,17 +2480,33 @@ fn xdnd_preferred_atom(
     fallback.unwrap_or(x11rb::NONE)
 }
 
+fn xdnd_status_fields(
+    effect: Option<FileDropEffect>,
+    requested_action: u32,
+    atoms: &XcbAtoms,
+) -> (bool, u32) {
+    match effect {
+        None => (true, requested_action),
+        Some(FileDropEffect::None) => (false, x11rb::NONE),
+        Some(FileDropEffect::Copy) => (true, atoms.XdndActionCopy),
+        Some(FileDropEffect::Move) => (true, atoms.XdndActionMove),
+        Some(FileDropEffect::Link) => (true, atoms.XdndActionLink),
+    }
+}
+
 fn xdnd_send_finished(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
+    accepted: bool,
+    action: u32,
 ) {
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndFinished,
-        data: ClientMessageData::from([source, 1, atoms.XdndActionCopy, 0, 0]),
+        data: ClientMessageData::from([source, u32::from(accepted), action, 0, 0]),
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
@@ -2447,13 +2523,14 @@ fn xdnd_send_status(
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
+    accepted: bool,
     action: u32,
 ) {
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndStatus,
-        data: ClientMessageData::from([source, 1, 0, 0, action]),
+        data: ClientMessageData::from([source, u32::from(accepted), 0, 0, action]),
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
@@ -3284,5 +3361,32 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xdnd_status_fields_map_file_drop_effects() {
+        let atoms = XcbAtoms {
+            XdndActionCopy: 101,
+            XdndActionMove: 102,
+            XdndActionLink: 103,
+            ..Default::default()
+        };
+        assert_eq!(xdnd_status_fields(None, 999, &atoms), (true, 999));
+        assert_eq!(
+            xdnd_status_fields(Some(FileDropEffect::None), 999, &atoms),
+            (false, x11rb::NONE)
+        );
+        assert_eq!(
+            xdnd_status_fields(Some(FileDropEffect::Copy), 999, &atoms),
+            (true, atoms.XdndActionCopy)
+        );
+        assert_eq!(
+            xdnd_status_fields(Some(FileDropEffect::Move), 999, &atoms),
+            (true, atoms.XdndActionMove)
+        );
+        assert_eq!(
+            xdnd_status_fields(Some(FileDropEffect::Link), 999, &atoms),
+            (true, atoms.XdndActionLink)
+        );
     }
 }
