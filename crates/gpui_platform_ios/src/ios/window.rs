@@ -1004,6 +1004,11 @@ impl PlatformWindow for IosWindow {
         gpui::DrawOutcome::Presented
     }
 
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.renderer.lock().render_to_image(scene)
+    }
+
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
     }

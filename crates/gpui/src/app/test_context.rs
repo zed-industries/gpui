@@ -293,7 +293,9 @@ impl TestAppContext {
         V: 'static + Render,
     {
         let window = self.add_window(build_root_view);
-        let view = window.entity(self).unwrap();
+        let view = window
+            .entity(self)
+            .expect("failed to read test window root");
         let cx = VisualTestContext::from_window(window.into(), self);
         (view, cx)
     }
@@ -418,13 +420,11 @@ impl TestAppContext {
         self.run_until_parked()
     }
 
-    /// Dispatches a single keystroke without pumping the scheduler.
+    /// Presses and releases a key without pumping the scheduler. To hold a key down,
+    /// pass a [`KeyDownEvent`](crate::KeyDownEvent) to [`VisualTestContext::simulate_event`].
     #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx)
-        })
-        .expect("failed to dispatch keystroke to test window");
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
@@ -502,7 +502,7 @@ impl VisualTestContext {
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
             .update_window(self.window, |_, window, cx| f(window, cx))
-            .unwrap()
+            .expect("failed to update test window")
     }
 
     /// Creates a new VisualTestContext. You would typically shadow the passed in
@@ -684,6 +684,9 @@ impl VisualTestContext {
 
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready tasks after dispatch.
+    ///
+    /// The first mouse move hovers the window until it receives a
+    /// [`MouseExitEvent`](crate::MouseExitEvent). Entering and leaving redraw the window.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         let event = event.to_platform_input();
@@ -835,6 +838,61 @@ mod tests {
         drop(handle);
         reopen();
         assert_eq!(reopened.get(), 1);
+    }
+
+    #[test]
+    fn application_receives_opened_urls() {
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
+        let application = crate::Application::with_platform(platform.clone());
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        application.on_open_urls({
+            let opened = opened.clone();
+            move |urls| opened.borrow_mut().extend(urls)
+        });
+        let mut open_urls = platform
+            .open_urls_callback
+            .take()
+            .expect("the application registers its callback");
+        open_urls(vec!["example://one".into()]);
+        assert_eq!(opened.take(), ["example://one"]);
+    }
+
+    #[gpui::test]
+    async fn credentials_round_trip(cx: &mut TestAppContext) {
+        let (key, other_key) = ("com.example.app:one", "com.example.app:two");
+        let read = |key| cx.read(|cx| cx.read_credentials(key));
+        let write = |key, username, password: &[u8]| {
+            cx.read(|cx| cx.write_credentials(key, username, password))
+        };
+
+        assert_eq!(read(key).await.unwrap(), None);
+        write(key, "alice", b"first").await.unwrap();
+        write(other_key, "carol", b"other").await.unwrap();
+        write(key, "bob", b"second").await.unwrap();
+        assert_eq!(
+            read(key).await.unwrap(),
+            Some(("bob".into(), b"second".to_vec()))
+        );
+
+        cx.read(|cx| cx.delete_credentials(key)).await.unwrap();
+        assert_eq!(read(key).await.unwrap(), None);
+        assert_eq!(
+            read(other_key).await.unwrap(),
+            Some(("carol".into(), b"other".to_vec()))
+        );
+    }
+
+    #[gpui::test]
+    fn unavailable_and_recorded_platform_paths(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/tmp/revealed");
+        assert_eq!(cx.platform().revealed_path(), None);
+        cx.read(|cx| {
+            cx.reveal_path(&path);
+            assert!(cx.app_path().is_err());
+            assert!(cx.path_for_auxiliary_executable("helper").is_err());
+        });
+        assert_eq!(cx.platform().revealed_path(), Some(path));
     }
 
     #[test]

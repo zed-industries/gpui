@@ -18,12 +18,20 @@ Omit `.with_renderer_factory(...)` for tests that previously used `new` or
 asset source. Use `open_headless_window` instead of `open_window` to create
 a hidden, unfocused window with the same fallible constructor.
 
-`capture_screenshot` delivers one pending frame for that window before
-readback. This can run next-frame callbacks and change the captured scene.
-Use `Window::render_to_image()` to read the last rendered scene without a tick.
-Call `run_until_parked` separately to settle tasks. Import
-`gpui::AppContext` for `update_window`, and use the executor accessors instead
-of the former public executor fields. With `gpui::TestBackgroundExecutorExt`
-in scope, use `cx.background_executor()` to advance the clock or change parking
-behavior. To simulate a scale change, look up the test window with
-`cx.platform().window(window)` and call `simulate_scale_factor_change` on it.
+Screenshot capture requires a factory that returns `Ok(Some(renderer))`.
+`cx.capture_screenshot(window.into())` delivers one pending frame for that
+window before readback. This can run next-frame callbacks. Call
+`cx.run_until_parked()` separately to settle tasks. To read the last rendered
+scene without a tick, use `window.render_to_image()` inside a window update.
+
+Import `gpui::AppContext` for `update_window`. Move `advance_clock`,
+`allow_parking` and `forbid_parking` to `cx.background_executor()` with
+`gpui::TestBackgroundExecutorExt` in scope. For a typed window handle, replace
+`cx.simulate_window_scale_factor_change(window.into(), scale)` with:
+
+```rust
+cx.platform()
+    .window(window.into())
+    .expect("open headless window")
+    .simulate_scale_factor_change(scale);
+```

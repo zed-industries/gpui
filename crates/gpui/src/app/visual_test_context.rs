@@ -8,14 +8,19 @@ use crate::{
 use gpui_scheduler::TestRuntime;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
-/// A test context that uses real macOS rendering instead of mocked rendering.
+/// A test context that uses native windows and rendering instead of mocked rendering.
 /// This is used for visual tests that need to capture actual screenshots.
 ///
 /// Unlike `TestAppContext` which uses `TestPlatform` with mocked rendering,
-/// `VisualTestAppContext` uses the real `MacPlatform` to produce actual rendered output.
+/// `VisualTestAppContext` wraps the platform's real backend, such as
+/// `gpui_platform::visual_test_platform()`, to produce actual rendered output. Construct it on
+/// the main thread. Linux and FreeBSD need a Wayland or X11 display.
+///
+/// The backend's crate must be built with its `test-support` feature, which
+/// `gpui_platform/test-support` turns on.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user. Screenshots come from GPUI's own render through
+/// where the platform lets applications choose a position. Screenshots come from GPUI's own render through
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
@@ -37,11 +42,11 @@ impl VisualTestAppContext {
         &self.platform
     }
 
-    /// Creates a new `VisualTestAppContext` with real macOS platform rendering
+    /// Creates a new `VisualTestAppContext` with the platform's real rendering
     /// and deterministic task scheduling.
     ///
     /// This provides:
-    /// - Real Metal/compositor rendering for accurate screenshots
+    /// - Real GPU rendering for accurate screenshots
     /// - Deterministic task scheduling
     /// - Controllable time via `advance_clock`
     ///
@@ -74,7 +79,9 @@ impl VisualTestAppContext {
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display.
+    /// The window is requested at (-10000, -10000) so it's not visible on any display. Wayland
+    /// ignores the position, but never shows a window that hasn't presented a frame. An X11
+    /// window manager may move the window onto a display.
     /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
     /// to a texture.
     ///
@@ -163,13 +170,10 @@ impl VisualTestAppContext {
         self.run_until_parked();
     }
 
-    /// Dispatches a single keystroke to a window.
+    /// Presses and releases a key in a window.
     #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx);
-        })
-        .expect("failed to dispatch keystroke to test window");
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Simulates typing text input on the given window.
@@ -265,7 +269,7 @@ impl VisualTestAppContext {
 
     /// Captures a screenshot of the specified window using direct texture capture.
     ///
-    /// This renders the scene to a Metal texture and reads the pixels directly,
+    /// This renders the scene to an offscreen texture and reads the pixels directly,
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
@@ -310,5 +314,29 @@ mod tests {
             .expect("close visual test window");
         assert!(cx.capture_screenshot(window).is_err());
         cx.simulate_click(window, point(px(10.), px(10.)), Modifiers::none());
+    }
+
+    #[test]
+    fn last_visual_context_cancels_pending_tasks_before_the_leak_check() {
+        let platform_runtime = crate::test::new_runtime(0);
+        let mut cx = VisualTestAppContext::new(TestPlatform::new(
+            platform_runtime.scheduler().foreground().into(),
+        ));
+        let entity = cx.new(|_| ());
+        let (wake, woken) = futures::channel::oneshot::channel::<()>();
+        cx.application_handle()
+            .foreground_executor()
+            .spawn(async move {
+                woken.await.ok();
+                drop(entity);
+            })
+            .detach();
+        cx.run_until_parked();
+
+        let clone = cx.clone();
+        drop(cx);
+        assert!(!wake.is_canceled());
+        drop(clone);
+        assert!(wake.is_canceled());
     }
 }

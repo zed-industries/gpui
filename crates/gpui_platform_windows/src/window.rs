@@ -441,7 +441,10 @@ impl WindowsWindowState {
 
     fn restore_frame(&self) -> RestoreFrame {
         match self.restore.get() {
-            Some(Restore::Maximized(frame) | Restore::Fullscreen { frame, .. }) => frame,
+            // After a drag to the top of the screen maximizes the window, Windows
+            // corrects the restore position without sending WM_MOVE or WM_SIZE.
+            Some(Restore::Maximized(frame)) => self.normal_placement().unwrap_or(frame),
+            Some(Restore::Fullscreen { frame, .. }) => frame,
             None => {
                 let display = self.display.get();
                 RestoreFrame {
@@ -475,7 +478,7 @@ impl WindowsWindowState {
     fn window_bounds(&self) -> WindowBounds {
         match self.restore.get() {
             Some(Restore::Fullscreen { frame, .. }) => WindowBounds::Fullscreen(frame.logical()),
-            Some(Restore::Maximized(frame)) => WindowBounds::Maximized(frame.logical()),
+            Some(Restore::Maximized(_)) => WindowBounds::Maximized(self.restore_frame().logical()),
             None => WindowBounds::Windowed(self.bounds()),
         }
     }
@@ -840,10 +843,15 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
-        // Both show the window in the state it was created in, while
-        // `SW_SHOWNOACTIVATE` would restore a maximized window.
         let show = if params.show && !params.focus {
+            // Keeps the state the window was created in, while
+            // `SW_SHOWNOACTIVATE` would restore a maximized window.
             SW_SHOWNA
+        } else if this.state.is_maximized() {
+            // For a process's first `SW_SHOW`, Windows uses the launcher's show
+            // command instead. Explorer passes `SW_SHOWNORMAL`, which would
+            // restore the window.
+            SW_SHOWMAXIMIZED
         } else {
             SW_SHOW
         };
@@ -3928,6 +3936,49 @@ mod tests {
     }
 
     #[test]
+    fn saved_bounds_follow_a_restore_position_windows_changes_after_maximizing()
+    -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        // Dragging a window to the top of the screen maximizes it while its restore
+        // position is still where the drag left it, above the screen. Windows
+        // corrects that position later, without sending WM_MOVE or WM_SIZE.
+        let (saved, fullscreen, restored, notifications) =
+            inspect_window(WindowBounds::Windowed, None, async |cx, hwnd, _| {
+                update_and_wait(cx, |window| {
+                    let mut dragged = window.bounds();
+                    dragged.origin.y = px(-16.);
+                    window.set_bounds(dragged, None);
+                })
+                .await;
+                maximize(hwnd);
+                let events = observe_bounds(cx, |_| ());
+                let mut placement = super::WINDOWPLACEMENT {
+                    length: std::mem::size_of::<super::WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: The HWND is live and the placement has the required length.
+                unsafe {
+                    super::GetWindowPlacement(hwnd, &mut placement).unwrap();
+                    placement.rcNormalPosition.top += 128;
+                    placement.rcNormalPosition.bottom += 128;
+                    super::SetWindowPlacement(hwnd, &placement).unwrap();
+                }
+                let notifications = events.update(cx, |events, _| events.len());
+                let saved = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let fullscreen = save(cx).0;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                restore(hwnd);
+                (saved, fullscreen, save(cx).0.get_bounds(), notifications)
+            })?;
+        assert_eq!(notifications, 0, "the correction must be silent");
+        assert_eq!(saved, WindowBounds::Maximized(restored));
+        assert_eq!(fullscreen, WindowBounds::Fullscreen(restored));
+        Ok(())
+    }
+
+    #[test]
     fn maximize_keeps_the_windowed_frame_when_the_hwnd_dpi_differs() -> anyhow::Result<()> {
         use gpui::WindowBounds;
 
@@ -4509,6 +4560,120 @@ mod tests {
                 assert_eq!(system_backdrop(previous, next), None);
             }
         }
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn maximized_window_stays_maximized_when_launched_from_the_shell() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::{os::windows::process::CommandExt, process::Command, rc::Rc};
+        use windows::{
+            Win32::{
+                Foundation::{GENERIC_ALL, HWND},
+                System::StationsAndDesktops::{
+                    CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop,
+                },
+                UI::WindowsAndMessaging::{
+                    IsWindowVisible, IsZoomed, PostQuitMessage, SW_SHOWNORMAL,
+                },
+            },
+            core::w,
+        };
+
+        const CHILD_ENV: &str = "GPUI_TEST_MAXIMIZED_SHELL_LAUNCH";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Only a process's first `ShowWindow` call uses the show command its
+            // launcher supplied, so open the window in a process of its own.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the test thread has nothing else to do while the child runs"
+            )]
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "window::tests::maximized_window_stays_maximized_when_launched_from_the_shell",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .show_window(SW_SHOWNORMAL.0 as u16)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child failed\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+
+        // Showing the window activates it. Use a separate desktop so it doesn't
+        // take activation from windows in tests that run at the same time.
+        // SAFETY: This thread has no windows yet, and the desktop handle stays
+        // open until the process exits.
+        unsafe {
+            let desktop = CreateDesktopW(
+                w!("gpui-test-maximized-shell-launch"),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )?;
+            SetThreadDesktop(desktop)?;
+        }
+
+        let maximized = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let maximized = maximized.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Maximized(bounds)),
+                    ..Default::default()
+                };
+                let hwnd = Rc::new(Cell::new(HWND::default()));
+                let window = cx.open_window(options, {
+                    let hwnd = hwnd.clone();
+                    move |window, cx| {
+                        let RawWindowHandle::Win32(handle) =
+                            HasWindowHandle::window_handle(window).unwrap().as_raw()
+                        else {
+                            unreachable!()
+                        };
+                        hwnd.set(HWND(handle.hwnd.get() as _));
+                        cx.new(|_| Empty)
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    if window.await.is_ok() {
+                        let hwnd = hwnd.get();
+                        // SAFETY: The window stays open until the app quits.
+                        while !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                        }
+                        // SAFETY: As above.
+                        maximized.set(Some(unsafe { IsZoomed(hwnd) }.as_bool()));
+                    }
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        if !headless.get() {
+            assert!(maximized.take().expect("window did not open"));
+        }
+        Ok(())
     }
 
     #[test]

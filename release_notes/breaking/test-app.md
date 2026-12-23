@@ -33,27 +33,34 @@ assert_eq!(cx.window_title().as_deref(), Some("Ready"));
 ```
 
 Use the typed `WindowHandle` to update or read a root view (`update`,
-`read_with`) or get its entity (`entity`). Use `VisualTestContext` for
-input, resize and window inspection. Pass `Modifiers::none()` to mouse
-helpers for unmodified input. Mouse moves also take the pressed button:
+`read_with`) or get its entity (`entity`). All three return a `Result`.
+Keep the app or its [owned visual context](#owned-visual-test-context)
+alive. A `WindowHandle` alone does not keep the app alive.
+
+Use `VisualTestContext` for input, resize and window inspection.
+Pass `Modifiers::none()` to mouse helpers for unmodified input.
+Mouse moves also take the pressed button:
 use `cx.simulate_mouse_move(position, None, Modifiers::none())` for a hover
 or pass `Some(MouseButton::Left)` instead of `None` for a drag.
-`simulate_click` sends a primary click; to
-click another button, call `simulate_mouse_down` and `simulate_mouse_up`
-with that button. Use `cx.new(...)` from `AppContext` to create an entity
-and `Entity::update` or `Entity::read_with` to access it.
+`simulate_click` sends a primary click. To click another button, call
+`simulate_mouse_down` and `simulate_mouse_up` with that button.
+Use `cx.simulate_scroll(position, delta)` for trackpad scrolling.
 
 `simulate_input` types literal text, one event per character, without extra
 leading or trailing events. Use `simulate_keystrokes` for key names and
-shortcuts. It accepts whitespace between keys and reports the invalid token
-if parsing fails. Deactivating a closed visual window now panics.
+shortcuts, including a single key. Both helpers drain ready tasks after the
+sequence, not between keys. Deactivating a closed visual window now panics.
 
 Unlike `TestApp::update` and `TestAppWindow::update`, app and window updates
 flush synchronous effects without draining ready tasks. Call `run_until_parked()`
-for tasks only, `run_frame()` for one scheduled display tick or
-`run_until_parked_with_frame()` for tasks before and after the tick.
-Use `cx.background_executor().spawn(...)` for background work. Import
-`gpui::TestBackgroundExecutorExt` for `cx.background_executor().advance_clock(...)`.
+for tasks only or [drive a frame](#simulated-frame-delivery) to check layout.
+To preserve `TestAppWindow::draw()` without presenting, use
+`cx.update(|window, app| window.draw(app).clear(app))`.
+
+Use `app.new(...)` from `AppContext` to create an entity and `Entity::update`
+or `Entity::read_with` to access it. Replace `app.background_spawn(future)`
+with `app.background_executor().spawn(future)`. Import
+`gpui::TestBackgroundExecutorExt` for `app.background_executor().advance_clock(...)`.
 
 For custom window options, `ApplicationHandle::open_window` takes a builder
 that returns an entity, not a view, and returns a `Result`:
@@ -69,12 +76,3 @@ let window = app
     .expect("open test window");
 let mut cx = VisualTestContext::from_window(window.into(), &app);
 ```
-
-Replace `TestAppWindow::draw()` with
-`cx.platform_window().force_frame()` on the visual context for a forced
-redraw and presentation. To draw without presenting, use
-`cx.update(|window, app| window.draw(app).clear(app))`.
-Use `cx.simulate_scroll(position, delta)` for trackpad scrolling.
-
-An owned `VisualTestContext` keeps the app alive after you drop the parent
-`TestAppContext`. A `WindowHandle` alone does not keep the app alive.

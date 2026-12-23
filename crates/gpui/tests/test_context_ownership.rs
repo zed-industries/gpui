@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 
 use futures::{FutureExt as _, channel::oneshot};
-use gpui::{AppContext as _, Empty, TestAppContext, WindowContext as _, px, size};
+use gpui::{AppAccessError, AppContext as _, Empty, TestAppContext, WindowContext as _, px, size};
 use gpui_scheduler::TestRuntime;
 use std::{
     cell::{Cell, RefCell},
@@ -31,6 +31,54 @@ fn text_is_literal_and_key_sequences_ignore_extra_whitespace() {
     assert_eq!(sequence.len(), 2);
     assert_eq!(sequence[0].key, "left");
     assert_eq!(sequence[1].key, "right");
+}
+
+#[gpui::test]
+fn visual_contexts_share_the_app_until_the_last_owner_drops(cx: &TestAppContext) {
+    let mut app = cx.new_app();
+    let (root, mut first) = app.add_window_view(|_, _| Empty);
+    let mut second = app.add_empty_window();
+    let window = first.window_handle().downcast::<Empty>().unwrap();
+    let weak = app.to_async();
+    drop(app);
+
+    first.update(|_, app| {
+        assert!(window.entity(app).is_err());
+        assert!(matches!(
+            weak.try_read(|_| ()),
+            Err(AppAccessError::Borrowed { .. })
+        ));
+    });
+    drop(first);
+    second.update(|_, app| assert_eq!(window.entity(app).unwrap(), root));
+    drop(root);
+    drop(second);
+    assert!(matches!(
+        weak.try_read(|_| ()),
+        Err(AppAccessError::Released)
+    ));
+}
+
+#[gpui::test]
+fn dropping_a_sibling_context_does_not_request_quit(cx: &TestAppContext) {
+    let sibling = cx.new_app();
+    let handle = sibling.application_handle().clone();
+    let quit = Rc::new(Cell::new(false));
+    let _subscription = sibling.read(|app| {
+        let quit = quit.clone();
+        app.on_app_quit(move |_| {
+            quit.set(true);
+            async {}
+        })
+    });
+
+    drop(sibling);
+    cx.run_until_parked();
+    assert!(!quit.get());
+
+    handle.update(|app| app.quit());
+    cx.run_until_parked();
+    assert!(quit.get());
 }
 
 #[gpui::test]

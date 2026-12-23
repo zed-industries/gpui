@@ -44,6 +44,10 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+mod headless;
+
+pub use headless::HeadlessWindows;
+
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
 pub mod popup;
 
@@ -60,7 +64,7 @@ mod threaded_dispatcher;
 )]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
 use crate::{
@@ -227,7 +231,7 @@ pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
 
 /// Keeps an operating system activity, such as an idle sleep inhibitor, alive until dropped.
@@ -390,7 +394,7 @@ cfg_select! {
 /// A display mode for [`App::request_windowing`] to switch to.
 #[derive(Clone, Debug)]
 pub enum WindowingRequest {
-    /// No display server. Windows lay out and handle input but draw nothing.
+    /// No display server. Windows lay out and run frames but show nothing.
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
@@ -405,7 +409,7 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 0;
         /// Connected to an X server.
         const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
+        /// No display server. Windows lay out and run frames but show nothing.
         const HEADLESS = 1 << 2;
     }
 }
@@ -641,21 +645,26 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem>;
-    fn write_to_clipboard(&self, item: ClipboardItem);
+    /// Reads the current contents of the given clipboard.
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem>;
+    /// Replaces the contents of the given clipboard.
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem);
 
     /// Sets the order for choosing between representations of one clipboard image.
     fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
 
-    /// Reads the clipboard, resolving once its contents are available.
+    /// Reads the given clipboard, resolving once its contents are available.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
     /// (e.g. the browser's async clipboard API) override this method; on those
-    /// platforms [`Platform::read_from_clipboard`] cannot return the clipboard
+    /// platforms [`Platform::read_clipboard`] cannot return the clipboard
     /// contents, so callers that can await should prefer this method.
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        Task::ready(Ok(self.read_from_clipboard()))
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        Task::ready(Ok(self.read_clipboard(kind)))
     }
 
     /// Stores credentials under an application-supplied key.
@@ -709,11 +718,6 @@ pub trait Platform: 'static {
     #[cfg(target_os = "macos")]
     fn unhide_other_apps(&self);
 
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem);
-
     // endregion: macOS
 
     // region: Windows
@@ -728,15 +732,6 @@ pub trait Platform: 'static {
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>>;
 
     // endregion: Windows
-
-    // region: Linux and FreeBSD
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem>;
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem);
-
-    // endregion: Linux and FreeBSD
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
@@ -3584,6 +3579,24 @@ pub enum CursorStyle {
     ContextualMenu,
 }
 
+/// A clipboard provided by the operating system.
+///
+/// Variants exist only on the targets that provide them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipboardKind {
+    /// The clipboard used by explicit cut, copy and paste commands.
+    Standard,
+    /// The primary selection, which holds the most recently selected text and is
+    /// usually pasted with a middle click.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    Primary,
+    /// The [find pasteboard], which shares the current search string between apps.
+    ///
+    /// [find pasteboard]: https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
+    #[cfg(target_os = "macos")]
+    Find,
+}
+
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
@@ -3591,7 +3604,7 @@ pub struct ClipboardItem {
     pub entries: Vec<ClipboardEntry>,
 }
 
-/// An error produced by [`Platform::read_from_clipboard_async`].
+/// An error produced by [`Platform::read_clipboard_async`].
 ///
 /// Callers surface these failures to users, so the variants distinguish
 /// conditions that call for different user-facing guidance.
