@@ -1,10 +1,13 @@
 //! Deliver events through the native backend, not GPUI's simulated input path.
-use crate::{desktop::window_options, driver, test};
+use crate::{desktop::window_options, driver, macos::native_view, test};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    AsyncApp, FocusHandle, MouseButton, Pixels, Point, ScrollDelta, ScrollSource, Window,
-    WindowHandle, div, point, prelude::*, px,
+    App, AsyncApp, ClickEvent, FocusHandle, MouseButton, Pixels, Point, ScrollDelta, ScrollSource,
+    Window, WindowHandle, div, point, prelude::*, px,
 };
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_foundation::NSPoint;
+use std::{cell::RefCell, rc::Rc};
 
 mod capture;
 pub(crate) mod ime;
@@ -155,4 +158,72 @@ async fn wheel_preserves_axis_direction_and_position(cx: &mut AsyncApp) {
 
 pub(crate) fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
     position.map(|value| (value.as_f32() * scale).round() as i32)
+}
+
+struct ClickRecorder {
+    clicks: Rc<RefCell<Vec<(MouseButton, MouseButton)>>>,
+}
+
+impl Render for ClickRecorder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.clicks.clone();
+        let record = move |event: &ClickEvent, _: &mut Window, _: &mut App| {
+            if let ClickEvent::Mouse(event) = event {
+                clicks
+                    .borrow_mut()
+                    .push((event.down.button, event.up.button));
+            }
+        };
+        div()
+            .id("target")
+            .size_full()
+            .on_click(record.clone())
+            .on_aux_click(record)
+    }
+}
+
+#[test]
+async fn control_changes_during_press_keep_its_button(cx: &mut AsyncApp) {
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let handle = input_window(cx, {
+        let clicks = clicks.clone();
+        move |_| ClickRecorder { clicks }
+    })
+    .await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let window_number = view.window().unwrap().windowNumber();
+    let location = NSPoint::new(20., view.bounds().size.height - 20.);
+    let mouse_event = |event_type: NSEventType, modifiers: NSEventModifierFlags| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            event_type,
+            location,
+            modifiers,
+            0.,
+            window_number,
+            None,
+            0,
+            1,
+            1.,
+        )
+        .unwrap()
+    };
+
+    let control = NSEventModifierFlags::Control;
+    let none = NSEventModifierFlags::empty();
+    for (press, release, expected) in [
+        (control, none, MouseButton::Right),
+        (control, control, MouseButton::Right),
+        (none, none, MouseButton::Left),
+        (none, control, MouseButton::Left),
+    ] {
+        view.mouseDown(&mouse_event(NSEventType::LeftMouseDown, press));
+        view.mouseUp(&mouse_event(NSEventType::LeftMouseUp, release));
+        assert_eq!(
+            clicks.take(),
+            [(expected, expected)],
+            "press {press:?}, release {release:?}"
+        );
+    }
 }

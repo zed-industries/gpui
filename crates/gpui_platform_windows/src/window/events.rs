@@ -117,15 +117,15 @@ impl WindowsWindowInner {
             WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
             WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
             WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
-            WM_XBUTTONDOWN => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
-            }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
-            WM_XBUTTONUP => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
-            }
+            WM_XBUTTONDOWN => xbutton(wparam).map_or(Some(1), |button| {
+                self.handle_mouse_down_msg(handle, button, lparam)
+            }),
+            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, wparam, lparam),
+            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, wparam, lparam),
+            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam),
+            WM_XBUTTONUP => xbutton(wparam).map_or(Some(1), |button| {
+                self.handle_mouse_up_msg(handle, button, wparam, lparam)
+            }),
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
@@ -521,11 +521,17 @@ impl WindowsWindowInner {
         &self,
         handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // Releasing capture while another button is still held would send that
+        // button's release to whichever window is under the cursor, leaving its
+        // press unmatched in GPUI.
+        let held_buttons = MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+        let any_button_held = wparam.loword() as u32 & held_buttons.0 != 0;
         // Client presses take the capture too; keep it while a caption press
-        // still owns it.
-        if !self.state.caption_button_press.get().is_held() {
+        // or another held mouse button still owns it.
+        if !self.state.caption_button_press.get().is_held() && !any_button_held {
             // SAFETY: Release the client press's capture on the receiving UI thread.
             unsafe { ReleaseCapture().log_err() };
         }
@@ -617,21 +623,6 @@ impl WindowsWindowInner {
         }));
         self.state.callbacks.input.set(Some(func));
         Some(result)
-    }
-
-    fn handle_xbutton_msg(
-        &self,
-        handle: HWND,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        handler: impl Fn(&Self, HWND, MouseButton, LPARAM) -> Option<isize>,
-    ) -> Option<isize> {
-        let nav_dir = match wparam.hiword() {
-            XBUTTON1 => NavigationDirection::Back,
-            XBUTTON2 => NavigationDirection::Forward,
-            _ => return Some(1),
-        };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
     }
 
     fn handle_mouse_wheel_msg(
@@ -1935,6 +1926,14 @@ pub(super) fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+fn xbutton(wparam: WPARAM) -> Option<MouseButton> {
+    match wparam.hiword() {
+        XBUTTON1 => Some(MouseButton::Navigate(NavigationDirection::Back)),
+        XBUTTON2 => Some(MouseButton::Navigate(NavigationDirection::Forward)),
+        _ => None,
     }
 }
 

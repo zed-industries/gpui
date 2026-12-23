@@ -2860,7 +2860,17 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
+                            // A stopped release never reaches the bubble phase to take this.
+                            captured_mouse_down = None;
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            // Releasing a different button (e.g. right while left is
+                            // held) must neither complete nor cancel the pending press.
+                            if pending_mouse_down
+                                .as_ref()
+                                .is_some_and(|mouse_down| mouse_down.button != event.button)
+                            {
+                                return;
+                            }
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
                                 window.refresh();
@@ -6517,5 +6527,127 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[test]
+    fn releasing_other_mouse_button_does_not_complete_pending_click() {
+        let (mut cx, window, clicks, _focus_a, _focus_b) = setup_keyboard_activation_test();
+        let position = point(px(10.), px(10.));
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let mut dispatch_and_draw = |event: crate::PlatformInput| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        dispatch_and_draw(
+            MouseMoveEvent {
+                position,
+                ..Default::default()
+            }
+            .to_platform_input(),
+        );
+        dispatch_and_draw(
+            MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        dispatch_and_draw(
+            MouseDownEvent {
+                position,
+                button: MouseButton::Right,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        dispatch_and_draw(
+            MouseUpEvent {
+                position,
+                button: MouseButton::Right,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+        );
+        assert!(clicks.borrow().is_empty());
+
+        dispatch_and_draw(
+            MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+        );
+        assert_eq!(*clicks.borrow(), ["a"]);
+    }
+
+    struct StoppedReleaseTest {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for StoppedReleaseTest {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let parent_events = self.events.clone();
+            let child_events = self.events.clone();
+            div()
+                .id("parent")
+                .size_full()
+                .on_click(move |_, _, _| parent_events.borrow_mut().push("click"))
+                .child(
+                    div()
+                        .size_full()
+                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                            child_events.borrow_mut().push("stopped");
+                            cx.stop_propagation();
+                        }),
+                )
+        }
+    }
+
+    #[test]
+    fn stopped_click_does_not_fire_on_next_release_before_redraw() {
+        let mut cx = TestAppContext::single();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let events = events.clone();
+            move |_, _| StoppedReleaseTest { events }
+        });
+        let position = point(px(10.), px(10.));
+        let mouse_down = |button| MouseDownEvent {
+            position,
+            button,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let mouse_up = |button| MouseUpEvent {
+            position,
+            button,
+            modifiers: Default::default(),
+            click_count: 1,
+        };
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(mouse_down(MouseButton::Left).to_platform_input(), cx);
+            window.dispatch_event(mouse_down(MouseButton::Right).to_platform_input(), cx);
+            window.dispatch_event(mouse_up(MouseButton::Left).to_platform_input(), cx);
+            window.dispatch_event(mouse_up(MouseButton::Right).to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(*events.borrow(), ["stopped"]);
     }
 }
