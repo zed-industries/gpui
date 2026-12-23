@@ -34,7 +34,11 @@
 
   @supports (animation-timeline: scroll(self x)) {
     [data-markdown-prose] figure[data-rehype-pretty-code-figure] > pre {
-      animation: code-overflow step-end both;
+      /* Keep Lightning CSS from folding the timeline into an invalid shorthand.
+         https://github.com/parcel-bundler/lightningcss/issues/1369 */
+      animation-name: code-overflow;
+      animation-timing-function: step-end;
+      animation-fill-mode: both;
       animation-timeline: scroll(self x);
     }
 
