@@ -20,6 +20,32 @@
     background-color: light-dark(var(--color-white), var(--color-neutral-950));
     border: 1px solid var(--site-border);
     border-radius: var(--radius-sm);
+
+    /* The scroll mask would clip the pre's focus outline. */
+    &:has(> pre:focus-visible) {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+    }
+
+    & > pre:focus-visible {
+      outline: none;
+    }
+  }
+
+  @supports (animation-timeline: scroll(self x)) {
+    [data-markdown-prose] figure[data-rehype-pretty-code-figure] > pre {
+      animation: code-overflow step-end both;
+      animation-timeline: scroll(self x);
+    }
+
+    @keyframes code-overflow {
+      from {
+        mask-image: linear-gradient(to left, transparent, black 1.5rem);
+      }
+      to {
+        mask-image: none;
+      }
+    }
   }
 
   [data-markdown-prose] :not(pre) > code:not(:where(.not-prose, .not-prose *)) {
