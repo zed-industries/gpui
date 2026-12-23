@@ -1,6 +1,6 @@
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
-    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::DropThread,
+    Scheduler, SessionId, TestClock, ThreadPriority, Timer, executor::discard_local,
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
@@ -41,7 +41,8 @@ const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 /// to.
 ///
 /// Executors and scheduler handles may outlive the runtime. They can still read
-/// the clock, but new tasks are cancelled without being polled.
+/// the clock, but new tasks are cancelled without being polled. Session tasks
+/// submitted from another thread are leaked instead, so awaiting them hangs.
 pub struct TestRuntime {
     scheduler: Arc<TestScheduler>,
     not_send: PhantomData<Rc<()>>,
@@ -582,28 +583,21 @@ impl TestScheduler {
         );
     }
 
-    pub(crate) fn schedule_session(
-        &self,
-        session_id: SessionId,
-        runnable: Runnable<RunnableMeta>,
-        drop_thread: DropThread,
-    ) {
-        self.schedule(Some(session_id), Priority::default(), runnable, drop_thread);
-    }
-
     fn schedule(
         &self,
         session_id: Option<SessionId>,
         priority: Priority,
         runnable: Runnable<RunnableMeta>,
-        drop_thread: DropThread,
     ) {
         let mut state = self.state.lock();
         match state.phase {
             Phase::Running | Phase::Closing => {}
             Phase::Closed | Phase::Finished => {
                 drop(state);
-                drop_thread.discard(runnable, self.thread.id());
+                match session_id {
+                    Some(_) => discard_local(runnable, self.thread.id()),
+                    None => drop(runnable),
+                }
                 assert_correct_thread(&self.thread, &mut self.state.lock());
                 return;
             }
@@ -828,7 +822,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         _policy: LocalDispatch,
     ) {
-        self.schedule_session(session_id, runnable, DropThread::Session);
+        self.schedule(Some(session_id), Priority::default(), runnable);
     }
 
     fn schedule_background_with_priority(
@@ -836,7 +830,7 @@ impl Scheduler for TestScheduler {
         runnable: Runnable<RunnableMeta>,
         priority: Priority,
     ) {
-        self.schedule(None, priority, runnable, DropThread::Any);
+        self.schedule(None, priority, runnable);
     }
 
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
@@ -916,10 +910,12 @@ impl Scheduler for TestScheduler {
         let session_id = self.allocate_session_id();
         let weak_scheduler = Arc::downgrade(&self);
         let thread = self.thread.id();
-        crate::DedicatedExecutor::simulated(session_id, move |runnable, drop_thread| {
+        crate::DedicatedExecutor::simulated(session_id, move |runnable| {
             match weak_scheduler.upgrade() {
-                Some(scheduler) => scheduler.schedule_session(session_id, runnable, drop_thread),
-                None => drop_thread.discard(runnable, thread),
+                Some(scheduler) => {
+                    scheduler.schedule_local(session_id, runnable, LocalDispatch::Normal)
+                }
+                None => discard_local(runnable, thread),
             }
         })
     }

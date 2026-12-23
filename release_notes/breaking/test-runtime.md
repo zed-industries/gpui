@@ -26,7 +26,9 @@ runtime.finish();
 
 `finish` also panics if the scheduler saw nondeterministic activity. Dropping
 the runtime only cancels tasks. Executors that outlive it can still read the
-clock, but tasks spawned on them are cancelled without running. Replace
+clock, but tasks spawned on them are cancelled without running. Don't await a
+task that another thread spawned through a `SendLocalExecutor` or on a dedicated
+session after that, because it never finishes. Replace
 `scheduler.drain_tasks()` with dropping the runtime. Don't drop the runtime
 early, as in `TestRuntime::new(config).scheduler().foreground()`.
 

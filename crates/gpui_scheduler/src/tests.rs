@@ -1933,59 +1933,6 @@ fn work_submitted_after_the_runtime_is_cancelled_without_running() {
 }
 
 #[test]
-fn send_futures_submitted_from_another_thread_after_the_runtime_are_cancelled() {
-    // Returns the executor too, so that dropping it isn't what cancels the task.
-    type Submit = Box<dyn FnOnce(DropProbe) -> (Task<()>, Option<DedicatedExecutor>) + Send>;
-    type Prepare = fn(&TestRuntime) -> Submit;
-    let submits: [(&str, Prepare); 5] = [
-        ("background", |runtime| {
-            let background = runtime.scheduler().background();
-            Box::new(move |probe| (background.spawn(async move { drop(probe) }), None))
-        }),
-        ("send local", |runtime| {
-            let local = runtime.scheduler().foreground().to_send();
-            Box::new(move |probe| (local.spawn(async move { drop(probe) }), None))
-        }),
-        ("dedicated", |runtime| {
-            let background = runtime.scheduler().background();
-            Box::new(move |probe| {
-                let task = background.spawn_dedicated(move |_| async move { drop(probe) });
-                (task, None)
-            })
-        }),
-        ("dedicated executor", |runtime| {
-            let background = runtime.scheduler().background();
-            let dedicated = background.dedicated().executor();
-            Box::new(move |probe| {
-                let task = dedicated.spawn(async move { drop(probe) });
-                drop(background);
-                (task, Some(dedicated))
-            })
-        }),
-        ("dedicated executor without a scheduler", |runtime| {
-            let dedicated = runtime.scheduler().background().dedicated().executor();
-            Box::new(move |probe| {
-                let task = dedicated.spawn(async move { drop(probe) });
-                (task, Some(dedicated))
-            })
-        }),
-    ];
-    for (name, prepare) in submits {
-        let runtime = TestRuntime::new(TestSchedulerConfig::default());
-        let submit = prepare(&runtime);
-        drop(runtime);
-
-        let probe = DropProbe::new();
-        let task_probe = probe.share();
-        let (task, _dedicated) = std::thread::spawn(move || submit(task_probe))
-            .join()
-            .unwrap();
-        assert_eq!(probe.drops.lock().len(), 1, "{name}");
-        assert_eq!(task.fallible().now_or_never(), Some(None), "{name}");
-    }
-}
-
-#[test]
 fn tasks_spawned_by_destructors_during_teardown_never_run() {
     for outer in OuterTask::ALL {
         for use_blocking_threads in [false, true] {
