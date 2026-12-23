@@ -340,20 +340,21 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_parked_work_after_executor_drop_runs_cleanup_on_the_worker() {
+    fn dropping_a_dedicated_executor_cancels_parked_work_on_the_worker() {
         let background = background_executor(ThreadPriority::Normal);
         let dedicated = background.dedicated().executor();
         let (notify, dropped) = std::sync::mpsc::channel();
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
         let parked = dedicated.spawn(async move {
             let _guard = std::mem::DropGuard::new(notify, |tx| {
                 let _ = tx.send(std::thread::current().id());
             });
-            std::future::pending::<()>().await;
+            woken.await.ok();
         });
+        parked.detach();
         let worker =
             futures::executor::block_on(dedicated.spawn(async { std::thread::current().id() }));
         drop(dedicated);
-        drop(parked);
         assert_eq!(
             dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
             worker
@@ -361,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_dedicated_executor_preserves_the_queue_behind_an_active_poll() {
+    fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
         let background = background_executor(ThreadPriority::Normal);
         let dedicated = background.dedicated().executor();
         let (entered, started) = std::sync::mpsc::channel();
@@ -374,8 +375,9 @@ mod tests {
         let queued = dedicated.spawn(async { 42 });
         drop(dedicated);
         release.send(()).unwrap();
-        futures::executor::block_on(active);
-        assert_eq!(futures::executor::block_on(queued.fallible()), Some(42));
+        // The active poll finishes, but its task was already cancelled.
+        assert_eq!(futures::executor::block_on(active.fallible()), None);
+        assert_eq!(futures::executor::block_on(queued.fallible()), None);
     }
 
     fn delayed_worker() -> (

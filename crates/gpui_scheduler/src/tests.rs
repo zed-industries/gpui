@@ -195,13 +195,12 @@ fn dedicated_executor_submits_each_task_directly_to_its_session() {
     assert!(scheduler.tick());
     assert_eq!(first.now_or_never(), Some(1));
     assert!(!second.is_ready());
-    drop(dedicated);
     scheduler.run();
-    assert_eq!(second.fallible().now_or_never(), Some(Some(2)));
+    assert_eq!(second.now_or_never(), Some(2));
 }
 
 #[test]
-fn detached_submission_outlives_executor_and_does_not_run_inside_wake() {
+fn detached_submission_is_not_destroyed_inside_wake_or_executor_drop() {
     struct Unregister {
         lock: Arc<std::sync::Mutex<()>>,
         result: std::sync::mpsc::Sender<bool>,
@@ -230,13 +229,13 @@ fn detached_submission_outlives_executor_and_does_not_run_inside_wake() {
         })
         .detach();
     scheduler.run();
-    drop(dedicated);
     {
         let _guard = lock.lock().unwrap();
+        drop(dedicated);
         wake.send(()).unwrap();
     }
     scheduler.run();
-    assert!(cleanup.try_recv().unwrap(), "cleanup ran inside wake");
+    assert!(cleanup.try_recv().unwrap(), "cleanup ran too early");
 }
 
 #[test]
@@ -323,12 +322,13 @@ fn detached_dedicated_root_panics_fail_the_test() {
 #[test]
 #[should_panic(expected = "detached submission")]
 fn detached_dedicated_submission_panics_fail_the_test() {
-    TestScheduler::once(async |scheduler| {
-        let dedicated = scheduler.background().dedicated().executor();
-        dedicated
-            .spawn(async { panic!("detached submission") })
-            .detach();
-    });
+    let runtime = TestRuntime::new(Default::default());
+    let scheduler = runtime.scheduler();
+    let dedicated = scheduler.background().dedicated().executor();
+    dedicated
+        .spawn(async { panic!("detached submission") })
+        .detach();
+    scheduler.run();
 }
 
 #[test]
@@ -359,20 +359,102 @@ fn custom_dedicated_queue_propagates_panics_to_the_awaiter() {
 }
 
 #[test]
-fn parked_submission_resumes_after_executor_drop() {
+fn dropping_a_dedicated_executor_cancels_its_tasks_in_spawn_order() {
+    struct RecordDrop(&'static str, Arc<parking_lot::Mutex<Vec<&'static str>>>);
+    impl Drop for RecordDrop {
+        fn drop(&mut self) {
+            self.1.lock().push(self.0);
+        }
+    }
+
     let runtime = TestRuntime::new(Default::default());
-    let scheduler = runtime.scheduler().clone();
-    let dedicated = scheduler.background().dedicated().executor();
-    let (wake, wait) = oneshot::channel::<()>();
-    let task = dedicated.spawn(async move {
-        wait.await.unwrap();
-        42
+    let scheduler = runtime.scheduler();
+    let (sender, custom_queue) = flume::unbounded::<async_task::Runnable<RunnableMeta>>();
+    let run_custom_queue = || {
+        for runnable in custom_queue.try_iter() {
+            runnable.run();
+        }
+    };
+    let custom = DedicatedExecutor::from_dispatch(scheduler.allocate_session_id(), move |entry| {
+        sender.send(entry).unwrap()
     });
+    for dedicated in [scheduler.background().dedicated().executor(), custom] {
+        let run = || {
+            scheduler.run();
+            run_custom_queue();
+        };
+        let drops = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record = |name| RecordDrop(name, drops.clone());
+
+        let finished = dedicated.spawn(async { 42 });
+        let mut wakes = Vec::new();
+        let mut park = |name| {
+            let (wake, woken) = oneshot::channel::<()>();
+            wakes.push(wake);
+            let record = record(name);
+            dedicated.spawn(async move {
+                woken.await.ok();
+                drop(record);
+            })
+        };
+        let parked = park("parked");
+        park("parked, detached").detach();
+        run();
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let enqueue = |name| {
+            let (polled, record) = (polled.clone(), record(name));
+            dedicated.spawn(async move {
+                polled.store(true, SeqCst);
+                drop(record);
+            })
+        };
+        let queued = enqueue("queued");
+        enqueue("queued, detached").detach();
+
+        drop(dedicated);
+        assert!(drops.lock().is_empty());
+        for wake in wakes {
+            wake.send(()).ok();
+        }
+        run();
+        let dropped = mem::take(&mut *drops.lock());
+        // Queued tasks were already ahead of the parked ones.
+        assert_eq!(
+            dropped,
+            ["queued", "queued, detached", "parked", "parked, detached"]
+        );
+        assert!(!polled.load(SeqCst));
+        assert_eq!(finished.now_or_never(), Some(42));
+        for task in [parked, queued] {
+            assert_eq!(task.fallible().now_or_never(), Some(None));
+        }
+    }
+    // The cancelled futures released the queue.
+    assert!(custom_queue.is_disconnected());
+}
+
+#[test]
+fn dedicated_task_that_drops_its_executor_is_cancelled_after_the_current_poll() {
+    let runtime = TestRuntime::new(Default::default());
+    let scheduler = runtime.scheduler();
+    let dedicated = scheduler.background().dedicated().executor();
+    let (sender, receiver) = oneshot::channel::<DedicatedExecutor>();
+    let (reached, events) = std::sync::mpsc::channel();
+    let (_wake, woken) = oneshot::channel::<()>();
+    let task = dedicated.spawn(async move {
+        drop(receiver.await.unwrap());
+        reached.send(()).unwrap();
+        woken.await.ok();
+    });
+    sender.send(dedicated).ok().unwrap();
     scheduler.run();
-    drop(dedicated);
-    wake.send(()).unwrap();
-    scheduler.run();
-    assert_eq!(task.fallible().now_or_never(), Some(Some(42)));
+    assert_eq!(events.try_recv(), Ok(()));
+    assert_eq!(
+        events.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    assert_eq!(task.fallible().now_or_never(), Some(None));
 }
 
 #[test]

@@ -1,12 +1,14 @@
-gpui_scheduler: Dropping a `DedicatedExecutor` no longer cancels submitted
-work. [Migrate cancellation and custom schedulers](#migration).
+gpui_scheduler: Custom `Scheduler` implementations now start dedicated
+sessions through `start_dedicated_session`. [Migrate custom schedulers and
+dedicated tasks](#migration).
 
 ## Start a dedicated session
 
-Keep the `Task` handles and drop them to cancel individual submissions.
-Queued and parked work can now finish after the executor is dropped.
-Detached work runs independently and can keep the worker alive indefinitely
-if it remains parked on an external wake source.
+Dropping a `DedicatedExecutor` still cancels its unfinished tasks, including
+detached ones. Tasks parked on an external wake source are now cancelled right
+away on the session's thread, instead of when something wakes them.
+Tasks from `dedicated().spawn(...)` and `spawn_dedicated(...)` don't depend on
+an executor. Drop their `Task` to cancel them.
 
 Replace `Scheduler::spawn_dedicated` and `Scheduler::spawn_dedicated_with`
 with `Scheduler::start_dedicated_session`. Allocate a fresh session ID and

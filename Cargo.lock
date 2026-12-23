@@ -451,7 +451,7 @@ checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 [[package]]
 name = "async-task"
 version = "4.8.0"
-source = "git+https://github.com/Veykril/async-task?rev=5b375e45aeb65e631a70fa4a6ba2419bf569e363#5b375e45aeb65e631a70fa4a6ba2419bf569e363"
+source = "git+https://github.com/Veykril/async-task?rev=efa45b85f81d593a259371ab2a844618534b1c2e#efa45b85f81d593a259371ab2a844618534b1c2e"
 
 [[package]]
 name = "async-trait"
@@ -2150,7 +2150,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "async-io",
- "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=5b375e45aeb65e631a70fa4a6ba2419bf569e363)",
+ "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=efa45b85f81d593a259371ab2a844618534b1c2e)",
  "async-tungstenite",
  "backtrace",
  "bitflags",
@@ -2302,7 +2302,7 @@ name = "gpui_platform_apple"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=5b375e45aeb65e631a70fa4a6ba2419bf569e363)",
+ "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=efa45b85f81d593a259371ab2a844618534b1c2e)",
  "block2 0.6.2",
  "core-foundation",
  "core-foundation-sys",
@@ -2568,7 +2568,7 @@ dependencies = [
 name = "gpui_scheduler"
 version = "0.3.0"
 dependencies = [
- "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=5b375e45aeb65e631a70fa4a6ba2419bf569e363)",
+ "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=efa45b85f81d593a259371ab2a844618534b1c2e)",
  "backtrace",
  "blocking",
  "flume",

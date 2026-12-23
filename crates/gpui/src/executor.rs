@@ -130,6 +130,7 @@ impl BackgroundExecutor {
     }
 
     /// Starts a dedicated session shared by all tasks spawned on the returned executor.
+    /// Dropping the executor cancels those tasks, including detached ones.
     /// For a single task or a named thread, use [`Self::dedicated`] instead.
     #[track_caller]
     pub fn dedicated_executor(&self) -> DedicatedExecutor {
