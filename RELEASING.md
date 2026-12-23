@@ -133,11 +133,7 @@ trusted publishing via OIDC. No local publishing token is needed.
   owner invitations for new crates. A tag alone does not prove publication.
 - Check the [GPUI tag](https://github.com/zed-industries/gpui/tags). Its release
   commit's **parent** should be the GPUI revision from the live plan.
-- Check the [website deployment](https://github.com/zed-industries/gpui/actions/workflows/deploy_docs.yml).
-  If auto-deploy is off, run it on GPUI `main` with `target: production`
-  (see [website publishing](website/README.md#publishing)). Follow the links
-  from the [release notes](https://gpui.rs/docs/reference/release-notes/) to
-  the [migration guide](https://gpui.rs/docs/reference/migrations/).
+- Check the [website deployment](https://github.com/zed-industries/gpui/actions/workflows/deploy_docs.yml). If auto-deploy is off, run it on GPUI `main` with `target: production`. Follow the links from the [release notes](https://gpui.rs/docs/reference/release-notes/) to the [migration guide](https://gpui.rs/docs/reference/migrations/).
 - [Draft a GPUI GitHub release](https://github.com/zed-industries/gpui/releases/new)
   using the **existing** `vX.Y.Z` tag. Copy only this version's section from
   [RELEASE_NOTES.md](RELEASE_NOTES.md), preview the links and publish.
