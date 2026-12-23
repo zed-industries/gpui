@@ -451,7 +451,7 @@ impl<DataOffer, Window> DragState<DataOffer, Window> {
     }
 }
 
-fn wayland_drop_action(effect: FileDropEffect) -> Option<DndAction> {
+fn dnd_action(effect: FileDropEffect) -> Option<DndAction> {
     match effect {
         FileDropEffect::None => None,
         FileDropEffect::Copy | FileDropEffect::Link => Some(DndAction::Copy),
@@ -494,7 +494,7 @@ where
         let Some(data_offer) = &self.data_offer else {
             return false;
         };
-        if let Some(action) = wayland_drop_action(effect) {
+        if let Some(action) = dnd_action(effect) {
             data_offer.accept(self.serial, Some(FILE_LIST_MIME_TYPE.to_string()));
             data_offer.set_actions(action, action);
         } else {
