@@ -60,7 +60,7 @@ mod threaded_dispatcher;
 )]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
 use crate::{
@@ -227,7 +227,7 @@ pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
 
 /// Keeps an operating system activity, such as an idle sleep inhibitor, alive until dropped.
