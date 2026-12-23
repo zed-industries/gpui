@@ -1945,7 +1945,9 @@ fn local_wake_racing_with_teardown_does_not_drop_the_task_on_the_waking_thread()
     let probe = DropProbe::new();
     let local = Rc::new(probe.share());
     executor.spawn(async move { drop(local) }).detach();
-    let runnable = in_flight.try_recv().unwrap();
+    let raw = in_flight.try_recv().unwrap().into_raw();
+    // SAFETY: `raw` comes from `into_raw`.
+    let runnable = unsafe { async_task::Runnable::<RunnableMeta>::from_raw(raw) };
     drop(runtime);
 
     std::thread::spawn(move || {
@@ -1954,6 +1956,11 @@ fn local_wake_racing_with_teardown_does_not_drop_the_task_on_the_waking_thread()
     .join()
     .unwrap();
     assert!(probe.drops.lock().is_empty());
+
+    // SAFETY: The scheduler leaked `runnable`, as the assertion above shows, so
+    // this is the only handle left. It is dropped on the future's own thread.
+    drop(unsafe { async_task::Runnable::<RunnableMeta>::from_raw(raw) });
+    assert_eq!(probe.drops.lock().len(), 1);
 }
 
 #[test]

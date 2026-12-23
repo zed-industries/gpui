@@ -1,5 +1,6 @@
 gpui_scheduler: `TestRuntime` now owns a `TestScheduler` and cancels its
-pending tasks when dropped. `TestScheduler::new` and `end_test` are removed.
+pending tasks when dropped. `TestScheduler::new`, `end_test` and `drain_tasks`
+are removed.
 [Keep a `TestRuntime`](#migration) in tests that create a scheduler.
 
 ## Own the test scheduler with `TestRuntime`
@@ -25,14 +26,16 @@ runtime.finish();
 
 `finish` also panics if the scheduler saw nondeterministic activity. Dropping
 the runtime only cancels tasks. Executors that outlive it can still read the
-clock, but tasks spawned on them are cancelled without running. Don't drop the
-runtime early, as in `TestRuntime::new(config).scheduler().foreground()`.
+clock, but tasks spawned on them are cancelled without running. Replace
+`scheduler.drain_tasks()` with dropping the runtime. Don't drop the runtime
+early, as in `TestRuntime::new(config).scheduler().foreground()`.
 
 A context from `TestAppContext::single()` or `TestAppContext::builder()` owns
 its scheduler together with its clones and `new_app()` peers. Keep one of them
 while the test needs tasks to run. An `ApplicationHandle`, executor or task
 isn't enough. A context built using `with_scheduler` doesn't own the scheduler,
-so keep the original owner alive.
+so keep the original owner alive. `VisualTestAppContext` and its clones also own
+their scheduler.
 
 Callbacks passed to `gpui::run_test` and `gpui::run_test_once` receive the
 runtime and must call `finish` after shutting down their apps.
