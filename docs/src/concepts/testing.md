@@ -78,7 +78,8 @@ in the element tree without relying on a key binding or pointer coordinates.
 
 - Use `simulate_click` to exercise hit testing and a click handler together.
 - Use `simulate_keystrokes` with whitespace-separated keystrokes, such as
-  `"enter escape"`, to exercise key bindings and focus.
+  `"enter escape"`, to exercise key bindings and focus. Each key is pressed and
+  released, so Enter and Space also click the focused element.
 - Use `simulate_input` to type literal text into the focused element. For
   example, `simulate_input("enter")` types five letters instead of pressing
   the Enter key.
