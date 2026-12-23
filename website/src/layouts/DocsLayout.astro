@@ -32,9 +32,7 @@ const { title, description, source, outline = [] } = Astro.props;
       <div
         class:list={[
           "border-b",
-          outline.length > 0
-            ? "flex items-start lg:mt-11 lg:block xl:hidden"
-            : "lg:hidden",
+          outline.length > 0 ? "flex items-start xl:hidden" : "lg:hidden",
         ]}
       >
         <MobileMenu label="Chapters" until="lg" class="min-w-0">
