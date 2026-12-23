@@ -160,6 +160,7 @@ struct WindowsWindowState {
     window_theme: RefCell<Option<Owned<HTHEME>>>,
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
+    direct_composition: bool,
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -263,6 +264,7 @@ impl WindowsWindowState {
             window_theme: RefCell::new(None),
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            direct_composition: graphics.uses_direct_composition(),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -1403,6 +1405,7 @@ impl PlatformWindow for WindowsWindow {
             self.inner.resources.windows_build_number,
             &self.state.background_appearance,
             next,
+            self.state.direct_composition,
         )
         .log_err();
     }
@@ -2424,6 +2427,7 @@ fn apply_background_appearance(
     build_number: u32,
     current: &Cell<WindowBackgroundAppearance>,
     next: WindowBackgroundAppearance,
+    direct_composition: bool,
 ) -> Result<()> {
     use WindowBackgroundAppearance::{MicaAltBackdrop, MicaBackdrop, Opaque};
 
@@ -2448,7 +2452,7 @@ fn apply_background_appearance(
     };
     let previous = current.get();
     current.set(drawn);
-    if let Some((color, state)) = legacy_accent_policy(previous, drawn) {
+    if let Some((color, state)) = legacy_accent_policy(previous, drawn, direct_composition) {
         set_window_composition_attribute(hwnd, build_number, color, state);
     }
     Ok(())
@@ -2457,19 +2461,24 @@ fn apply_background_appearance(
 fn legacy_accent_policy(
     previous: WindowBackgroundAppearance,
     next: WindowBackgroundAppearance,
+    direct_composition: bool,
 ) -> Option<(Option<Color>, u32)> {
     use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
 
     match next {
         Blurred => Some((Some((0, 0, 0, 0)), 4)),
-        // The accent policy is sticky. Clear it when leaving blur; otherwise leave it alone.
-        // Transparent does not need it: the DirectComposition swapchain already uses
-        // premultiplied alpha, and the legacy gradient only adds a system-accent-tinted
-        // glass layer behind the window.
-        Opaque | Transparent | MicaBackdrop | MicaAltBackdrop => match previous {
-            Blurred => Some((None, 0)),
-            Opaque | Transparent | MicaBackdrop | MicaAltBackdrop => None,
-        },
+        // Without DirectComposition the window has no WS_EX_NOREDIRECTIONBITMAP, so a
+        // transparent window still relies on the legacy transparent gradient.
+        Transparent if !direct_composition => Some((None, 2)),
+        // The accent policy is sticky. Clear it when leaving an appearance that set it;
+        // otherwise leave it alone. With DirectComposition, Transparent does not need it:
+        // the swapchain already uses premultiplied alpha, and the legacy gradient only adds
+        // a system-accent-tinted glass layer behind the window.
+        Opaque | Transparent | MicaBackdrop | MicaAltBackdrop => {
+            let had_accent =
+                previous == Blurred || (previous == Transparent && !direct_composition);
+            had_accent.then_some((None, 0))
+        }
     }
 }
 
@@ -4907,24 +4916,59 @@ mod tests {
     fn test_legacy_accent_transitions() {
         use gpui::WindowBackgroundAppearance::*;
 
-        let appearances = [Opaque, Transparent, Blurred, MicaBackdrop, MicaAltBackdrop];
-        for previous in appearances {
-            for next in appearances {
-                let expected = match next {
-                    Blurred => Some((Some((0, 0, 0, 0)), 4)),
-                    Opaque | Transparent | MicaBackdrop | MicaAltBackdrop
-                        if previous == Blurred =>
-                    {
-                        Some((None, 0))
-                    }
-                    Opaque | Transparent | MicaBackdrop | MicaAltBackdrop => None,
-                };
+        let blur = Some((Some((0, 0, 0, 0)), 4));
+        let clear = Some((None, 0));
+        let gradient = Some((None, 2));
+        let ordinary = [Opaque, Transparent];
+        let others = [Opaque, MicaBackdrop, MicaAltBackdrop];
+        for direct_composition in [true, false] {
+            for previous in [Opaque, Transparent, Blurred, MicaBackdrop, MicaAltBackdrop] {
                 assert_eq!(
-                    super::legacy_accent_policy(previous, next),
-                    expected,
-                    "{previous:?} -> {next:?}"
+                    super::legacy_accent_policy(previous, Blurred, direct_composition),
+                    blur,
+                    "{previous:?} -> Blurred (direct_composition={direct_composition})"
                 );
             }
+            for next in others {
+                assert_eq!(
+                    super::legacy_accent_policy(Blurred, next, direct_composition),
+                    clear,
+                    "Blurred -> {next:?} (direct_composition={direct_composition})"
+                );
+            }
+            for next in [Opaque, MicaBackdrop, MicaAltBackdrop] {
+                for previous in [Opaque, MicaBackdrop, MicaAltBackdrop] {
+                    assert_eq!(
+                        super::legacy_accent_policy(previous, next, direct_composition),
+                        None,
+                        "{previous:?} -> {next:?} (direct_composition={direct_composition})"
+                    );
+                }
+            }
+        }
+        for previous in ordinary {
+            assert_eq!(
+                super::legacy_accent_policy(previous, Transparent, true),
+                None,
+                "{previous:?} -> Transparent with DirectComposition"
+            );
+            assert_eq!(
+                super::legacy_accent_policy(previous, Transparent, false),
+                gradient,
+                "{previous:?} -> Transparent without DirectComposition"
+            );
+        }
+        for next in [Opaque, MicaBackdrop, MicaAltBackdrop] {
+            assert_eq!(
+                super::legacy_accent_policy(Transparent, next, true),
+                None,
+                "Transparent -> {next:?} with DirectComposition"
+            );
+            assert_eq!(
+                super::legacy_accent_policy(Transparent, next, false),
+                clear,
+                "Transparent -> {next:?} without DirectComposition"
+            );
         }
     }
 
@@ -4970,13 +5014,18 @@ mod tests {
         };
 
         let reported = with_custom_title_bar(|_, hwnd, _, platform| {
-            let state = &platform
-                .window_for_test(hwnd)
-                .unwrap()
-                .state
-                .background_appearance;
+            let window = platform.window_for_test(hwnd).unwrap();
+            let state = &window.state.background_appearance;
+            let direct_composition = window.state.direct_composition;
             [MicaBackdrop, MicaAltBackdrop, Transparent].map(|requested| {
-                super::apply_background_appearance(hwnd, 19045, state, requested).unwrap();
+                super::apply_background_appearance(
+                    hwnd,
+                    19045,
+                    state,
+                    requested,
+                    direct_composition,
+                )
+                .unwrap();
                 state.get()
             })
         })?;
@@ -4990,8 +5039,13 @@ mod tests {
         use windows::Win32::Foundation::HWND;
 
         let current = Cell::new(MicaBackdrop);
-        let result =
-            super::apply_background_appearance(HWND::default(), 22621, &current, Transparent);
+        let result = super::apply_background_appearance(
+            HWND::default(),
+            22621,
+            &current,
+            Transparent,
+            false,
+        );
         assert!(result.is_err());
         assert_eq!(current.get(), MicaBackdrop);
     }
