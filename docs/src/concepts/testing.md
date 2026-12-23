@@ -37,7 +37,9 @@ after the update closure returns, before the next assertion.
 `#[gpui::test]` shuts down the apps it supplies when the test returns. For
 apps you create with `TestAppContext::single()`, a builder or `cx.new_app()`, call
 `cx.quit()` and then `cx.run_until_parked()` outside app updates to run quit
-observers. Dropping the context alone doesn't request shutdown.
+observers. Dropping the context alone doesn't request shutdown. Dropping the
+last context on a standalone scheduler cancels all pending tasks without
+running them.
 
 Cloning a context keeps its app and foreground session. Use `cx.new_app()`
 for a separate app on the same scheduler. Pass `cx.scheduler().clone()` to a

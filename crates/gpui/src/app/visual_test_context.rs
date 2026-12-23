@@ -5,6 +5,7 @@ use crate::{
     WindowHandle, WindowOptions,
     app::{test_context::start_test_app, test_input},
 };
+use gpui_scheduler::TestRuntime;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses real macOS rendering instead of mocked rendering.
@@ -18,6 +19,9 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 /// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
+    /// Declared before `app`, so that tasks release their entity handles before
+    /// the app checks for leaked ones.
+    _runtime: Rc<TestRuntime>,
     app: ApplicationHandle,
     platform: Rc<VisualTestPlatform>,
 }
@@ -55,12 +59,17 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
+        let runtime = Rc::new(crate::test::new_runtime(crate::test::default_seed()));
         let platform = Rc::new(VisualTestPlatform::new(
             platform,
-            crate::test::default_seed(),
+            runtime.scheduler().foreground().into(),
         ));
         let app = start_test_app(platform.clone(), asset_source);
-        Self { app, platform }
+        Self {
+            _runtime: runtime,
+            app,
+            platform,
+        }
     }
 
     /// Opens a window positioned off-screen for invisible rendering.
@@ -290,9 +299,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "failed to dispatch input event to test window: window not found")]
     fn visual_click_on_a_closed_window_panics_but_screenshot_returns_an_error() {
-        let mut cx = VisualTestAppContext::new(TestPlatform::new(
-            crate::test::new_scheduler(0).foreground().into(),
-        ));
+        let runtime = crate::test::new_runtime(0);
+        let mut cx =
+            VisualTestAppContext::new(TestPlatform::new(runtime.scheduler().foreground().into()));
         let window = cx
             .open_offscreen_window_default(|_, app| app.new(|_| Empty))
             .expect("open visual test window")

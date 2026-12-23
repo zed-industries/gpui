@@ -32,7 +32,7 @@ let peer = gpui::TestAppContext::builder()
     .build();
 ```
 
-`run_test` and `run_test_once` pass `Arc<gpui_scheduler::TestScheduler>`
-directly. On `VisualTestAppContext`, use `cx.advance_clock(...)` and
+`run_test` and `run_test_once` pass a
+[`gpui_scheduler::TestRuntime`](#test-runtime). On `VisualTestAppContext`, use `cx.advance_clock(...)` and
 `cx.run_until_parked()` instead of `cx.platform().dispatcher()`. `wait_for`
 now measures its timeout and polling intervals on the same virtual clock.
