@@ -358,15 +358,16 @@ fn custom_dedicated_queue_propagates_panics_to_the_awaiter() {
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"failed submission"));
 }
 
-#[test]
-fn dropping_a_dedicated_executor_cancels_its_tasks_in_spawn_order() {
-    struct RecordDrop(&'static str, Arc<parking_lot::Mutex<Vec<&'static str>>>);
-    impl Drop for RecordDrop {
-        fn drop(&mut self) {
-            self.1.lock().push(self.0);
-        }
-    }
+struct RecordDrop<T: Copy>(T, Arc<parking_lot::Mutex<Vec<T>>>);
 
+impl<T: Copy> Drop for RecordDrop<T> {
+    fn drop(&mut self) {
+        self.1.lock().push(self.0);
+    }
+}
+
+#[test]
+fn dropping_a_dedicated_executor_cancels_its_tasks() {
     let runtime = TestRuntime::new(Default::default());
     let scheduler = runtime.scheduler();
     let (sender, custom_queue) = flume::unbounded::<async_task::Runnable<RunnableMeta>>();
@@ -418,11 +419,11 @@ fn dropping_a_dedicated_executor_cancels_its_tasks_in_spawn_order() {
             wake.send(()).ok();
         }
         run();
-        let dropped = mem::take(&mut *drops.lock());
-        // Queued tasks were already ahead of the parked ones.
+        let mut dropped = mem::take(&mut *drops.lock());
+        dropped.sort();
         assert_eq!(
             dropped,
-            ["queued", "queued, detached", "parked", "parked, detached"]
+            ["parked", "parked, detached", "queued", "queued, detached"]
         );
         assert!(!polled.load(SeqCst));
         assert_eq!(finished.now_or_never(), Some(42));
@@ -432,6 +433,40 @@ fn dropping_a_dedicated_executor_cancels_its_tasks_in_spawn_order() {
     }
     // The cancelled futures released the queue.
     assert!(custom_queue.is_disconnected());
+}
+
+#[test]
+fn dropping_a_dedicated_executor_cancels_its_tasks_in_a_fixed_order() {
+    let run = || {
+        let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(7));
+        let scheduler = runtime.scheduler();
+        let dedicated = scheduler.background().dedicated().executor();
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut wakes = Vec::new();
+        for ix in 0..50 {
+            let (wake, woken) = oneshot::channel::<()>();
+            wakes.push(Some(wake));
+            let record = RecordDrop(ix, order.clone());
+            dedicated
+                .spawn(async move {
+                    woken.await.ok();
+                    drop(record);
+                })
+                .detach();
+        }
+        scheduler.run();
+        // Finish some tasks, which reorders the remaining entries.
+        for wake in wakes.iter_mut().step_by(3) {
+            wake.take().unwrap().send(()).unwrap();
+        }
+        scheduler.run();
+        drop(dedicated);
+        scheduler.run();
+        mem::take(&mut *order.lock())
+    };
+    let first = run();
+    assert_eq!(first.len(), 50);
+    assert_eq!(first, run());
 }
 
 #[test]
@@ -1762,13 +1797,6 @@ fn teardown_cancels_parked_tasks_for_outside_awaiters() {
 
 #[test]
 fn teardown_cancels_parked_tasks_in_a_fixed_order() {
-    struct RecordDrop(usize, Arc<parking_lot::Mutex<Vec<usize>>>);
-    impl Drop for RecordDrop {
-        fn drop(&mut self) {
-            self.1.lock().push(self.0);
-        }
-    }
-
     let run = || {
         let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(7));
         let scheduler = runtime.scheduler().clone();

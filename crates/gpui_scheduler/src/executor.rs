@@ -3,15 +3,15 @@ use crate::{
     SystemTime, ThreadPriority, Timer,
 };
 use async_task::{Runnable, WeakWaker};
+use indexmap::IndexMap;
 use std::{
-    collections::BTreeMap,
     future::Future,
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     panic::Location,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::Arc,
     task::{Context, Poll},
     thread::{self, ThreadId},
     time::Duration,
@@ -515,36 +515,26 @@ enum PanicTarget {
     TestScheduler,
 }
 
-/// Unfinished tasks, in the order they were spawned so that cancelling them is
-/// deterministic in tests. Finished tasks remove themselves.
-#[derive(Default)]
-struct LiveTasks {
-    next_id: u64,
-    tasks: BTreeMap<u64, WeakWaker>,
-}
-
-#[derive(Default)]
-struct SharedLiveTasks(Mutex<LiveTasks>);
-
-impl SharedLiveTasks {
-    /// Only hold the lock for changes to the map, never to wake or drop a task.
-    fn lock(&self) -> MutexGuard<'_, LiveTasks> {
-        if cfg!(not(target_family = "wasm")) {
-            return self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        }
-        // The browser's main thread can't wait for the session's worker by
-        // parking. std's lock, unlike parking_lot's, never parks to unlock.
-        loop {
-            match self.0.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
-            }
-        }
+// The browser's main thread can't park while the session's worker holds the lock.
+cfg_select! {
+    target_family = "wasm" => {
+        use spin::Mutex;
+    }
+    _ => {
+        use parking_lot::Mutex;
     }
 }
 
-struct CancelOnDrop(Arc<SharedLiveTasks>);
+/// Unfinished tasks. Finished tasks remove themselves. Only hold the lock for
+/// changes to the map, never to wake or drop a task.
+#[derive(Default)]
+struct LiveTasks {
+    next_id: u64,
+    /// Iterates in a reproducible order, so that cancelling is deterministic in tests.
+    tasks: IndexMap<u64, WeakWaker>,
+}
+
+struct CancelOnDrop(Arc<Mutex<LiveTasks>>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -646,7 +636,7 @@ impl DedicatedExecutor {
             tasks.next_id
         };
         let untrack = mem::DropGuard::new(self.tasks.0.clone(), move |tasks| {
-            tasks.lock().tasks.remove(&id);
+            tasks.lock().tasks.swap_remove(&id);
         });
         let (runnable, task) = self.session.prepare(async move {
             let _untrack = untrack;

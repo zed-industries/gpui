@@ -2577,6 +2577,7 @@ dependencies = [
  "indexmap",
  "parking_lot 0.13.0",
  "rand 0.9.5",
+ "spin 0.10.1",
  "static_assertions",
  "web-time",
 ]

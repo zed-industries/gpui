@@ -36,5 +36,8 @@ web-time.workspace = true
 flume.workspace = true
 static_assertions = "1.1"
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+spin.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 blocking.workspace = true
