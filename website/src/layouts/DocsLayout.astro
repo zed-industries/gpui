@@ -1,6 +1,7 @@
 ---
 import type { MarkdownHeading } from "astro";
 import ChapterList from "@/components/docs/ChapterList.astro";
+import CodeCopyButton from "@/components/docs/CodeCopyButton.astro";
 import DocsNav from "@/components/docs/DocsNav.astro";
 import PageOutline from "@/components/docs/PageOutline.astro";
 import Eyebrow from "@/components/Eyebrow.astro";
@@ -19,6 +20,7 @@ const { title, description, source, outline = [] } = Astro.props;
 ---
 
 <BaseLayout {title} {description}>
+  <CodeCopyButton />
   <div
     class:list={[
       "mx-auto grid min-h-dvh max-w-[84rem] grid-rows-[auto_1fr] border-x lg:grid-cols-[15rem_minmax(0,1fr)] lg:grid-rows-none",
