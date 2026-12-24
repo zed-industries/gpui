@@ -2567,7 +2567,10 @@ impl Window {
             SystemWindowTabController::move_tab_to_new_window(cx, window.handle.id);
         }));
         platform.on_merge_all_windows(callback("merging all windows", |window, cx| {
-            SystemWindowTabController::merge_all_windows(cx, window.handle.id);
+            // AppKit skips windows that can't join the group, so record the group it made.
+            if let Some(tabs) = window.platform_window.tabbed_windows() {
+                SystemWindowTabController::sync_tab_group(cx, tabs);
+            }
         }));
         platform.on_select_next_tab(callback("selecting next tab", |window, cx| {
             SystemWindowTabController::select_next_tab(cx, window.handle.id);
