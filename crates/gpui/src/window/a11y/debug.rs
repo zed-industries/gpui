@@ -68,6 +68,11 @@ pub(crate) struct A11yDebug {
 }
 
 impl A11yDebug {
+    pub(crate) fn a11y_frame(&self) -> Option<(&TreeUpdate, Option<NodeId>, u64)> {
+        let update = self.last_tree_update.as_ref()?;
+        Some((update, self.last_gpui_focus, self.frame_number))
+    }
+
     pub(super) fn capture(
         &mut self,
         update: &TreeUpdate,

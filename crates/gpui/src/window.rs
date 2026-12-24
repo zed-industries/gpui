@@ -4329,7 +4329,8 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update =
+            a11y_active_start_of_frame && a11y_active_end_of_frame && self.a11y.platform_active();
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -7876,6 +7877,30 @@ impl Window {
     /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Enable or disable local accessibility tree inspection for this window.
+    ///
+    /// While enabled, each draw builds the AccessKit [`accesskit::TreeUpdate`]
+    /// (including `a11y_synthetic_children`) and retains it for
+    /// [`Window::a11y_frame`] without sending updates to the platform
+    /// accessibility adapter. View layout caching is also bypassed so the
+    /// captured tree reflects the live element hierarchy.
+    pub fn set_local_a11y_inspection(&mut self, enabled: bool) {
+        if self.a11y.inspecting != enabled {
+            self.a11y.inspecting = enabled;
+            self.refresh();
+        }
+    }
+
+    /// Returns the last captured accessibility [`accesskit::TreeUpdate`], the
+    /// focused GPUI [`accesskit::NodeId`] (if any), and the monotonic frame
+    /// counter while local accessibility inspection is enabled.
+    pub fn a11y_frame(&self) -> Option<(&accesskit::TreeUpdate, Option<accesskit::NodeId>, u64)> {
+        self.a11y
+            .inspecting
+            .then(|| self.a11y.debug.a11y_frame())
+            .flatten()
     }
 
     /// Debug representation of the last frame's accessibility information.

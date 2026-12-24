@@ -457,7 +457,7 @@ fn request_layout_view(
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>) {
     window.with_rendered_view(entity_id, |window| {
-        let caching_disabled = window.is_inspector_picking(cx);
+        let caching_disabled = window.is_inspector_picking(cx) || window.a11y.inspecting;
         match cached_style {
             Some(style) if !caching_disabled => {
                 let mut root_style = Style::default();
