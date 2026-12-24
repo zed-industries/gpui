@@ -83,6 +83,7 @@ mod focus;
 mod frame_records;
 mod image_atlas;
 mod native_view;
+mod paint_scale;
 mod prompts;
 mod replay;
 mod style;
@@ -99,6 +100,8 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
+use paint_scale::PaintScaleState;
+pub(crate) use paint_scale::PaintTransform;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -1291,6 +1294,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    paint_scale: PaintScaleState,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2467,6 +2471,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            paint_scale: PaintScaleState::default(),
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3653,6 +3658,23 @@ impl Window {
             return;
         }
 
+        // The spans are device-space columns of the unscaled underline.
+        let scaled_exclusions: SmallVec<[Range<ScaledPixels>; 4]>;
+        let exclusions = match self.active_paint_transform() {
+            Some(transform) => {
+                let device_scale = self.scale_factor();
+                let map = |x: ScaledPixels| {
+                    ScaledPixels(x.0 * transform.scale + transform.offset.x.0 * device_scale)
+                };
+                scaled_exclusions = exclusions
+                    .iter()
+                    .map(|span| map(span.start)..map(span.end))
+                    .collect();
+                &scaled_exclusions[..]
+            }
+            None => exclusions,
+        };
+
         let bounds = underline.bounds.intersect(&underline.content_mask.bounds);
         if bounds.is_empty() {
             return;
@@ -3696,6 +3718,17 @@ impl Window {
     }
 
     fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
+        let (origin, width, style) = match self.active_paint_transform() {
+            Some(transform) => (
+                transform.point(origin),
+                transform.len(width),
+                &UnderlineStyle {
+                    thickness: transform.len(style.thickness),
+                    ..*style
+                },
+            ),
+            None => (origin, width, style),
+        };
         Underline {
             order: 0,
             wave_thickness: self.wave_thickness(style.thickness),
@@ -3790,8 +3823,71 @@ impl Window {
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
-            bounds: self.cover_bounds(self.content_mask().bounds),
+            bounds: self.cover_bounds(self.effective_mask_bounds()),
         }
+    }
+
+    /// The content mask in window coordinates, as primitives are clipped to it. Inside
+    /// [`Self::with_paint_scale`], the masks pushed there are scaled with the content they clip
+    /// and the masks from outside are not, as a parent's clip isn't scaled by its child's
+    /// transform.
+    #[inline]
+    fn effective_mask_bounds(&self) -> Bounds<Pixels> {
+        match self.paint_scale.inner_mask {
+            Some(inner) if !self.paint_scale.transform.is_identity() => self
+                .paint_scale
+                .outer_mask
+                .bounds
+                .intersect(&self.paint_scale.transform.bounds(inner.bounds)),
+            _ => self.content_mask().bounds,
+        }
+    }
+
+    /// The scale primitives are painted through, if a [`Self::with_paint_scale`] scope is open.
+    #[inline]
+    fn active_paint_transform(&self) -> Option<PaintTransform> {
+        let transform = self.paint_scale.transform;
+        (!transform.is_identity()).then_some(transform)
+    }
+
+    /// Paints everything `f` paints scaled by `scale` about `origin`, which is in the window
+    /// coordinates `f` paints in. This is what `transform: scale` does to an element and its
+    /// subtree in CSS and React Native, for example to shrink a pressed button along with its
+    /// text and children.
+    ///
+    /// Every primitive is mapped as it is painted: quads with their radii and border widths,
+    /// shadows, paths, underlines and strikethroughs, text, SVGs, images and surfaces. Glyphs
+    /// are rasterized at the scaled font size, rounded to a quarter of a pixel, and placed at
+    /// the exact scale. Content masks pushed inside `f` are scaled with it. Masks pushed outside
+    /// `f` are not. Nested calls compose.
+    ///
+    /// This only changes how things are painted. Layout, hitboxes and hit testing keep the
+    /// unscaled geometry, and so do native views and deferred draws. Call it in both the
+    /// prepaint and paint phases with the same arguments, so that a cached view inside it
+    /// redraws when the scale changes.
+    ///
+    /// A `scale` of 1, or one that isn't finite and positive, just calls `f`.
+    pub fn with_paint_scale<R>(
+        &mut self,
+        scale: f32,
+        origin: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if scale == 1.0 || !(scale.is_finite() && scale > 0.0) {
+            return f(self);
+        }
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let saved = self.paint_scale;
+        self.paint_scale = PaintScaleState {
+            transform: saved.transform.then_scale_about(scale, origin),
+            outer_mask: ContentMask {
+                bounds: self.effective_mask_bounds(),
+            },
+            inner_mask: None,
+        };
+        let result = f(self);
+        self.paint_scale = saved;
+        result
     }
 
     /// Call to prevent the default action of an event. Currently only used to prevent
@@ -4771,10 +4867,22 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
-        if let Some(mask) = mask {
-            let mask = mask.intersect(&self.content_mask());
+        if let Some(raw_mask) = mask {
+            let mask = raw_mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
+            // Inside a paint scale, keep the masks pushed there apart from the ones outside
+            // it: only the former are scaled.
+            let outer_inner_mask = self.paint_scale.inner_mask;
+            if !self.paint_scale.transform.is_identity() {
+                self.paint_scale.inner_mask = Some(match outer_inner_mask {
+                    Some(inner) => ContentMask {
+                        bounds: raw_mask.bounds.intersect(&inner.bounds),
+                    },
+                    None => raw_mask,
+                });
+            }
             let result = f(self);
+            self.paint_scale.inner_mask = outer_inner_mask;
             self.content_mask_stack.pop();
             result
         } else {
@@ -5180,10 +5288,19 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        let paint_transform = self.active_paint_transform();
+        let (bounds, corner_radii) = match paint_transform {
+            Some(transform) => (
+                transform.bounds(bounds),
+                corner_radii.map(|radius| transform.len(*radius)),
+            ),
+            None => (bounds, corner_radii),
+        };
         for shadow in shadows {
             if shadow.inset {
                 continue;
             }
+            let shadow = &paint_transform.map_or_else(|| shadow.clone(), |t| t.shadow(shadow));
             let shape_bounds =
                 self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
             if shape_bounds.is_empty() {
@@ -5220,12 +5337,21 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        let paint_transform = self.active_paint_transform();
+        let (bounds, corner_radii) = match paint_transform {
+            Some(transform) => (
+                transform.bounds(bounds),
+                corner_radii.map(|radius| transform.len(*radius)),
+            ),
+            None => (bounds, corner_radii),
+        };
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
             if !shadow.inset {
                 continue;
             }
+            let shadow = &paint_transform.map_or_else(|| shadow.clone(), |t| t.shadow(shadow));
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
             // Clamp at zero so a large spread can't produce negative radii, which would
             // break the SDF in the shader.
@@ -5307,6 +5433,15 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
+        let quad = match self.active_paint_transform() {
+            Some(transform) => PaintQuad {
+                bounds: transform.bounds(quad.bounds),
+                corner_radii: quad.corner_radii.map(|radius| transform.len(*radius)),
+                border_widths: quad.border_widths.map(|width| transform.len(*width)),
+                ..quad
+            },
+            None => quad,
+        };
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
@@ -5422,9 +5557,15 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = ContentMask {
+            bounds: self.effective_mask_bounds(),
+        };
         let opacity = self.element_opacity();
         let color: Background = color.into();
+        let path = match self.active_paint_transform() {
+            Some(transform) => path.affine(transform.scale, transform.offset),
+            None => path,
+        };
         self.rendered_frame.insert_primitive(PaintedPath::new(
             path,
             scale_factor,
@@ -5458,6 +5599,17 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        let (origin, width, style) = match self.active_paint_transform() {
+            Some(transform) => (
+                transform.point(origin),
+                transform.len(width),
+                &StrikethroughStyle {
+                    thickness: transform.len(style.thickness),
+                    ..*style
+                },
+            ),
+            None => (origin, width, style),
+        };
         let scale_factor = self.scale_factor();
         let height = style.thickness;
         let bounds = Bounds {
@@ -5552,6 +5704,10 @@ impl Window {
         glyph_id: GlyphId,
     ) -> Result<()> {
         let scale_factor = self.scale_factor;
+        // Placed at the exact scale, rasterized at the quantized size.
+        let paint_transform = self.active_paint_transform();
+        let origin = paint_transform.map_or(origin, |transform| transform.point(origin));
+        let font_size = paint_transform.map_or(state.font_size, |t| t.font_size(state.font_size));
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
@@ -5568,7 +5724,7 @@ impl Window {
         let params = RenderGlyphParams {
             font_id: state.font_id,
             glyph_id,
-            font_size: state.font_size,
+            font_size,
             subpixel_variant,
             scale_factor,
             is_emoji: false,
@@ -5638,6 +5794,9 @@ impl Window {
         font_size: Pixels,
     ) -> Result<()> {
         let scale_factor = self.scale_factor;
+        let paint_transform = self.active_paint_transform();
+        let origin = paint_transform.map_or(origin, |transform| transform.point(origin));
+        let font_size = paint_transform.map_or(font_size, |t| t.font_size(font_size));
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
@@ -5703,6 +5862,10 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        let bounds = match self.active_paint_transform() {
+            Some(transform) => transform.bounds(bounds),
+            None => bounds,
+        };
         let bounds = self.snap_bounds(bounds);
 
         let mask_size = bounds
@@ -5781,6 +5944,14 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let (bounds, image_bounds, corner_radii) = match self.active_paint_transform() {
+            Some(transform) => (
+                transform.bounds(bounds),
+                transform.bounds(image_bounds),
+                corner_radii.map(|radius| transform.len(*radius)),
+            ),
+            None => (bounds, image_bounds, corner_radii),
+        };
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
             return Ok(());
@@ -5892,6 +6063,10 @@ impl Window {
 
         self.invalidator.debug_assert_paint();
 
+        let bounds = match self.active_paint_transform() {
+            Some(transform) => transform.bounds(bounds),
+            None => bounds,
+        };
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
         self.rendered_frame.insert_primitive(PaintSurface {
@@ -8901,16 +9076,17 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+        AnyElement, AnyWindowHandle, App, AppContext as _, BackGestureEvent, BackGesturePhase,
+        Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Edges,
+        Element, ElementId, Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths,
+        FileDropEvent, FocusHandle, GlobalElementId, InputEvent as _, InspectorElementId,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LayoutId, LongPressEvent,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        StatefulInteractiveElement as _, StrikethroughStyle, Styled, TestAppContext, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -11903,6 +12079,362 @@ mod tests {
                     });
                 },
             )
+        }
+    }
+
+    fn paint_test_fill(bounds: Bounds<Pixels>) -> PaintQuad {
+        crate::fill(bounds, crate::black())
+    }
+
+    /// Whether `actual` is within a device pixel of `logical` logical pixels.
+    fn close_to(device: f32, actual: ScaledPixels, logical: f32) -> bool {
+        (actual.0 - logical * device).abs() <= 1.0
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_maps_quads_and_their_masks(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            let fill =
+                paint_test_fill(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))));
+            let outer_mask = ContentMask {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(80.), px(200.))),
+            };
+            let inner_mask = ContentMask {
+                bounds: Bounds::new(point(px(0.), px(0.)), size(px(40.), px(40.))),
+            };
+            window.clear_painted_scene();
+            window.with_content_mask(Some(outer_mask), |window| {
+                window.with_paint_scale(0.5, point(px(50.), px(50.)), |window| {
+                    window.paint_quad(fill.clone());
+                    window.with_content_mask(Some(inner_mask), |window| {
+                        window.paint_quad(fill.clone());
+                    });
+                });
+                window.paint_quad(fill.clone());
+            });
+            let quads = window.flatten_painted_scene().quads.clone();
+            assert_eq!(quads.len(), 3);
+
+            // The quad is scaled about (50, 50), its mask from outside the scope is not.
+            let scaled = &quads[0];
+            assert!(close_to(device, scaled.bounds.origin.x, 25.));
+            assert!(close_to(device, scaled.bounds.origin.y, 25.));
+            assert!(close_to(device, scaled.bounds.size.width, 50.));
+            assert!(close_to(device, scaled.bounds.size.height, 50.));
+            assert!(close_to(device, scaled.content_mask.bounds.size.width, 80.));
+
+            // A mask pushed inside the scope is scaled with the quad, then cut by the outer one.
+            let masked = &quads[1];
+            assert!(close_to(device, masked.content_mask.bounds.origin.x, 25.));
+            assert!(close_to(device, masked.content_mask.bounds.size.width, 20.));
+
+            // Outside the scope nothing is scaled.
+            let plain = &quads[2];
+            assert!(close_to(device, plain.bounds.size.width, 100.));
+            assert!(close_to(device, plain.content_mask.bounds.size.width, 80.));
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_maps_radii_and_border_widths(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            let quad = PaintQuad {
+                corner_radii: Corners::all(px(20.)),
+                border_widths: Edges::all(px(8.)),
+                border_color: crate::red(),
+                ..paint_test_fill(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))))
+            };
+            window.clear_painted_scene();
+            window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| window.paint_quad(quad));
+            // The interior is split off as a plain rectangle; the rest carries the radii and borders.
+            let quads = window.flatten_painted_scene().quads.clone();
+            let bordered = quads
+                .iter()
+                .filter(|quad| quad.border_widths != Edges::default());
+            assert!(bordered.clone().count() > 0);
+            for quad in bordered {
+                assert!(close_to(device, quad.corner_radii.top_left, 10.));
+                assert!(close_to(device, quad.border_widths.top, 4.));
+                assert!(close_to(device, quad.border_widths.left, 4.));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_composes_and_ends_with_its_scope(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            let fill = paint_test_fill(Bounds::new(point(px(0.), px(0.)), size(px(80.), px(80.))));
+            window.clear_painted_scene();
+            window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                    window.paint_quad(fill.clone());
+                });
+                window.paint_quad(fill.clone());
+            });
+            // A scale of 1, or one that can't be applied, paints as if there were no scope.
+            for scale in [1., 0., -1., f32::NAN, f32::INFINITY] {
+                window.with_paint_scale(scale, point(px(0.), px(0.)), |window| {
+                    window.paint_quad(fill.clone());
+                });
+            }
+            let quads = window.flatten_painted_scene().quads.clone();
+            let widths = [20., 40., 80., 80., 80., 80., 80.];
+            assert_eq!(quads.len(), widths.len());
+            for (quad, width) in quads.iter().zip(widths) {
+                assert!(close_to(device, quad.bounds.size.width, width));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_maps_shadows(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            let bounds = Bounds::new(point(px(20.), px(20.)), size(px(60.), px(40.)));
+            let shadow = crate::BoxShadow::new(px(0.), px(8.), crate::black())
+                .blur_radius(px(10.))
+                .spread_radius(px(4.));
+            window.clear_painted_scene();
+            window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                window.paint_drop_shadows(
+                    bounds,
+                    Corners::all(px(6.)),
+                    std::slice::from_ref(&shadow),
+                );
+            });
+            let [drop] = window.flatten_painted_scene().shadows.as_slice() else {
+                panic!("expected one drop shadow");
+            };
+            // 20..80 grows by the spread on every side, shifted down by the offset: all halved.
+            assert!(close_to(device, drop.shape_bounds.origin.x, 8.));
+            assert!(close_to(
+                device,
+                drop.shape_bounds.origin.y,
+                4. + 4. + 8. - 2. - 2.
+            ));
+            assert!(close_to(device, drop.shape_bounds.size.width, 34.));
+            assert!(close_to(device, drop.blur_radius, 5.));
+            assert!(close_to(device, drop.shape_corner_radii.top_left, 3.));
+
+            let inset = crate::BoxShadow::new(px(0.), px(0.), crate::black())
+                .blur_radius(px(10.))
+                .spread_radius(px(4.))
+                .inset();
+            window.clear_painted_scene();
+            window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                window.paint_inset_shadows(bounds, Corners::all(px(6.)), &[inset]);
+            });
+            let [inset] = window.flatten_painted_scene().shadows.as_slice() else {
+                panic!("expected one inset shadow");
+            };
+            assert!(close_to(device, inset.bounds.size.width, 30.));
+            assert!(close_to(device, inset.shape_bounds.size.width, 26.));
+            assert!(close_to(device, inset.blur_radius, 5.));
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_maps_underlines_and_strikethroughs(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            let style = UnderlineStyle {
+                thickness: px(4.),
+                color: Some(crate::black()),
+                wavy: false,
+            };
+            let underlines = paint_test_underlines(window, |window| {
+                window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                    window.paint_underline(point(px(40.), px(20.)), px(100.), &style);
+                });
+            });
+            let [underline] = underlines else {
+                panic!("expected one underline, got {underlines:?}");
+            };
+            assert!(close_to(device, underline.bounds.origin.x, 20.));
+            assert!(close_to(device, underline.bounds.origin.y, 10.));
+            assert!(close_to(device, underline.bounds.size.width, 50.));
+            assert!(close_to(device, underline.thickness, 2.));
+
+            let strikethrough = StrikethroughStyle {
+                thickness: px(4.),
+                color: Some(crate::black()),
+            };
+            let underlines = paint_test_underlines(window, |window| {
+                window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                    window.paint_strikethrough(point(px(40.), px(20.)), px(100.), &strikethrough);
+                });
+            });
+            let [strike] = underlines else {
+                panic!("expected one strikethrough, got {underlines:?}");
+            };
+            assert!(close_to(device, strike.bounds.origin.x, 20.));
+            assert!(close_to(device, strike.bounds.size.width, 50.));
+            assert!(close_to(device, strike.thickness, 2.));
+
+            // Exclusions are device columns of the unscaled underline, and follow it.
+            let exclusion = ScaledPixels(60. * device)..ScaledPixels(80. * device);
+            let underlines = paint_test_underlines(window, |window| {
+                window.with_paint_scale(0.5, point(px(0.), px(0.)), |window| {
+                    window.paint_underline_with_exclusions(
+                        point(px(40.), px(20.)),
+                        px(100.),
+                        &style,
+                        std::slice::from_ref(&exclusion),
+                    );
+                });
+            });
+            let [left, right] = underlines else {
+                panic!("expected two spans, got {underlines:?}");
+            };
+            assert!(close_to(device, left.content_mask.bounds.right(), 30.));
+            assert!(close_to(device, right.content_mask.bounds.left(), 40.));
+            assert!(close_to(device, right.content_mask.bounds.right(), 70.));
+        });
+    }
+
+    #[gpui::test]
+    fn test_paint_scale_maps_glyph_origins(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, TextSystem, WindowTextSystem};
+        use std::sync::Arc;
+
+        test_paint_at_scales(cx, |window| {
+            let device = window.scale_factor();
+            // A text system that gives every glyph raster bounds starting at (1, 2) device pixels.
+            let platform =
+                Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+            window.text_system =
+                Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(platform))));
+            let paint = |window: &mut Window, scale: f32| {
+                window.clear_painted_scene();
+                window.with_paint_scale(scale, point(px(0.), px(0.)), |window| {
+                    window
+                        .paint_glyph(
+                            point(px(40.), px(60.)),
+                            FontId(1),
+                            GlyphId(42),
+                            px(14.),
+                            crate::black(),
+                        )
+                        .unwrap();
+                });
+                let scene = window.flatten_painted_scene();
+                let sprites = scene.monochrome_sprites.iter().map(|sprite| sprite.bounds);
+                let sprites = sprites
+                    .chain(scene.subpixel_sprites.iter().map(|sprite| sprite.bounds))
+                    .collect::<Vec<_>>();
+                assert_eq!(sprites.len(), 1);
+                sprites[0].origin
+            };
+            let at_one = paint(window, 1.);
+            let at_half = paint(window, 0.5);
+            let close = |actual: ScaledPixels, expected: f32| (actual.0 - expected).abs() <= 1.0;
+            assert!(close(at_one.x, 40. * device + 1.) && close(at_one.y, 60. * device + 2.));
+            assert!(close(at_half.x, 20. * device + 1.) && close(at_half.y, 30. * device + 2.));
+        });
+    }
+
+    /// Opens a paint scale in both phases around its child, as an element that scales would.
+    struct PaintScaleScope {
+        scale: f32,
+        child: AnyElement,
+    }
+
+    impl Element for PaintScaleScope {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, ()) {
+            (self.child.request_layout(window, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let child = &mut self.child;
+            window.with_paint_scale(self.scale, bounds.center(), |window| {
+                child.prepaint(window, cx)
+            });
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            let child = &mut self.child;
+            window.with_paint_scale(self.scale, bounds.center(), |window| {
+                child.paint(window, cx)
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn cached_view_repaints_when_the_paint_scale_changes(cx: &mut TestAppContext) {
+        struct Root {
+            scale: f32,
+            child: Entity<CachedControl>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                PaintScaleScope {
+                    scale: self.scale,
+                    child: self
+                        .child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.)))
+                        .into_any_element(),
+                }
+            }
+        }
+
+        let window = cx.add_window(|_, cx| Root {
+            scale: 1.0,
+            child: cx.new(|_| CachedControl),
+        });
+        for (scale, expected_width) in [(1.0, 100.), (0.5, 50.), (0.5, 50.), (1.0, 100.)] {
+            window
+                .update(cx, |root, _, cx| {
+                    root.scale = scale;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let device = window.scale_factor();
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), 1);
+                assert!(close_to(device, quads[0].bounds.size.width, expected_width));
+            })
+            .unwrap();
         }
     }
 

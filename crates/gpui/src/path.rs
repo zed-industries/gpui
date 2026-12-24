@@ -432,6 +432,27 @@ impl Path {
         self.even_odd
     }
 
+    /// The path mapped by `p -> scale * p + offset`, for a positive `scale`. Monotone pieces stay
+    /// monotone, and a curve `p0 + b t + a t^2` stays one with `a` and `b` scaled.
+    pub(crate) fn affine(&self, scale: f32, offset: Point<Pixels>) -> Self {
+        let map = |p: Point<f32>| point(p.x * scale + offset.x.0, p.y * scale + offset.y.0);
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: map(curve.p0),
+                p1: map(curve.p1),
+                a: point(curve.a.x * scale, curve.a.y * scale),
+                b: point(curve.b.x * scale, curve.b.y * scale),
+                ..*curve
+            })
+            .collect::<Vec<_>>();
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
+    }
+
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
@@ -604,4 +625,47 @@ fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
         }
     }
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{point, px};
+
+    #[test]
+    fn affine_scales_and_shifts_every_curve() {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(0.), px(0.)));
+        builder.curve_to(point(px(10.), px(10.)), point(px(10.), px(0.)));
+        builder.line_to(point(px(0.), px(10.)));
+        builder.close();
+        let path = builder.build().unwrap();
+
+        let mapped = path.affine(0.5, point(px(3.), px(4.)));
+        assert_eq!(mapped.curves.len(), path.curves.len());
+        assert_eq!(mapped.even_odd, path.even_odd);
+        for (mapped, curve) in mapped.curves.iter().zip(path.curves.iter()) {
+            assert_eq!(
+                mapped.p0,
+                point(curve.p0.x * 0.5 + 3., curve.p0.y * 0.5 + 4.)
+            );
+            assert_eq!(
+                mapped.p1,
+                point(curve.p1.x * 0.5 + 3., curve.p1.y * 0.5 + 4.)
+            );
+            assert_eq!(mapped.a, point(curve.a.x * 0.5, curve.a.y * 0.5));
+            assert_eq!(mapped.b, point(curve.b.x * 0.5, curve.b.y * 0.5));
+            assert_eq!(mapped.sign, curve.sign);
+            // A point on the curve maps to the same point on the mapped one.
+            let at = |curve: &PathCurve, t: f32| {
+                point(
+                    curve.p0.x + curve.b.x * t + curve.a.x * t * t,
+                    curve.p0.y + curve.b.y * t + curve.a.y * t * t,
+                )
+            };
+            let (before, after) = (at(curve, 0.3), at(mapped, 0.3));
+            assert!((after.x - (before.x * 0.5 + 3.)).abs() < 1e-4);
+            assert!((after.y - (before.y * 0.5 + 4.)).abs() < 1e-4);
+        }
+    }
 }
