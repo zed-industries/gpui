@@ -1437,11 +1437,69 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+const LEVEL_THREE: &str = "LevelThree";
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn level_three_mask(keymap: &xkb::Keymap) -> Option<u32> {
+    let index = keymap.mod_get_index(LEVEL_THREE);
+    if index == xkb::MOD_INVALID || index >= u32::BITS {
+        return None;
+    }
+
+    // Older xkbcommon versions only report the real modifier as active or
+    // consumed. Resolve it through the keymap instead of assuming Mod5.
+    let virtual_mask = 1u32 << index;
+    let mut probe = State::new(keymap);
+    probe.update_mask(virtual_mask, 0, 0, 0, 0, 0);
+    Some(virtual_mask | probe.serialize_mods(xkb::STATE_MODS_EFFECTIVE))
+}
+
+#[cfg(all(test, feature = "x11"))]
+pub(super) fn altgr_from_xkb(state: &State) -> bool {
+    level_three_mask(&state.get_keymap())
+        .is_some_and(|mask| state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & mask != 0)
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn altgr_char_from_xkb(state: &State, keycode: Keycode, keysym: Keysym) -> Option<char> {
+    let character = char::from_u32(xkb::keysym_to_utf32(keysym)).filter(|c| !c.is_control())?;
+    let layout = state.key_get_layout(keycode);
+    let level = state.key_get_level(keycode, layout);
+    if level < 2 || level == xkb::LEVEL_INVALID {
+        return None;
+    }
+    let keymap = state.get_keymap();
+    let mask = level_three_mask(&keymap)?;
+    if state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & mask == 0 {
+        return None;
+    }
+    let consumed = (0..u32::BITS)
+        .any(|bit| mask & (1u32 << bit) != 0 && state.mod_index_is_consumed(keycode, bit));
+    if !consumed {
+        return None;
+    }
+
+    // The same symbol can appear at several levels, so preserve Shift,
+    // Caps Lock and the group when comparing without LevelThree.
+    let mut without_level_three = State::new(&keymap);
+    without_level_three.update_mask(
+        state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & !mask,
+        state.serialize_mods(xkb::STATE_MODS_LATCHED) & !mask,
+        state.serialize_mods(xkb::STATE_MODS_LOCKED) & !mask,
+        state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+        state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+        state.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+    );
+    (without_level_three.key_get_one_sym(keycode) != keysym).then_some(character)
+}
+
+/// Returns the keystroke and whether its character came from LevelThree.
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
     mut modifiers: gpui::Modifiers,
     keycode: Keycode,
-) -> gpui::Keystroke {
+) -> (gpui::Keystroke, bool) {
     let key_utf32 = state.key_get_utf32(keycode);
     let key_utf8 = state.key_get_utf8(keycode);
     let key_sym = state.key_get_one_sym(keycode);
@@ -1550,15 +1608,22 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    // Ignore control characters (and DEL) for the purposes of key_char
-    let key_char =
-        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
+    // Ctrl can transform or erase LevelThree text in key_get_utf8, so use
+    // the selected symbol before that transformation for AltGr text only.
+    let altgr_char = altgr_char_from_xkb(state, keycode, key_sym);
+    // Ignore control characters (and DEL) for the purposes of key_char.
+    let key_char = altgr_char.map(|c| c.to_string()).or_else(|| {
+        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8)
+    });
 
-    gpui::Keystroke {
-        modifiers,
-        key,
-        key_char,
-    }
+    (
+        gpui::Keystroke {
+            modifiers,
+            key,
+            key_char,
+        },
+        altgr_char.is_some(),
+    )
 }
 
 /**

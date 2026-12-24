@@ -1574,7 +1574,8 @@ impl WaylandWindowStatePtr {
             }
         }
         if let PlatformInput::KeyDown(event) = input
-            && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
+            && (event.prefer_character_input
+                || event.keystroke.modifiers.is_subset_of(&Modifiers::shift()))
             && let Some(key_char) = &event.keystroke.key_char
         {
             let mut state = self.state.borrow_mut();
