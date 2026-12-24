@@ -78,7 +78,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
@@ -124,7 +124,7 @@ impl LinuxCommon {
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
-            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            feature = "text-system" => LinuxTextSystem::new("IBM Plex Sans"),
             _ => LinuxTextSystem::new(),
         });
 
