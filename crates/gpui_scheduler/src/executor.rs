@@ -320,19 +320,13 @@ impl DedicatedBuilder {
         Fut::Output: Send + 'static,
     {
         let executor = self.scheduler.clone().start_dedicated_session(self.options);
-        // A simulated session lives in the scheduler's own queue. Retaining
-        // the scheduler there would form a cycle before the first poll.
-        let weak = Arc::downgrade(&self.scheduler);
-        let scheduler = (!self.scheduler.is_test()).then_some(self.scheduler);
+        let scheduler = self.scheduler;
         // The task outlives this executor, so submit it without tracking it.
         let session = &executor.session;
         let session_id = session.session_id;
         let location = Location::caller();
         let dispatch = session.dispatch.clone();
         let (runnable, task) = session.prepare(async move {
-            let scheduler = scheduler
-                .or_else(|| weak.upgrade())
-                .expect("test scheduler is polling its queue");
             let local =
                 LocalExecutor::new(session_id, scheduler, move |runnable| dispatch(runnable));
             thread_bound(f(local), location).await
