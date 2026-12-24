@@ -90,7 +90,10 @@ use std::{
     mem,
     ops::{ControlFlow, Range},
     rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
     thread::AccessError,
     time::Duration,
 };
@@ -1821,6 +1824,7 @@ impl Window {
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let can_use_subpixel_rendering = can_use_subpixel_rendering(platform_window.as_ref());
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        let a11y_activations = Arc::new(AtomicUsize::new(0));
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
@@ -1844,8 +1848,12 @@ impl Window {
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
+                    let activations = a11y_activations.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
+                        // Before the flag: a frame that sees the flag must also
+                        // see that the adapter needs the whole tree.
+                        activations.fetch_add(1, SeqCst);
                         active_flag.store(true, SeqCst);
                         activation_sender
                             .send_blocking(())
@@ -2543,6 +2551,7 @@ impl Window {
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
                 a11y_active_flag,
+                a11y_activations,
                 accessibility_force_disabled,
                 initial_window_title,
             ),
@@ -4332,9 +4341,6 @@ impl Window {
         // a11y may have been activated/deactivated halfway through the frame
         let a11y_active_start_of_frame = self.a11y.is_active();
         self.a11y.sync_active_flag();
-        let a11y_active_end_of_frame = self.a11y.is_active();
-
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -4345,9 +4351,7 @@ impl Window {
                 tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
-
-            if should_send_a11y_update {
+            if let Some(tree_update) = self.a11y.end_frame(frame_info) {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
