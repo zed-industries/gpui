@@ -592,12 +592,14 @@ impl DedicatedExecutor {
         Self::with_panic_target(session_id, dispatch, PanicTarget::TestScheduler)
     }
 
-    /// Starts a thread-backed session with an ID allocated by `scheduler`.
+    /// Starts a session on its own thread. `spawn_thread` receives the thread's
+    /// name, its priority to apply where supported, and the body to run on it.
+    /// It must not block until the body runs. Dropping the body cancels the work.
     /// The caller can submit work immediately, before the thread starts.
     pub fn start_thread(
-        scheduler: Arc<dyn Scheduler>,
         session_id: SessionId,
         options: DedicatedOptions,
+        spawn_thread: impl FnOnce(String, ThreadPriority, Box<dyn FnOnce() + Send>),
     ) -> Self {
         use futures::{StreamExt, channel::mpsc, executor::block_on};
         let DedicatedOptions { name, priority } = options;
@@ -605,7 +607,7 @@ impl DedicatedExecutor {
         // Dropping the receiver drains queued runnables, including when a
         // backend discards the worker body before it can start.
         let (sender, mut receiver) = mpsc::unbounded::<Runnable<RunnableMeta>>();
-        scheduler.spawn_dedicated_thread(
+        spawn_thread(
             name,
             priority,
             Box::new(move || {

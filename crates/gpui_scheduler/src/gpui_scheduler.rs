@@ -175,21 +175,6 @@ pub trait Scheduler: Send + Sync {
     /// can explicitly delegate to [`Self::schedule_background`].
     fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>);
 
-    /// Spawn a closure on a dedicated realtime thread for audio processing.
-    #[deprecated(since = "0.4.0", note = "use BackgroundExecutor::dedicated instead")]
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        self.spawn_dedicated_thread("realtime".into(), ThreadPriority::High, f);
-    }
-
-    /// Starts a dedicated session's run loop on a fresh thread without
-    /// blocking the caller. Apply `priority` where supported.
-    fn spawn_dedicated_thread(
-        &self,
-        name: String,
-        priority: ThreadPriority,
-        body: Box<dyn FnOnce() + Send>,
-    );
-
     /// Schedule a background task with default (medium) priority.
     fn schedule_background(&self, runnable: Runnable<RunnableMeta>) {
         self.schedule_background_with_priority(runnable, Priority::default());
