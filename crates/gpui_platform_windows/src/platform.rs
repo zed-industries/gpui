@@ -572,6 +572,10 @@ impl Platform for WindowsPlatform {
         self.inner.shutdown();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn quit(&self) {
         if self.inner.shutting_down.get() {
             return;

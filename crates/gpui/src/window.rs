@@ -3363,19 +3363,9 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On platforms without window hover tracking, this follows window activation.
+    /// On iOS, which doesn't track the pointer, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
-        if cfg!(any(
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_family = "wasm"
-        )) {
-            self.hovered.get()
-        } else {
-            self.is_window_active()
-        }
+        self.hovered.get()
     }
 
     /// Toggle zoom on the window.

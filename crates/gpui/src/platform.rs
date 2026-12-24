@@ -430,6 +430,9 @@ pub trait Platform: 'static {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
+    /// Returns whether [`QuitMode::Default`](crate::QuitMode::Default) quits the
+    /// application when its last window closes.
+    fn quits_after_last_window_by_default(&self) -> bool;
     /// Switches a capable platform between headless and windowed modes. See
     /// [`App::request_windowing`].
     /// Sets the windowing mode the platform starts in. Called before `run`. See
