@@ -1,3 +1,37 @@
+mod actions;
+mod async_context;
+#[cfg(feature = "bench-support")]
+mod bench_context;
+mod cell;
+mod context;
+mod drag;
+mod entity_map;
+#[cfg(test)]
+mod test_app_context_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod test_context;
+#[cfg(any(test, feature = "test-support"))]
+mod test_input;
+#[cfg(any(test, feature = "test-support"))]
+mod test_rendering;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+mod visual_test_context;
+
+pub use async_context::*;
+#[cfg(feature = "bench-support")]
+pub use bench_context::{
+    BenchAppContext, BenchPlatform, BenchReport, BenchWindowContext, bench_platform,
+};
+pub use cell::AppAccessError;
+pub(crate) use cell::AppCell;
+pub use context::*;
+pub use drag::{AnyDrag, ExternalDragPayloadSource};
+pub use entity_map::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_context::*;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use visual_test_context::*;
+
 use gpui_scheduler::Instant;
 use std::{
     any::{Any, TypeId, type_name},
@@ -22,16 +56,7 @@ use itertools::Itertools;
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
-pub use async_context::*;
-#[cfg(feature = "bench-support")]
-pub use bench_context::{
-    BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,
-    CountingAllocator, MetricReport, bench_platform,
-};
-pub use context::*;
 use drag::DragState;
-pub use drag::{AnyDrag, ExternalDragPayloadSource};
-pub use entity_map::*;
 use gpui_util::{
     ResultExt,
     collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
@@ -39,10 +64,6 @@ use gpui_util::{
 };
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_context::*;
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-pub use visual_test_context::*;
 
 use crate::asset_cache::CachedLoad;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -69,31 +90,9 @@ use crate::{
     window::{PromptBuilder, WindowInvalidator},
 };
 
-mod actions;
-mod async_context;
-#[cfg(feature = "bench-support")]
-mod bench_context;
-mod cell;
-mod context;
-mod drag;
-mod entity_map;
-#[cfg(test)]
-mod test_app_context_tests;
-#[cfg(any(test, feature = "test-support"))]
-mod test_context;
-#[cfg(any(test, feature = "test-support"))]
-mod test_input;
-#[cfg(any(test, feature = "test-support"))]
-mod test_rendering;
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-mod visual_test_context;
-
 /// The duration for which native applications wait for futures returned from
 /// [Context::on_app_quit] before fully quitting.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
-
-pub use cell::AppAccessError;
-pub(crate) use cell::AppCell;
 
 /// Configuration and platform resources for an application. [`Self::run`] or
 /// [`Self::run_embedded`] consumes this configuration to construct the [`App`].

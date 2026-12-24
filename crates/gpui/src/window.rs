@@ -1,3 +1,22 @@
+pub(crate) mod a11y;
+mod dispatch;
+mod focus;
+mod frame_records;
+mod image_atlas;
+mod native_view;
+mod prompts;
+mod replay;
+mod style;
+mod tab_stop;
+
+pub use a11y::A11ySubtreeBuilder;
+pub(crate) use focus::FocusGeneration;
+pub use focus::{FocusOutEvent, Focusable};
+pub use native_view::NativeView;
+pub use prompts::*;
+#[cfg(debug_assertions)]
+pub use style::DebugBelow;
+
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -77,30 +96,13 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) mod a11y;
-mod dispatch;
-mod focus;
-mod frame_records;
-mod image_atlas;
-mod native_view;
-mod prompts;
-mod replay;
-mod style;
-mod tab_stop;
-
-pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
-pub(crate) use focus::FocusGeneration;
-pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
     FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
-pub use native_view::NativeView;
 use native_view::NativeViewState;
-#[cfg(debug_assertions)]
-pub use style::DebugBelow;
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
@@ -110,7 +112,6 @@ use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
-pub use prompts::*;
 
 /// Default window size used when no explicit size is provided.
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));

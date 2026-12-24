@@ -1,13 +1,11 @@
 use crate::{App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
 use futures::{FutureExt as _, future::LocalBoxFuture};
-use gpui_scheduler::{Scheduler, SystemTime};
+use gpui_scheduler::{
+    DedicatedBuilder, DedicatedExecutor, Instant, LocalExecutor as SchedulerLocalExecutor,
+    Priority, Scheduler, SystemTime, Task, ThreadPriority, Timer,
+};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
-
-pub use gpui_scheduler::{
-    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
-    LocalExecutor as SchedulerLocalExecutor, Priority, Task, ThreadPriority, Timer,
-};
 
 /// A pointer to the executor that is currently running,
 /// for spawning background tasks.

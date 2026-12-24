@@ -46,8 +46,6 @@ pub mod layer_shell;
 
 mod headless;
 
-pub use headless::HeadlessWindows;
-
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
 pub mod popup;
 
@@ -67,6 +65,20 @@ mod test;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
+pub use app_menu::*;
+pub use headless::HeadlessWindows;
+pub use keyboard::*;
+pub use keystroke::*;
+pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
+#[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
+pub(crate) use test::TestPlatform;
+#[cfg(any(test, feature = "test-support"))]
+pub use test::{TestPlatform, TestWindow};
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use threaded_dispatcher::ThreadedDispatcher;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use visual_test::VisualTestPlatform;
+
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
@@ -80,10 +92,8 @@ use anyhow::Context as _;
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use async_task::Runnable;
 use futures::channel::oneshot;
-use gpui_scheduler::Instant;
-pub use gpui_scheduler::RunnableMeta;
+use gpui_scheduler::{Instant, Runnable, RunnableMeta};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
@@ -107,10 +117,6 @@ use std::{
 };
 use strum::EnumIter;
 use uuid::Uuid;
-
-pub use app_menu::*;
-pub use keyboard::*;
-pub use keystroke::*;
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -214,12 +220,6 @@ impl Default for ActivationPolicy {
     }
 }
 
-#[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
-pub(crate) use test::TestPlatform;
-
-#[cfg(any(test, feature = "test-support"))]
-pub use test::{TestPlatform, TestWindow};
-
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub(crate) type HeadlessRendererFn =
     dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>;
@@ -227,12 +227,6 @@ pub(crate) type HeadlessRendererFn =
 /// Creates an optional renderer for each simulated window as it opens.
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
-
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub use threaded_dispatcher::ThreadedDispatcher;
-
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-pub use visual_test::VisualTestPlatform;
 
 /// Keeps an operating system activity, such as an idle sleep inhibitor, alive until dropped.
 pub struct ActivityGuard {
@@ -413,8 +407,6 @@ bitflags::bitflags! {
         const HEADLESS = 1 << 2;
     }
 }
-
-pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
 #[expect(missing_docs)]
 pub trait Platform: 'static {

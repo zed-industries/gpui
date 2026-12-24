@@ -722,7 +722,7 @@ impl<T> Task<T> {
         Task(TaskState::Ready(Some(val)))
     }
 
-    /// Creates a Task from an async_task::Task
+    /// Creates a Task from an [`AsyncTask`](crate::AsyncTask).
     pub fn from_async_task(task: async_task::Task<T, RunnableMeta>) -> Self {
         Task(TaskState::Spawned(task))
     }

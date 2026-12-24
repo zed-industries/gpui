@@ -1,9 +1,8 @@
 use crate::{PlatformDispatcher, RunnableMeta};
-use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Scheduler, SessionId,
-    ThreadPriority, Timer,
+    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Runnable, RunnableBuilder,
+    Scheduler, SessionId, ThreadPriority, Timer,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
@@ -149,7 +148,7 @@ impl Scheduler for PlatformScheduler {
 
         // Create a runnable that will send the completion signal
         let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
+        let (runnable, _task) = RunnableBuilder::new()
             .metadata(RunnableMeta {
                 location,
                 spawned: gpui_scheduler::SpawnTime(Instant::now()),

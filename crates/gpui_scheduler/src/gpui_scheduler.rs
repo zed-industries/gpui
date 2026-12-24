@@ -9,6 +9,10 @@ mod test_scheduler;
 #[cfg(test)]
 mod tests;
 
+pub use async_task::{
+    Builder as RunnableBuilder, FallibleTask as AsyncFallibleTask, Runnable, Schedule,
+    ScheduleInfo, Task as AsyncTask, WeakWaker, WithInfo,
+};
 pub use clock::*;
 pub use executor::*;
 #[cfg(any(test, feature = "test-support"))]
@@ -30,7 +34,6 @@ pub fn test_scheduler_created() -> bool {
     TEST_SCHEDULER_CREATED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-use async_task::Runnable;
 use futures::channel::oneshot;
 use std::{
     future::Future,
