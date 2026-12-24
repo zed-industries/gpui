@@ -8903,7 +8903,6 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use crate::TestBackgroundExecutorExt as _;
     use std::{
         cell::{Cell, RefCell},
         path::PathBuf,
@@ -10405,7 +10404,7 @@ mod tests {
         test_window.simulate_frame_request(Default::default());
         assert!(!callback_ran.get());
         assert!(test_window.frame_wake_count() > baseline);
-        cx.executor().advance_clock(interval);
+        cx.advance_clock(interval);
         test_window.simulate_frame_request(Default::default());
         assert!(callback_ran.get());
     }
@@ -11137,7 +11136,7 @@ mod tests {
         window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |this, window, cx| {
@@ -11268,8 +11267,8 @@ mod tests {
                 move |_, _| LongPressListener { phases, response }
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
             window
                 .update(cx, |_, window, _| {
                     assert_eq!(
@@ -11315,8 +11314,8 @@ mod tests {
             .unwrap();
 
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(501));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(501));
+        cx.run_until_parked();
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 2.);
 
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
@@ -11339,8 +11338,8 @@ mod tests {
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
             dispatch_touch(window, cx, TouchId(1), phase, position);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
 
             assert!(phases.borrow().is_empty(), "{phase:?} allowed long press");
         }
@@ -11358,16 +11357,16 @@ mod tests {
         });
         let first_touch = TouchId(1);
         dispatch_touch(window, cx, first_touch, TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         dispatch_touch(window, cx, first_touch, TouchPhase::Cancelled, 0.);
         dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 10.);
 
-        cx.executor().advance_clock(Duration::from_millis(251));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(251));
+        cx.run_until_parked();
         assert!(phases.borrow().is_empty());
 
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
     }
 
@@ -12157,8 +12156,7 @@ mod tests {
                 Some([Keystroke::parse("shift").expect("valid keystroke")].as_slice())
             );
         });
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12207,8 +12205,7 @@ mod tests {
         };
         cx.simulate_modifiers_change(shift);
         cx.simulate_modifiers_change(Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.update(|window, cx| {
             assert!(window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 0);
@@ -12219,8 +12216,7 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -13420,8 +13416,7 @@ mod tests {
             }))
         });
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         cx.run_frame();
         assert_eq!(

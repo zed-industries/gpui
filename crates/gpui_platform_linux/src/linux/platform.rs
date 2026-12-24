@@ -1862,7 +1862,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
+        use gpui::{ActivityGuard, TestAppContext};
         use std::{
             sync::{
                 Arc,
@@ -1922,12 +1922,10 @@ mod tests {
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(9));
+            cx.advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(1));
+            cx.advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

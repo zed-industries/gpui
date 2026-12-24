@@ -443,7 +443,7 @@ mod test {
         let start = executor.now();
         clock.set_utc_now(SystemTime::UNIX_EPOCH);
         let elapsed = Duration::from_secs(10);
-        executor.advance_clock(elapsed);
+        scheduler.advance_clock(elapsed);
         assert_eq!(executor.now(), start + elapsed);
         assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
     }
@@ -489,7 +489,7 @@ mod test {
 
         assert!(first.is_main_thread());
         let task = first.spawn(async move { second.is_main_thread() });
-        first.run_until_parked();
+        scheduler.run();
         assert_eq!(task.now_or_never(), Some(false));
         assert!(first.is_main_thread());
     }
@@ -527,7 +527,7 @@ mod test {
             assert!(local.is_test());
             local.session_id()
         });
-        background.run_until_parked();
+        runtime.scheduler().run();
         assert_ne!(task.now_or_never().unwrap(), foreground.inner.session_id());
     }
 
