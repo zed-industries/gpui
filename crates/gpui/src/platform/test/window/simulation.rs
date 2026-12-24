@@ -2,8 +2,8 @@
 
 use super::{TestWindow, TestWindowState};
 use crate::{
-    Bounds, Decorations, DisplayId, FileDropEvent, Pixels, PlatformInput, PlatformWindow as _,
-    Point, RequestFrameOptions, WindowVisibility, platform::test::TestDisplay,
+    Bounds, Decorations, DisplayId, FileDropEffect, FileDropEvent, Pixels, PlatformInput,
+    PlatformWindow as _, Point, RequestFrameOptions, WindowVisibility, platform::test::TestDisplay,
 };
 #[cfg(test)]
 use crate::{
@@ -215,6 +215,18 @@ impl TestWindow {
             | PlatformInput::BackGesture(_) => {}
         }
         let mut lock = self.0.lock();
+        let reset_drop_effect_after = matches!(
+            &event,
+            PlatformInput::FileDrop(
+                FileDropEvent::Exited | FileDropEvent::Submit { .. } | FileDropEvent::Ended
+            )
+        );
+        if matches!(
+            &event,
+            PlatformInput::FileDrop(FileDropEvent::Entered { .. })
+        ) {
+            lock.file_drop_effect = FileDropEffect::default();
+        }
         if let PlatformInput::MouseMove(_) = &event
             && let Some(platform) = lock.platform.upgrade()
         {
@@ -222,11 +234,18 @@ impl TestWindow {
         }
         lock.track_input(&event);
         let Some(mut callback) = lock.input_callback.take() else {
+            if reset_drop_effect_after {
+                lock.file_drop_effect = FileDropEffect::default();
+            }
             return false;
         };
         drop(lock);
         let result = callback(event);
-        self.0.lock().input_callback = Some(callback);
+        let mut lock = self.0.lock();
+        lock.input_callback = Some(callback);
+        if reset_drop_effect_after {
+            lock.file_drop_effect = FileDropEffect::default();
+        }
         !result.propagate
     }
 }
@@ -340,5 +359,9 @@ impl TestWindow {
 
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+
+    pub(crate) fn file_drop_effect(&self) -> FileDropEffect {
+        self.0.lock().file_drop_effect
     }
 }

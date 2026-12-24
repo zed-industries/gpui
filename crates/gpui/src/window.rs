@@ -12,19 +12,20 @@ use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
     BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEffect, FileDropEvent,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -3379,6 +3380,24 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Sets the drop effect reported to the platform while external files are
+    /// dragged over this window.
+    ///
+    /// Call this synchronously while handling drag hover (for example, inside
+    /// an `on_drag_move::<ExternalPaths>` listener) or asynchronously while an
+    /// external file drag is active to indicate whether a drop would be
+    /// accepted (`Copy`, `Move`, `Link`) or rejected (`None`).
+    ///
+    /// Defaults to [`FileDropEffect::Copy`] (or `Move` on macOS when dragging
+    /// from the same window) and resets automatically when the drag exits or
+    /// completes. On Wayland, [`FileDropEffect::Link`] falls back to copy
+    /// because the core data-device protocol has no link action. On Windows and
+    /// macOS, asynchronous updates take effect on the next OS drag-over
+    /// callback.
+    pub fn set_file_drop_effect(&self, effect: FileDropEffect) {
+        self.platform_window.set_file_drop_effect(effect);
     }
 
     /// Sets the width of invisible client-side decorations.

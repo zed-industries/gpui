@@ -70,10 +70,11 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    Edges, ExternalDragPayload, FileDropEffect, Font, FontId, FontMetrics, FontRun,
+    ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink,
+    Pixels, PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams,
+    RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window,
+    point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1489,6 +1490,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
+    /// Sets the drop effect reported to the platform while external files are
+    /// dragged over the window.
+    fn set_file_drop_effect(&self, _effect: FileDropEffect) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
     fn play_system_bell(&self) {}

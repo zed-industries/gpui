@@ -105,12 +105,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    FileDragPaths, FileDropEffect, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -428,12 +428,16 @@ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowS
     data_offer: Option<DataOffer>,
     window: Option<Window>,
     position: Point<Pixels>,
+    serial: u32,
+    drop_effect: FileDropEffect,
     uri_read_generation: u64,
 }
 
 impl<DataOffer, Window> DragState<DataOffer, Window> {
-    fn begin_uri_read(&mut self, position: Point<Pixels>) -> u64 {
+    fn begin_uri_read(&mut self, position: Point<Pixels>, serial: u32) -> u64 {
         self.position = position;
+        self.serial = serial;
+        self.drop_effect = FileDropEffect::Copy;
         self.invalidate_uri_read();
         self.uri_read_generation
     }
@@ -447,12 +451,30 @@ impl<DataOffer, Window> DragState<DataOffer, Window> {
     }
 }
 
+fn dnd_action(effect: FileDropEffect) -> Option<DndAction> {
+    match effect {
+        FileDropEffect::None => None,
+        FileDropEffect::Copy | FileDropEffect::Link => Some(DndAction::Copy),
+        FileDropEffect::Move => Some(DndAction::Move),
+    }
+}
+
 trait FileDragDataOffer {
+    fn accept(&self, serial: u32, mime_type: Option<String>);
+    fn set_actions(&self, dnd_actions: DndAction, preferred_action: DndAction);
     fn finish(&self);
     fn destroy(&self);
 }
 
 impl FileDragDataOffer for wl_data_offer::WlDataOffer {
+    fn accept(&self, serial: u32, mime_type: Option<String>) {
+        wl_data_offer::WlDataOffer::accept(self, serial, mime_type);
+    }
+
+    fn set_actions(&self, dnd_actions: DndAction, preferred_action: DndAction) {
+        wl_data_offer::WlDataOffer::set_actions(self, dnd_actions, preferred_action);
+    }
+
     fn finish(&self) {
         wl_data_offer::WlDataOffer::finish(self);
     }
@@ -467,6 +489,21 @@ where
     DataOffer: FileDragDataOffer + Clone,
     Window: Clone,
 {
+    fn set_drop_effect(&mut self, effect: FileDropEffect) -> bool {
+        self.drop_effect = effect;
+        let Some(data_offer) = &self.data_offer else {
+            return false;
+        };
+        if let Some(action) = dnd_action(effect) {
+            data_offer.accept(self.serial, Some(FILE_LIST_MIME_TYPE.to_string()));
+            data_offer.set_actions(action, action);
+        } else {
+            data_offer.accept(self.serial, None);
+            data_offer.set_actions(DndAction::None, DndAction::None);
+        }
+        true
+    }
+
     fn handle_motion(&mut self, position: Point<Pixels>) -> Option<(Window, PlatformInput)> {
         // Save the position for `Entered` even if the file list is still loading.
         self.position = position;
@@ -479,6 +516,7 @@ where
 
     fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
         self.invalidate_uri_read();
+        self.drop_effect = FileDropEffect::Copy;
         let window = self.window.clone()?;
         let data_offer = self.data_offer.clone()?;
         data_offer.destroy();
@@ -489,12 +527,17 @@ where
 
     fn handle_drop(&mut self) -> Option<(Window, PlatformInput)> {
         self.invalidate_uri_read();
+        let drop_effect = std::mem::take(&mut self.drop_effect);
         let window = self.window.clone()?;
         let data_offer = self.data_offer.clone()?;
-        data_offer.finish();
-        data_offer.destroy();
         self.data_offer = None;
         self.window = None;
+        if drop_effect == FileDropEffect::None {
+            data_offer.destroy();
+            return Some((window, PlatformInput::FileDrop(FileDropEvent::Exited {})));
+        }
+        data_offer.finish();
+        data_offer.destroy();
         Some((
             window,
             PlatformInput::FileDrop(FileDropEvent::Submit {
@@ -723,6 +766,26 @@ impl WaylandClientStatePtr {
             window,
         });
         true
+    }
+
+    pub(super) fn set_file_drop_effect(
+        &self,
+        surface: &wl_surface::WlSurface,
+        effect: FileDropEffect,
+    ) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = get_window(&mut state, &surface.id()) else {
+            return;
+        };
+        if state
+            .drag
+            .window
+            .as_ref()
+            .is_some_and(|active| active.ptr_eq(&window))
+        {
+            state.drag.set_drop_effect(effect);
+        }
     }
 
     pub(super) fn enable_ime(&self) {
@@ -1109,6 +1172,8 @@ impl WaylandConnection {
                 data_offer: None,
                 window: None,
                 position: Point::default(),
+                serial: 0,
+                drop_effect: FileDropEffect::Copy,
                 uri_read_generation: 0,
             },
             external_drag: None,
@@ -2988,8 +3053,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
-                    let uri_read_generation =
-                        state.drag.begin_uri_read(Point::new(x.into(), y.into()));
+                    let uri_read_generation = state
+                        .drag
+                        .begin_uri_read(Point::new(x.into(), y.into()), serial);
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
@@ -3385,6 +3451,8 @@ mod tests {
     #[derive(Clone)]
     struct FakeDataOffer {
         name: &'static str,
+        accepted: Rc<RefCell<Option<(u32, Option<String>)>>>,
+        actions: Rc<RefCell<Option<(DndAction, DndAction)>>>,
         finished: Rc<Cell<bool>>,
         destroyed: Rc<Cell<bool>>,
     }
@@ -3393,6 +3461,8 @@ mod tests {
         fn new(name: &'static str) -> Self {
             Self {
                 name,
+                accepted: Rc::new(RefCell::new(None)),
+                actions: Rc::new(RefCell::new(None)),
                 finished: Rc::new(Cell::new(false)),
                 destroyed: Rc::new(Cell::new(false)),
             }
@@ -3400,6 +3470,14 @@ mod tests {
     }
 
     impl FileDragDataOffer for FakeDataOffer {
+        fn accept(&self, serial: u32, mime_type: Option<String>) {
+            *self.accepted.borrow_mut() = Some((serial, mime_type));
+        }
+
+        fn set_actions(&self, dnd_actions: DndAction, preferred_action: DndAction) {
+            *self.actions.borrow_mut() = Some((dnd_actions, preferred_action));
+        }
+
         fn finish(&self) {
             self.finished.set(true);
         }
@@ -3414,6 +3492,8 @@ mod tests {
             data_offer: None,
             window: None,
             position: Point::default(),
+            serial: 0,
+            drop_effect: FileDropEffect::Copy,
             uri_read_generation: 0,
         }
     }
@@ -3444,7 +3524,7 @@ mod tests {
     #[test]
     fn motion_during_uri_read_updates_enter_and_drop_positions() {
         let mut drag = drag_state();
-        let generation = drag.begin_uri_read(point(px(120.), px(180.)));
+        let generation = drag.begin_uri_read(point(px(120.), px(180.)), 7);
         let latest = point(px(460.), px(180.));
         assert!(drag.handle_motion(latest).is_none());
 
@@ -3467,7 +3547,7 @@ mod tests {
     fn leave_discards_pending_drag_uri_read() {
         let mut drag = drag_state();
         let data_offer = FakeDataOffer::new("A");
-        let generation = drag.begin_uri_read(Point::default());
+        let generation = drag.begin_uri_read(Point::default(), 7);
         let mut entered_windows = Vec::new();
 
         record_entered(drag.handle_leave(), &mut entered_windows);
@@ -3486,7 +3566,7 @@ mod tests {
     fn drop_then_leave_discards_pending_drag_uri_read() {
         let mut drag = drag_state();
         let data_offer = FakeDataOffer::new("A");
-        let generation = drag.begin_uri_read(Point::default());
+        let generation = drag.begin_uri_read(Point::default(), 7);
         let mut entered_windows = Vec::new();
 
         record_entered(drag.handle_drop(), &mut entered_windows);
@@ -3508,12 +3588,12 @@ mod tests {
     fn stale_completion_preserves_newer_drag_destination() {
         let mut drag = drag_state();
         let data_offer_a = FakeDataOffer::new("A");
-        let generation_a = drag.begin_uri_read(Point::default());
+        let generation_a = drag.begin_uri_read(Point::default(), 7);
         let mut entered_windows = Vec::new();
         record_entered(drag.handle_leave(), &mut entered_windows);
 
         let data_offer_b = FakeDataOffer::new("B");
-        let generation_b = drag.begin_uri_read(Point::default());
+        let generation_b = drag.begin_uri_read(Point::default(), 8);
         record_entered(
             complete_drag_uri_read(&mut drag, generation_b, data_offer_b.clone(), "window B"),
             &mut entered_windows,
@@ -3528,6 +3608,75 @@ mod tests {
         assert!(!data_offer_b.destroyed.get());
         assert_eq!(drag.data_offer.as_ref().map(|offer| offer.name), Some("B"));
         assert_eq!(drag.window, Some("window B"));
+    }
+
+    #[test]
+    fn set_drop_effect_updates_offer_and_handles_rejected_drop() {
+        let mut drag = drag_state();
+        let data_offer = FakeDataOffer::new("A");
+        let generation = drag.begin_uri_read(point(px(20.), px(30.)), 42);
+        assert!(
+            complete_drag_uri_read(&mut drag, generation, data_offer.clone(), "window A").is_some()
+        );
+
+        assert!(drag.set_drop_effect(FileDropEffect::Move));
+        assert_eq!(
+            *data_offer.accepted.borrow(),
+            Some((42, Some(FILE_LIST_MIME_TYPE.to_string())))
+        );
+        assert_eq!(
+            *data_offer.actions.borrow(),
+            Some((DndAction::Move, DndAction::Move))
+        );
+
+        assert!(drag.set_drop_effect(FileDropEffect::Link));
+        assert_eq!(
+            *data_offer.actions.borrow(),
+            Some((DndAction::Copy, DndAction::Copy))
+        );
+
+        assert!(drag.set_drop_effect(FileDropEffect::None));
+        assert_eq!(*data_offer.accepted.borrow(), Some((42, None)));
+        assert_eq!(
+            *data_offer.actions.borrow(),
+            Some((DndAction::None, DndAction::None))
+        );
+
+        let Some((_, PlatformInput::FileDrop(FileDropEvent::Exited))) = drag.handle_drop() else {
+            panic!("expected rejected drop to emit Exited");
+        };
+        assert!(!data_offer.finished.get());
+        assert!(data_offer.destroyed.get());
+        assert_eq!(drag.drop_effect, FileDropEffect::Copy);
+    }
+
+    #[test]
+    fn accepted_drop_finishes_offer_and_leave_resets_drop_effect() {
+        let mut drag = drag_state();
+        let first_offer = FakeDataOffer::new("A");
+        let first_gen = drag.begin_uri_read(point(px(10.), px(15.)), 1);
+        assert!(
+            complete_drag_uri_read(&mut drag, first_gen, first_offer.clone(), "window A").is_some()
+        );
+        assert!(drag.set_drop_effect(FileDropEffect::Move));
+        let Some((_, PlatformInput::FileDrop(FileDropEvent::Submit { .. }))) = drag.handle_drop()
+        else {
+            panic!("expected accepted drop to emit Submit");
+        };
+        assert!(first_offer.finished.get());
+        assert!(first_offer.destroyed.get());
+        assert_eq!(drag.drop_effect, FileDropEffect::Copy);
+
+        let second_offer = FakeDataOffer::new("B");
+        let second_gen = drag.begin_uri_read(point(px(10.), px(15.)), 2);
+        assert!(
+            complete_drag_uri_read(&mut drag, second_gen, second_offer.clone(), "window B")
+                .is_some()
+        );
+        assert!(drag.set_drop_effect(FileDropEffect::None));
+        assert!(drag.handle_leave().is_some());
+        assert!(second_offer.destroyed.get());
+        assert_eq!(drag.drop_effect, FileDropEffect::Copy);
     }
 
     #[derive(Default)]

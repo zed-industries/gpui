@@ -1,7 +1,8 @@
 use crate::{
-    Bounds, Capslock, CursorStyle, Empty, EmptyView, FileDropEvent, FocusHandle, Global, Modifiers,
-    MouseButton, MouseExitEvent, Platform as _, PlatformWindow as _, TestAppContext,
-    VisualTestContext, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    Bounds, Capslock, CursorStyle, Empty, EmptyView, ExternalPaths, FileDropEffect, FileDropEvent,
+    FocusHandle, Global, Modifiers, MouseButton, MouseExitEvent, Platform as _,
+    PlatformWindow as _, TestAppContext, VisualTestContext, Window, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -584,4 +585,75 @@ fn window_manager_requests_are_recorded(cx: &mut TestAppContext) {
     assert_eq!(window.minimize_count(), 1);
     assert_eq!(window.window_move_count(), 1);
     assert_eq!(window.window_menu_position(), Some(position));
+}
+
+#[gpui::test]
+fn file_drop_effect_supports_sync_async_and_reset(cx: &mut TestAppContext) {
+    struct DropEffectView {
+        effect_on_move: Cell<Option<FileDropEffect>>,
+    }
+
+    impl Render for DropEffectView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let effect_on_move = self.effect_on_move.get();
+            div()
+                .size_full()
+                .on_drag_move::<ExternalPaths>(move |_, window, _| {
+                    if let Some(effect) = effect_on_move {
+                        window.set_file_drop_effect(effect);
+                    }
+                })
+        }
+    }
+
+    let (view, mut cx) = cx.add_window_view(|_, _| DropEffectView {
+        effect_on_move: Cell::new(None),
+    });
+    let window = cx.platform_window();
+    let paths = ExternalPaths(smallvec::smallvec![std::path::PathBuf::from("/tmp/file")]);
+    let position = point(px(10.), px(10.));
+
+    // Defaults to Copy when no effect is set explicitly.
+    cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: paths.clone(),
+    });
+    assert_eq!(window.file_drop_effect(), FileDropEffect::Copy);
+
+    // Synchronous updates during hover take effect for every variant.
+    for effect in [
+        FileDropEffect::None,
+        FileDropEffect::Move,
+        FileDropEffect::Link,
+        FileDropEffect::Copy,
+    ] {
+        view.update(&mut cx, |view, cx| {
+            view.effect_on_move.set(Some(effect));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_event(FileDropEvent::Pending { position });
+        assert_eq!(window.file_drop_effect(), effect);
+    }
+
+    // Asynchronous updates persist across subsequent Pending events.
+    view.update(&mut cx, |view, cx| {
+        view.effect_on_move.set(None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.set_file_drop_effect(FileDropEffect::None));
+    cx.simulate_event(FileDropEvent::Pending { position });
+    assert_eq!(window.file_drop_effect(), FileDropEffect::None);
+
+    // Resets automatically when the drag exits.
+    cx.simulate_event(FileDropEvent::Exited);
+    assert_eq!(window.file_drop_effect(), FileDropEffect::Copy);
+
+    // Resets automatically when the drag submits.
+    cx.simulate_event(FileDropEvent::Entered { position, paths });
+    cx.update(|window, _| window.set_file_drop_effect(FileDropEffect::Move));
+    assert_eq!(window.file_drop_effect(), FileDropEffect::Move);
+    cx.simulate_event(FileDropEvent::Submit { position });
+    assert_eq!(window.file_drop_effect(), FileDropEffect::Copy);
 }
