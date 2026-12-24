@@ -3,14 +3,15 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
-    FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
-    IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
+    InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
+    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility, Window,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -1939,6 +1940,8 @@ pub struct Interactivity {
     /// was created for the interactive element.
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
+    // Only a nonempty div measures its content from the bounds of its children.
+    pub(super) has_div_children: bool,
     pub(super) uniform_scroll_max_y: Option<PrecisePixels>,
     keyboard: Option<ElementBox<KeyboardInteractivity>>,
     drag_drop: Option<ElementBox<DragDropInteractivity>>,
@@ -2149,6 +2152,17 @@ impl Interactivity {
             |mut element_state, window| {
                 let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
 
+                if let Some(handle) = &self.tracked_focus_handle
+                    && handle.is_focused(window)
+                    && let Some(reveal) = window.tab_reveal_mut()
+                {
+                    let target = (style.display != Display::None
+                        && style.visibility != Visibility::Hidden
+                        && !bounds.is_empty())
+                    .then_some(bounds);
+                    reveal.record_match(target);
+                }
+
                 if let Some(element_state) = element_state.as_mut() {
                     // Identified elements are inactive until a press, even before
                     // paint installs the handlers that allocate clicked_state.
@@ -2274,8 +2288,8 @@ impl Interactivity {
         style: &Style,
         window: &mut Window,
     ) -> Point<Pixels> {
-        fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
-            let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
+        fn scroll_extent(content: Pixels, insets: Pixels, viewport: Pixels) -> PrecisePixels {
+            let extent = PrecisePixels::from(content) + PrecisePixels::from(insets)
                 - PrecisePixels::from(viewport);
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
@@ -2299,8 +2313,11 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let padding = window.element_padding();
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+            let mut insets = window.element_padding();
+            if self.has_div_children {
+                insets = insets + window.element_border();
+            }
+            let inset_size = size(insets.left + insets.right, insets.top + insets.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -2308,9 +2325,9 @@ impl Interactivity {
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
             let scroll_max = point(
-                scroll_extent(content_size.width, padding_size.width, bounds.size.width),
+                scroll_extent(content_size.width, inset_size.width, bounds.size.width),
                 self.uniform_scroll_max_y.unwrap_or_else(|| {
-                    scroll_extent(content_size.height, padding_size.height, bounds.size.height)
+                    scroll_extent(content_size.height, inset_size.height, bounds.size.height)
                 }),
             );
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children

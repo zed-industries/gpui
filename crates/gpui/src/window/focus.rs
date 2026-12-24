@@ -185,6 +185,8 @@ impl Window {
 
     /// Move focus to the element associated with the given [`FocusHandle`].
     pub fn focus(&mut self, handle: &FocusHandle, cx: &mut App) {
+        self.pending_tab_reveal = false;
+        self.tab_reveal = None;
         if !self.focus_enabled || self.focus == Some(handle.id) {
             return;
         }
@@ -200,6 +202,8 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        self.pending_tab_reveal = false;
+        self.tab_reveal = None;
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -220,6 +224,14 @@ impl Window {
         self.focus_enabled = false;
     }
 
+    fn focus_tab_stop(&mut self, handle: &FocusHandle, cx: &mut App) {
+        let previous = self.focus;
+        self.focus(handle, cx);
+        if self.focus != previous {
+            self.pending_tab_reveal = true;
+        }
+    }
+
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
@@ -227,7 +239,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx);
         }
     }
 
@@ -238,7 +250,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx);
         }
     }
 
