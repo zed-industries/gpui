@@ -76,6 +76,7 @@ use std::{
 };
 
 mod native_views;
+mod popup;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 
@@ -727,6 +728,7 @@ struct MacWindowState {
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
+    popup: Option<popup::Popup>,
     native_views: native_views::NativeViews,
 }
 
@@ -1050,6 +1052,17 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         let bounds = window_bounds.get_bounds();
+        let (focus, show, popup, window_bounds) = match &kind {
+            WindowKind::AnchoredPopup(options) => (
+                false,
+                false,
+                Some((popup::parent(options)?, options.clone(), show)),
+                WindowBounds::Windowed(bounds),
+            ),
+            WindowKind::Normal | WindowKind::PopUp | WindowKind::Floating | WindowKind::Dialog => {
+                (focus, show, None, window_bounds)
+            }
+        };
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
@@ -1082,11 +1095,14 @@ impl MacWindow {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
+                }
+                WindowKind::AnchoredPopup(ref options) => {
+                    style_mask =
+                        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+                    msg_send![popup::class(options.grab), alloc]
                 }
                 WindowKind::Floating | WindowKind::Dialog => {
                     msg_send![PANEL_CLASS, alloc]
@@ -1253,6 +1269,7 @@ impl MacWindow {
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
                     sheet_parent: None,
+                    popup: None,
                     native_views: native_views::NativeViews::default(),
                 })
             });
@@ -1358,9 +1375,8 @@ impl MacWindow {
                         let _: () = msg_send![native_window, setTabbingIdentifier:ptr::null_mut::<AnyObject>()];
                     }
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::AnchoredPopup(_) => {}
+                WindowKind::PopUp => {
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
                     let _: () = msg_send![
                         native_window,
@@ -1436,6 +1452,9 @@ impl MacWindow {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
                 window_state.sheet_parent = sheet_parent;
+            }
+            if let Some((parent, options, show)) = popup {
+                popup::attach(&window, parent, options, show);
             }
 
             Ok(window)
@@ -1586,7 +1605,9 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        self.0.lock().native_window().isZoomed()
+        let this = self.0.lock();
+        // AppKit reports a borderless window as zoomed.
+        this.popup.is_none() && this.native_window().isZoomed()
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1600,6 +1621,9 @@ impl PlatformWindow for MacWindow {
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
+                    if popup::resize(&*window, size) {
+                        return;
+                    }
                     let _: () = msg_send![window, setContentSize: NSSize {
                         width: size.width.as_f32() as f64,
                         height: size.height.as_f32() as f64,
@@ -1610,6 +1634,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        if self.0.lock().popup.is_some() {
+            self.resize(bounds.size);
+            return;
+        }
         let state = self.0.clone();
         let (window, closed, foreground_executor) = {
             let this = self.0.lock();
@@ -1995,6 +2023,10 @@ impl PlatformWindow for MacWindow {
         executor
             .spawn(async move {
                 if !closed.load(Ordering::Acquire) {
+                    // SAFETY: The window isn't closed, so it is live.
+                    if popup::show(unsafe { &*window }) {
+                        return;
+                    }
                     let window = unsafe { &*window.cast::<NSWindow>() };
                     if !window.isVisible() {
                         let view = unsafe { &*view.cast::<NSView>() };
@@ -2062,7 +2094,8 @@ impl PlatformWindow for MacWindow {
         let mut this = self.0.as_ref().lock();
         this.background_appearance = background_appearance;
 
-        let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
+        let opaque =
+            background_appearance == WindowBackgroundAppearance::Opaque && this.popup.is_none();
         this.renderer.update_transparency(!opaque);
 
         unsafe {
@@ -2177,6 +2210,9 @@ impl PlatformWindow for MacWindow {
     }
 
     fn minimize(&self) {
+        if self.0.lock().popup.is_some() {
+            return;
+        }
         let window = self.0.lock().native_window;
         unsafe {
             let _: () = msg_send![window, miniaturize: ptr::null_mut::<AnyObject>()];
@@ -2185,6 +2221,9 @@ impl PlatformWindow for MacWindow {
 
     fn zoom(&self) {
         let this = self.0.lock();
+        if this.popup.is_some() {
+            return;
+        }
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
@@ -2198,6 +2237,9 @@ impl PlatformWindow for MacWindow {
 
     fn toggle_fullscreen(&self) {
         let this = self.0.lock();
+        if this.popup.is_some() {
+            return;
+        }
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
@@ -2354,6 +2396,16 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
+    fn window_decorations(&self) -> gpui::Decorations {
+        if self.0.lock().popup.is_some() {
+            gpui::Decorations::Client {
+                tiling: gpui::Tiling::default(),
+            }
+        } else {
+            gpui::Decorations::Server
+        }
+    }
+
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
         let acquired = if let Some(view_link) = &self.2 {
@@ -2382,6 +2434,7 @@ impl PlatformWindow for MacWindow {
             Acquired::Failed => log::error!("failed to retrieve next drawable"),
             Acquired::Pending => unreachable!("deferred above"),
         }
+        popup::drawn(&mut this);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
         gpui::DrawOutcome::Presented
@@ -2902,6 +2955,10 @@ unsafe fn drop_window_state(object: &AnyObject) {
 
 extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
     Bool::YES
+}
+
+extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
 }
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
@@ -3552,6 +3609,7 @@ fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NS
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     window_state.as_ref().lock().move_traffic_light();
+    popup::move_popups(this);
 }
 
 extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3805,6 +3863,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             pop_simple_fullscreen_presentation_options(marker);
         }
 
+        popup::close_popups(this);
         if let Some(callback) = close_callback {
             callback();
         }
