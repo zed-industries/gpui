@@ -46,7 +46,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
@@ -85,6 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
+    scroll::ScrollMomentum,
     window::WaylandWindowStatePtr,
 };
 
@@ -367,6 +368,7 @@ pub(crate) struct WaylandClientState {
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
@@ -404,6 +406,9 @@ pub(crate) struct WaylandClientState {
     vertical_modifier: f32,
     horizontal_modifier: f32,
     scroll_event_received: bool,
+    continuous_scroll_time: Option<u32>,
+    axis_stop_time: Option<u32>,
+    scroll_momentum: ScrollMomentum,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -821,6 +826,7 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        state.scroll_momentum.cancel_if_window(&closed_window);
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -837,7 +843,76 @@ impl WaylandClientStatePtr {
             state.cursor_hidden_window = Some(window);
         }
     }
+
+    fn start_scroll_momentum(&self, state: &mut WaylandClientState, time: u32) {
+        let (Some(window), Some(position)) =
+            (state.mouse_focused_window.clone(), state.mouse_location)
+        else {
+            state.scroll_momentum.reset();
+            return;
+        };
+        if !state
+            .scroll_momentum
+            .start(window, time, position, state.modifiers)
+        {
+            return;
+        }
+
+        // Frame callbacks normally drive each momentum tick in lockstep with
+        // VSync. This fallback timer advances the fling if callbacks stop
+        // arriving (for example, while the window is occluded or stops redrawing).
+        let this = self.clone();
+        let timer = state
+            .loop_handle
+            .insert_source(Timer::from_duration(FLING_FRAME_TIMEOUT), move |_, _, _| {
+                let Some(client) = this.0.upgrade() else {
+                    return TimeoutAction::Drop;
+                };
+                let stale = client
+                    .borrow()
+                    .scroll_momentum
+                    .last_tick()
+                    .is_some_and(|last_tick| last_tick.elapsed() >= FLING_FRAME_TIMEOUT);
+                if stale {
+                    this.advance_scroll_momentum();
+                }
+                let mut state = client.borrow_mut();
+                match state.scroll_momentum.last_tick() {
+                    Some(last_tick) => TimeoutAction::ToInstant(last_tick + FLING_FRAME_TIMEOUT),
+                    None => {
+                        state.scroll_momentum.clear_fallback_timer();
+                        TimeoutAction::Drop
+                    }
+                }
+            })
+            .log_err();
+        state.scroll_momentum.set_fallback_timer(timer);
+    }
+
+    fn advance_scroll_momentum(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(position) = state.mouse_location else {
+            return;
+        };
+        let Some(tick) = state.scroll_momentum.advance(Instant::now()) else {
+            return;
+        };
+        drop(state);
+        if tick.delta != Point::default() {
+            tick.window.handle_input(PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(tick.delta),
+                modifiers: tick.modifiers,
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            }));
+        }
+    }
 }
+
+/// Fallback interval for advancing scroll momentum when no frame callback arrives.
+const FLING_FRAME_TIMEOUT: Duration = Duration::from_millis(25);
 
 impl WaylandClientState {
     fn hide_cursor_until_mouse_moves(&mut self) {
@@ -1086,6 +1161,7 @@ impl WaylandConnection {
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
+            hold_gesture: None,
             pinch_scale: 1.0,
             cursor_shape_device: None,
             data_device,
@@ -1133,6 +1209,9 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
+            continuous_scroll_time: None,
+            axis_stop_time: None,
+            scroll_momentum: ScrollMomentum::new(handle.clone()),
             axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
@@ -1735,23 +1814,27 @@ delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
 
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
-        state: &mut WaylandClientStatePtr,
+        state_ptr: &mut WaylandClientStatePtr,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
         surface_id: &ObjectId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let client = state.get_client();
+        let client = state_ptr.get_client();
         let mut state = client.borrow_mut();
         let Some(window) = get_window(&mut state, surface_id) else {
             return;
         };
+        let flinging = state.scroll_momentum.is_active_on(&window);
         drop(state);
 
         // The callback's timestamp uses a clock the protocol leaves unspecified,
         // so frame timing measures from receipt, as the other platforms do.
         if let wl_callback::Event::Done { .. } = event {
+            if flinging {
+                state_ptr.advance_scroll_momentum();
+            }
             window.frame_callback_fired(PlatformFrameSignal::capture(Instant::now));
         }
     }
@@ -2056,6 +2139,19 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     },
                 );
 
+                if let Some(hold_gesture) = state.hold_gesture.take() {
+                    hold_gesture.destroy();
+                }
+                state.hold_gesture = state
+                    .globals
+                    .gesture_manager
+                    .as_ref()
+                    .filter(|gesture_manager| {
+                        gesture_manager.version()
+                            >= zwp_pointer_gestures_v1::REQ_GET_HOLD_GESTURE_SINCE
+                    })
+                    .map(|gesture_manager| gesture_manager.get_hold_gesture(&pointer, qh, ()));
+
                 if let Some(wl_pointer) = &state.wl_pointer {
                     wl_pointer.release();
                 }
@@ -2195,6 +2291,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
+                        state.scroll_momentum.cancel();
                         if let Some(mut compose) = state.compose_state.take() {
                             compose.feed(keysym);
                             match compose.status() {
@@ -2483,6 +2580,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             } => {
                 let position = point(px(surface_x as f32), px(surface_y as f32));
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
+                state.scroll_momentum.cancel();
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
 
@@ -2517,6 +2615,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                state.scroll_momentum.reset();
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -2541,7 +2640,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.mouse_focused_window.is_none() {
                     return;
                 }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                let position = point(px(surface_x as f32), px(surface_y as f32));
+                state.mouse_location = Some(position);
+                state.scroll_momentum.cancel_if_pointer_moved(position);
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
@@ -2595,6 +2696,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
                 if button_state == wl_pointer::ButtonState::Pressed {
+                    state.scroll_momentum.cancel();
                     let focused_surface = state
                         .mouse_focused_window
                         .as_ref()
@@ -2689,11 +2791,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.axis_source = axis_source;
             }
             wl_pointer::Event::Axis {
+                time,
                 axis: WEnum::Value(axis),
                 value,
-                ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
+                // Ignore wheel events (handled by AxisDiscrete/AxisValue120) and
+                // zero-value axis events some compositors emit alongside AxisStop.
+                if state.axis_source == AxisSource::Wheel || value == 0.0 {
                     return;
                 }
                 let axis = if state.modifiers.shift {
@@ -2707,6 +2811,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => 1.0,
                 };
                 state.scroll_event_received = true;
+                state.continuous_scroll_time = Some(time);
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
@@ -2776,9 +2881,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                state.axis_stop_time = Some(time);
+            }
             wl_pointer::Event::Frame => {
+                // axis_source may arrive after axis/axis_stop within the same frame.
+                let is_finger = state.axis_source == AxisSource::Finger;
+                let finger_scroll_time = state.continuous_scroll_time.take().filter(|_| is_finger);
+                let finger_stop_time = state.axis_stop_time.take().filter(|_| is_finger);
+
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
+                    if let Some((time, delta)) =
+                        finger_scroll_time.zip(state.continuous_scroll_delta)
+                    {
+                        state.scroll_momentum.record_scroll(time, delta);
+                    } else {
+                        state.scroll_momentum.reset();
+                    }
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
                     if let Some(continuous) = continuous {
@@ -2806,6 +2926,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         drop(state);
                         window.handle_input(input);
                     }
+                } else if let Some(time) = finger_stop_time
+                    && !state.scroll_momentum.is_active()
+                {
+                    // Compositors may report axis_stop for each axis in separate
+                    // frames; ignore follow-up stops once momentum has started.
+                    this.start_scroll_momentum(&mut state, time);
                 }
             }
             _ => {}
@@ -2823,6 +2949,21 @@ impl Dispatch<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, ()> for WaylandClie
         _: &QueueHandle<Self>,
     ) {
         // The gesture manager doesn't generate events
+    }
+}
+
+impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
+        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_pointer_gesture_hold_v1::Event::Begin { time, .. } = event {
+            this.get_client().borrow_mut().scroll_momentum.catch(time);
+        }
     }
 }
 
@@ -2853,6 +2994,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 surface: _,
                 fingers: _,
             } => {
+                state.scroll_momentum.cancel();
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
