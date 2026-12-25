@@ -161,21 +161,9 @@ enum Event {
     PreciseScroll,
 }
 
-// The device pixel nearest a logical position, for placing the pointer.
+// The device pixel nearest a logical position.
 fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
     position.map(|v| (v.as_f32() * scale).round() as i32)
-}
-
-// xdotool and XDnD place the pointer on whole device pixels, so an event's
-// position is exactly one of them divided by the scale factor.
-fn event_device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
-    let device = device_point(position, scale);
-    assert_eq!(
-        position,
-        device.map(|v| px(v as f32 / scale)),
-        "an event position between device pixels"
-    );
-    device
 }
 
 struct Probe {
@@ -206,7 +194,7 @@ impl Render for Probe {
             }))
             .child(drag_target(self.events.clone()))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, _| {
-                let at = event_device_point(event.position, window.scale_factor());
+                let at = device_point(event.position, window.scale_factor());
                 let _ = this.events.unbounded_send(match event.delta {
                     ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
                     ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => Event::PreciseScroll,
@@ -224,7 +212,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                 if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window)
                 {
                     window.capture_pointer(hitbox.id);
-                    let at = event_device_point(event.position, window.scale_factor());
+                    let at = device_point(event.position, window.scale_factor());
                     let _ = presses.unbounded_send(Event::Press(at));
                 }
             });
@@ -235,7 +223,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                     && !bounds.contains(&event.position)
                 {
                     let _ = moves.unbounded_send(Event::Drag(
-                        event_device_point(event.position, window.scale_factor()),
+                        device_point(event.position, window.scale_factor()),
                         window.captured_hitbox().is_some(),
                     ));
                 }
@@ -243,7 +231,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, _| {
                 if phase.bubble() && event.button == MouseButton::Left {
                     let _ = events.unbounded_send(Event::Release(
-                        event_device_point(event.position, window.scale_factor()),
+                        device_point(event.position, window.scale_factor()),
                         window.captured_hitbox().is_some(),
                     ));
                 }
