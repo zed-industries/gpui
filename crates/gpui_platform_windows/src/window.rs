@@ -4946,6 +4946,16 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            super::legacy_accent_policy(Blurred, Transparent, true),
+            clear,
+            "Blurred -> Transparent with DirectComposition"
+        );
+        assert_eq!(
+            super::legacy_accent_policy(Blurred, Transparent, false),
+            gradient,
+            "Blurred -> Transparent without DirectComposition"
+        );
         for previous in ordinary {
             assert_eq!(
                 super::legacy_accent_policy(previous, Transparent, true),
