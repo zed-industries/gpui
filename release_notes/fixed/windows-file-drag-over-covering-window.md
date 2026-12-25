@@ -1,0 +1,1 @@
+gpui_platform_windows: A file dragged onto another app's window can be dropped there even where that window covers the GPUI window, for example after switching to it with Alt+Tab during the drag. Before, the drag stayed in the GPUI window until the pointer left its bounds.

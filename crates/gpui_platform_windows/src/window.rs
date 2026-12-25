@@ -175,6 +175,9 @@ struct WindowsWindowState {
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
     mouse_tracking: Cell<bool>,
+    /// Whether another window was on top at the latest mouse move with the left button held, or
+    /// this window was deactivated since.
+    pointer_elsewhere: Cell<bool>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
 
@@ -276,6 +279,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             mouse_tracking: Cell::new(false),
+            pointer_elsewhere: Cell::new(false),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -1593,6 +1597,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn can_start_external_drag(&self) -> bool {
         true
+    }
+
+    fn is_pointer_elsewhere(&self) -> bool {
+        self.state.pointer_elsewhere.get()
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
@@ -3406,6 +3414,119 @@ mod tests {
                     SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
                 }
                 anyhow::ensure!((hover_changes.get(), mouse_exits.get()) == (0, 0));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn file_drag_is_offered_when_another_window_takes_the_pointer() -> anyhow::Result<()> {
+        use gpui::{Context, Empty, IntoElement, Render, Window, WindowBounds, div, prelude::*};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            System::SystemServices::MK_LBUTTON,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, SW_SHOWNA, SendMessageW, ShowWindow, WA_INACTIVE,
+                WM_ACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            },
+        };
+
+        struct DraggableFile(Rc<Cell<usize>>);
+
+        impl Render for DraggableFile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let offers = self.0.clone();
+                div()
+                    .id("file")
+                    .size_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .external_drag_payload(move |_: &(), _, _| {
+                        offers.update(|count| count + 1);
+                        // Declining keeps the test from starting an OS drag.
+                        None
+                    })
+            }
+        }
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let offers = Rc::new(Cell::new(0));
+                cx.update(|window, cx| {
+                    window.replace_root(cx, |_, _| DraggableFile(offers.clone()));
+                })?;
+                let mouse = |message, x: isize, y: isize| {
+                    let buttons = if message == WM_LBUTTONUP {
+                        0
+                    } else {
+                        MK_LBUTTON.0 as usize
+                    };
+                    // SAFETY: The message carries no pointers and targets this thread's window.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            message,
+                            Some(WPARAM(buttons)),
+                            Some(LPARAM(y << 16 | x)),
+                        )
+                    };
+                };
+                let start_drag = |cx: &mut gpui::AsyncWindowContext| {
+                    cx.update(|window, cx| window.draw(cx).clear(cx))?;
+                    mouse(WM_LBUTTONDOWN, 50, 50);
+                    mouse(WM_MOUSEMOVE, 70, 70);
+                    mouse(WM_MOUSEMOVE, 90, 90);
+                    cx.update(|_, cx| cx.has_active_drag())
+                };
+                // SAFETY: Both windows belong to this thread, and `origin` outlives the call
+                // that writes it. The cover is destroyed below.
+                let cover = unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let mut origin = POINT { x: 100, y: 100 };
+                    ClientToScreen(hwnd, &mut origin).ok()?;
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                        windows::core::w!("BUTTON"),
+                        None,
+                        WS_POPUP | WS_VISIBLE,
+                        origin.x,
+                        origin.y,
+                        100,
+                        100,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?
+                };
+
+                anyhow::ensure!(start_drag(cx)? && offers.get() == 0, "first drag");
+                mouse(WM_MOUSEMOVE, 150, 150);
+                // SAFETY: This thread owns the cover.
+                unsafe { DestroyWindow(cover)? };
+                anyhow::ensure!(offers.take() == 1, "no offer over the covering window");
+                mouse(WM_LBUTTONUP, 150, 150);
+
+                anyhow::ensure!(start_drag(cx)? && offers.get() == 0, "second drag");
+                // SAFETY: The message carries no pointers and targets this thread's window.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_ACTIVATE,
+                        Some(WPARAM(WA_INACTIVE as usize)),
+                        Some(LPARAM(0)),
+                    )
+                };
+                cx.foreground_executor().spawn(async {}).await;
+                anyhow::ensure!(offers.take() == 1, "no offer after deactivation");
+                mouse(WM_LBUTTONUP, 90, 90);
                 Ok(())
             },
         )?

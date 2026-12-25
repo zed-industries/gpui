@@ -1481,6 +1481,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn can_start_external_drag(&self) -> bool {
         false
     }
+    /// Returns whether another window can take the pointer from this one, although the latest
+    /// pointer event was inside the viewport. The other window covers this one there, or became
+    /// active, so that this one may miss further pointer events. GPUI then hands a drag to the
+    /// platform without waiting for the pointer to leave the viewport.
+    ///
+    /// Backends that can't tell return `false`.
+    fn is_pointer_elsewhere(&self) -> bool {
+        false
+    }
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
