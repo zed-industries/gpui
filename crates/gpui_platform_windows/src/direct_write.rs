@@ -1029,7 +1029,6 @@ impl DirectWriteState {
     ) -> Result<Vec<ColorLayer>> {
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
         self.with_glyph_run(params, |glyph_run, origin| {
-            // todo: support formats other than COLR
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1080,6 +1079,40 @@ impl DirectWriteState {
         })
     }
 
+    /// The color image of a `CBDT` or `sbix` glyph, from the strike DirectWrite picks for the
+    /// font size, or `None` if the glyph has no image.
+    fn color_image(&self, params: &RenderGlyphParams) -> Result<Option<ColorGlyphImage>> {
+        let font_face: IDWriteFontFace4 = self.fonts[params.font_id.0].font_face.cast()?;
+        let glyph_id = u16::try_from(params.glyph_id.0)?;
+        let pixels_per_em = params.font_size.as_f32() * params.scale_factor;
+        for format in [ColorImageFormat::Png, ColorImageFormat::PremultipliedBgra] {
+            let mut data = DWRITE_GLYPH_IMAGE_DATA::default();
+            let mut context = ptr::null_mut();
+            // SAFETY: Both out pointers are valid for the call.
+            unsafe {
+                font_face.GetGlyphImageData(
+                    glyph_id,
+                    pixels_per_em.round() as u32,
+                    format.into(),
+                    &mut data,
+                    &mut context,
+                )?;
+            }
+            let image = ColorGlyphImage {
+                font_face: font_face.clone(),
+                context,
+                format,
+                scale: pixels_per_em / data.pixelsPerEm as f32,
+                data,
+            };
+            // A glyph without an image in this format isn't an error, it has empty data.
+            if !image.bytes().is_empty() && image.data.pixelsPerEm > 0 {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
+    }
+
     fn raster_bounds(
         &self,
         components: &DirectWriteComponents,
@@ -1093,6 +1126,16 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
+        if params.is_emoji
+            && color_layers.is_empty()
+            && let Some(image) = self
+                .color_image(params)
+                .context("Failed to measure a color glyph image")
+                .log_err()
+                .flatten()
+        {
+            return Ok(image.raster_bounds());
+        }
         let analyses: SmallVec<[IDWriteGlyphRunAnalysis; 1]> = if color_layers.is_empty() {
             smallvec::smallvec![self.glyph_analysis(components, params)?]
         } else {
@@ -1233,7 +1276,12 @@ impl DirectWriteState {
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
         let layers = self.color_layers(components, params)?;
-        anyhow::ensure!(!layers.is_empty(), "the glyph has no color layers");
+        if layers.is_empty() {
+            let image = self
+                .color_image(params)?
+                .context("the glyph has no color layers or image")?;
+            return image.rasterize(glyph_bounds.size);
+        }
         let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
         let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
@@ -1347,6 +1395,119 @@ impl DirectWriteState {
 struct ColorLayer {
     color: Rgba,
     analysis: IDWriteGlyphRunAnalysis,
+}
+
+/// The formats DirectWrite returns the images of `CBDT` and `sbix` glyphs in.
+#[derive(Clone, Copy)]
+enum ColorImageFormat {
+    Png,
+    PremultipliedBgra,
+}
+
+impl From<ColorImageFormat> for DWRITE_GLYPH_IMAGE_FORMATS {
+    fn from(format: ColorImageFormat) -> Self {
+        match format {
+            ColorImageFormat::Png => DWRITE_GLYPH_IMAGE_FORMATS_PNG,
+            ColorImageFormat::PremultipliedBgra => {
+                DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8
+            }
+        }
+    }
+}
+
+/// A glyph image borrowed from a font face, released on drop.
+struct ColorGlyphImage {
+    font_face: IDWriteFontFace4,
+    context: *mut c_void,
+    format: ColorImageFormat,
+    /// Device pixels per image pixel.
+    scale: f32,
+    data: DWRITE_GLYPH_IMAGE_DATA,
+}
+
+impl Drop for ColorGlyphImage {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            // SAFETY: `context` came from this font face and is released only here.
+            unsafe { self.font_face.ReleaseGlyphImageData(self.context) };
+        }
+    }
+}
+
+impl ColorGlyphImage {
+    fn bytes(&self) -> &[u8] {
+        if self.data.imageData.is_null() {
+            return &[];
+        }
+        // SAFETY: DirectWrite returned a pointer to this many bytes, valid while the font face
+        // exists and until `drop` releases `context`.
+        unsafe {
+            slice::from_raw_parts(self.data.imageData.cast(), self.data.imageDataSize as usize)
+        }
+    }
+
+    fn raster_bounds(&self) -> Bounds<DevicePixels> {
+        let DWRITE_GLYPH_IMAGE_DATA {
+            pixelSize: image_size,
+            horizontalLeftOrigin: origin,
+            ..
+        } = self.data;
+        let scaled = |length: f32| DevicePixels((length * self.scale).round() as i32);
+        // `origin` is where the glyph's origin is in the image.
+        bounds(
+            point(scaled(-origin.x as f32), scaled(-origin.y as f32)),
+            size(
+                scaled(image_size.width as f32),
+                scaled(image_size.height as f32),
+            ),
+        )
+    }
+
+    /// Scales the image to `size`, as BGRA with straight alpha.
+    fn rasterize(&self, size: Size<DevicePixels>) -> Result<Vec<u8>> {
+        // The channels are scaled alike, so BGRA pixels can go through `RgbaImage`.
+        let mut bitmap = match self.format {
+            ColorImageFormat::Png => {
+                let mut bitmap =
+                    image::load_from_memory_with_format(self.bytes(), image::ImageFormat::Png)?
+                        .into_rgba8();
+                for image::Rgba([red, green, blue, alpha]) in bitmap.pixels_mut() {
+                    // Premultiplied, so that transparent pixels don't bleed their color.
+                    let premultiply =
+                        |channel: u8| to_unorm8(channel as f32 * *alpha as f32 / (255.0 * 255.0));
+                    (*red, *green, *blue) =
+                        (premultiply(*blue), premultiply(*green), premultiply(*red));
+                }
+                bitmap
+            }
+            ColorImageFormat::PremultipliedBgra => image::RgbaImage::from_raw(
+                self.data.pixelSize.width,
+                self.data.pixelSize.height,
+                self.bytes().to_vec(),
+            )
+            .context("the glyph image is smaller than its size")?,
+        };
+        let (width, height) = (size.width.0.try_into()?, size.height.0.try_into()?);
+        if bitmap.dimensions() != (width, height) {
+            bitmap = image::imageops::resize(
+                &bitmap,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        for image::Rgba([blue, green, red, alpha]) in bitmap.pixels_mut() {
+            if *alpha > 0 {
+                let unpremultiply = |channel: u8| to_unorm8(channel as f32 / *alpha as f32);
+                (*blue, *green, *red) = (
+                    unpremultiply(*blue),
+                    unpremultiply(*green),
+                    unpremultiply(*red),
+                );
+            }
+        }
+        Ok(bitmap.into_raw())
+    }
 }
 
 struct ColorGlyphBitmap {
@@ -2337,10 +2498,10 @@ fn get_system_ui_font_name() -> SharedString {
 }
 
 /// The glyphs DirectWrite draws in color: `color_layers` asks it only for `COLR` version 0
-/// layers.
+/// layers, and `color_image` for the images of `CBDT` and `sbix` glyphs.
 const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     colr: ColrSupport::Layers,
-    bitmaps: ColorBitmapSupport::NotDrawn,
+    bitmaps: ColorBitmapSupport::Drawn,
 };
 
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
@@ -2979,9 +3140,10 @@ mod tests {
         Ok(())
     }
 
-    /// Glyphs are shaped as emoji exactly when `color_layers`, which draws them, finds `COLR`
-    /// layers for them. Checks every glyph of the system emoji font, whose `COLR` table also
-    /// has version 1 paint graphs.
+    /// Glyphs are shaped as emoji exactly when `color_layers` or `color_image`, which draw them,
+    /// find `COLR` layers or an image for them. Checks every glyph of the system emoji font. The
+    /// `COLR` table of the one Windows ships also has version 1 paint graphs, and the fonts
+    /// people replace it with often have only images.
     #[test]
     fn emoji_font_color_glyphs_are_the_glyphs_drawn_in_color() -> Result<()> {
         let fonts = DirectWriteTextSystem::new()?;
@@ -3007,7 +3169,8 @@ mod tests {
                 subpixel_rendering: false,
                 dilation: 0,
             };
-            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty();
+            let drawn_in_color = !state.color_layers(&fonts.components, &params)?.is_empty()
+                || state.color_image(&params)?.is_some();
             let is_color_glyph = font.face_info.is_color_glyph(glyph_id);
             color_glyph_count += usize::from(is_color_glyph);
             if drawn_in_color != is_color_glyph {
