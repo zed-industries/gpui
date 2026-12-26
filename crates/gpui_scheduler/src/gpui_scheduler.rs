@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
+#![deny(clippy::missing_safety_doc, clippy::undocumented_unsafe_blocks)]
 
 mod clock;
 mod executor;
+mod local_session;
 #[cfg(any(test, feature = "test-support"))]
 mod test_clock;
 #[cfg(any(test, feature = "test-support"))]
@@ -9,31 +11,37 @@ mod test_scheduler;
 #[cfg(test)]
 mod tests;
 
-pub use async_task::{
-    Builder as RunnableBuilder, FallibleTask as AsyncFallibleTask, Runnable, Schedule,
-    ScheduleInfo, Task as AsyncTask, WeakWaker, WithInfo,
+pub use async_task::Runnable;
+pub use web_time::{Instant, SystemTime};
+
+pub use clock::Clock;
+pub use executor::{
+    BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, LocalExecutor,
+    SendLocalExecutor, Task,
 };
-pub use clock::*;
-pub use executor::*;
+pub use local_session::{LocalSession, SessionSeed, Turn, TurnKind};
 #[cfg(any(test, feature = "test-support"))]
-pub use test_clock::*;
+pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
-pub use test_scheduler::*;
+pub use test_scheduler::{SharedRng, TestDriver, TestRuntime, TestScheduler, TestSchedulerConfig};
 
 use futures::channel::oneshot;
 use std::{
     future::Future,
     panic::Location,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
-/// When to poll a task on its local queue. The policy never changes its destination.
+/// When to give a [`LocalSession`] a turn. It never changes which session gets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalDispatch {
-    /// Enqueue each poll as ordinary local work.
+    /// Schedule each turn as ordinary local work.
     Normal,
     /// Prefer idle time where supported. The timeout applies separately to each poll.
     WhenIdle {
@@ -106,57 +114,59 @@ impl From<Priority> for ThreadPriority {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SpawnTime(pub Instant);
+/// The moment a task was spawned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpawnTime(Instant);
 
-/// Metadata attached to runnables for debugging and profiling.
-#[derive(Clone, Debug)]
+impl SpawnTime {
+    /// Wraps `instant` as a task spawn timestamp.
+    pub const fn new(instant: Instant) -> Self {
+        Self(instant)
+    }
+
+    /// Returns the underlying [`Instant`].
+    pub const fn instant(self) -> Instant {
+        self.0
+    }
+}
+
+/// Metadata attached to tasks and runnables for debugging and profiling.
+#[derive(Clone, Copy, Debug)]
 pub struct RunnableMeta {
-    /// The source location where the task was spawned.
-    pub location: &'static Location<'static>,
-    /// The moment the task was spawned.
-    pub spawned: SpawnTime,
+    location: &'static Location<'static>,
+    spawned: SpawnTime,
 }
 
 impl RunnableMeta {
     #[track_caller]
-    pub fn new_with_callers_location() -> Self {
+    pub(crate) fn here() -> Self {
         Self {
-            location: core::panic::Location::caller(),
-            spawned: SpawnTime(Instant::now()),
+            location: Location::caller(),
+            spawned: SpawnTime::new(Instant::now()),
         }
+    }
+
+    /// The source location where the task was spawned.
+    pub const fn location(&self) -> &'static Location<'static> {
+        self.location
+    }
+
+    /// The moment the task was spawned.
+    pub const fn spawned(&self) -> SpawnTime {
+        self.spawned
     }
 }
 
+/// Services shared by every thread of an application or test.
+///
+/// It runs `Send` work. Local work belongs to a [`LocalSession`], which the
+/// thread that polls it owns.
 pub trait Scheduler: Send + Sync {
     /// Whether the current execution context is the scheduler's main thread.
     fn is_main_thread(&self) -> bool;
 
     /// Number of logical CPUs available for background work.
     fn num_cpus(&self) -> usize;
-
-    /// Block until the given future completes or timeout occurs.
-    ///
-    /// Returns `true` if the future completed, `false` if it timed out.
-    /// The future is passed as a pinned mutable reference so the caller
-    /// retains ownership and can continue polling or return it on timeout.
-    #[cfg(not(target_family = "wasm"))]
-    fn block(
-        &self,
-        session_id: Option<SessionId>,
-        future: Pin<&mut dyn Future<Output = ()>>,
-        timeout: Option<Duration>,
-    ) -> bool;
-
-    /// Schedule a runnable on the local (session-pinned) queue for `session_id`.
-    /// Runnables scheduled here run in order on the thread draining the session.
-    /// Queues without idle scheduling can treat both policies as ordinary work.
-    fn schedule_local(
-        &self,
-        session_id: SessionId,
-        runnable: Runnable<RunnableMeta>,
-        policy: LocalDispatch,
-    );
 
     /// Remaining time in the current idle slice, if metered.
     fn idle_time_remaining(&self) -> Option<Duration> {
@@ -195,7 +205,7 @@ pub trait Scheduler: Send + Sync {
 }
 
 impl dyn Scheduler {
-    /// Without `test-support`, there is no `TestScheduler` to run on.
+    /// Whether this scheduler is a [`TestScheduler`].
     pub(crate) fn is_test(&self) -> bool {
         cfg_select! {
             any(test, feature = "test-support") => self.as_test().is_some(),
@@ -215,12 +225,14 @@ pub struct DedicatedOptions {
     pub priority: ThreadPriority,
 }
 
+/// Identifies a [`LocalSession`] within the process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SessionId(u16);
+pub struct SessionId(u64);
 
 impl SessionId {
-    pub fn new(id: u16) -> Self {
-        SessionId(id)
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Relaxed))
     }
 }
 
@@ -239,6 +251,26 @@ impl Timer {
     /// Creates a timer that completes when the sender signals or is dropped.
     pub fn new(rx: oneshot::Receiver<()>) -> Self {
         Self(Some(rx))
+    }
+
+    /// Creates a timer and a [`Runnable`] that completes it when run or dropped.
+    ///
+    /// Captures the caller's location and current [`Instant`] in the runnable's
+    /// [`RunnableMeta`], for [`Scheduler::timer`] implementations that dispatch
+    /// delayed work as [`Runnable`]s.
+    #[track_caller]
+    pub fn runnable() -> (Self, Runnable<RunnableMeta>) {
+        let (tx, rx) = oneshot::channel();
+        let (runnable, task) = async_task::Builder::new()
+            .metadata(RunnableMeta::here())
+            .spawn(
+                move |_| async move {
+                    let _ = tx.send(());
+                },
+                |_| {},
+            );
+        task.detach();
+        (Self::new(rx), runnable)
     }
 }
 
