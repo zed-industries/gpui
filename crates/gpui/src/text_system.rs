@@ -867,8 +867,10 @@ impl WindowTextSystem {
 
     text_measurement_methods!();
 
-    /// Changes whenever fonts are added, which can change how any text is shaped.
-    pub(crate) fn font_generation(&self) -> usize {
+    /// Changes whenever [`TextSystem::add_fonts`] adds fonts, which can change how any text is
+    /// shaped. Every window reports the same value. A cache of shaped or measured text can keep
+    /// this value and drop its entries when it changes.
+    pub fn font_generation(&self) -> usize {
         self.text_system.font_generation.load(Ordering::Acquire)
     }
 
@@ -1962,5 +1964,21 @@ mod baseline_offset_tests {
         // Text is painted on the baseline of its layout.
         let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
         assert_eq!(layout.baseline_offset(line_height), baseline);
+    }
+}
+
+#[cfg(test)]
+mod font_generation_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn add_fonts_advances_font_generation() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let before = text_system.font_generation();
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_ne!(text_system.font_generation(), before);
     }
 }
