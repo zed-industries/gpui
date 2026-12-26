@@ -70,13 +70,12 @@ pub(crate) struct A11yDebug {
 impl A11yDebug {
     pub(super) fn capture(
         &mut self,
-        update: &TreeUpdate,
+        update: TreeUpdate,
         gpui_focus: Option<NodeId>,
         active_descendant: Option<NodeId>,
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
-        self.last_tree_update = Some(update.clone());
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
@@ -91,6 +90,7 @@ impl A11yDebug {
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale_factor,
         });
+        self.last_tree_update = Some(update);
     }
 
     #[cfg(debug_assertions)]

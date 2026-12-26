@@ -113,7 +113,7 @@ use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
@@ -149,6 +149,12 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// How often the platform adapter was activated. It has a tree of the root
+    /// alone each time, so the next [`TreeUpdate`] must hold every node.
+    activations: Arc<AtomicUsize>,
+    /// The activation after which the adapter was last sent an update. `None`
+    /// if the last tree was not sent.
+    sent_after_activation: Option<usize>,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
@@ -189,6 +195,7 @@ pub(super) struct A11yCheckpoint {
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
+        activations: Arc<AtomicUsize>,
         force_disabled: bool,
         window_title: Option<SharedString>,
     ) -> Self {
@@ -196,6 +203,8 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            activations,
+            sent_after_activation: None,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
@@ -408,11 +417,17 @@ impl A11y {
             .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
-    /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
-    pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
-        let update = self.nodes.finalize();
+    /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter,
+    /// with the nodes it does not have yet. `None` if accessibility was
+    /// deactivated during the frame.
+    pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> Option<TreeUpdate> {
+        let tree = self.nodes.finalize();
+        let update = self.is_active().then(|| self.changes(&tree));
+        if update.is_none() {
+            self.sent_after_activation = None;
+        }
         self.debug.capture(
-            &update,
+            tree,
             self.nodes.focus,
             self.nodes.active_descendant,
             self.window_title.as_ref(),
@@ -421,6 +436,35 @@ impl A11y {
         #[cfg(debug_assertions)]
         self.debug.capture_node_info(&self.nodes.node_info);
         update
+    }
+
+    /// The nodes of `tree` that are new or differ from the last frame's.
+    ///
+    /// A removed node needs no mention: its parent's children differ, and
+    /// AccessKit drops a node that no parent has.
+    fn changes(&mut self, tree: &TreeUpdate) -> TreeUpdate {
+        let activation = Some(self.activations.load(Ordering::SeqCst));
+        let is_whole = self.sent_after_activation != activation;
+        self.sent_after_activation = activation;
+        let sent: FxHashMap<NodeId, &accesskit::Node> = self
+            .debug
+            .last_tree_update
+            .iter()
+            .filter(|_| !is_whole)
+            .flat_map(|sent| sent.nodes.iter().map(|(id, node)| (*id, node)))
+            .collect();
+        let nodes = tree
+            .nodes
+            .iter()
+            .filter(|(id, node)| sent.get(id).is_none_or(|sent| *sent != node))
+            .cloned()
+            .collect();
+        TreeUpdate {
+            nodes,
+            tree: tree.tree.clone(),
+            tree_id: tree.tree_id,
+            focus: tree.focus,
+        }
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -791,7 +835,8 @@ mod tests {
     }
 
     fn new_a11y() -> A11y {
-        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), Arc::default(), false, None);
+        a11y.sync_active_flag();
         a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
     }
@@ -800,7 +845,12 @@ mod tests {
     fn accessibility_enabled_is_independent_of_activation() {
         for force_disabled in [false, true] {
             for active in [false, true] {
-                let mut a11y = A11y::new(Arc::new(AtomicBool::new(active)), force_disabled, None);
+                let mut a11y = A11y::new(
+                    Arc::new(AtomicBool::new(active)),
+                    Arc::default(),
+                    force_disabled,
+                    None,
+                );
                 a11y.sync_active_flag();
 
                 assert_eq!(a11y.is_enabled(), !force_disabled);
@@ -1037,7 +1087,7 @@ mod tests {
         a11y.nodes.pop(); // c
         a11y.nodes.pop(); // b
 
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default()).unwrap();
         assert_eq!(update.focus, a);
     }
 
@@ -1069,7 +1119,7 @@ mod tests {
         a11y.end_transaction();
         a11y.nodes.pop(); // parent
 
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default()).unwrap();
         assert_eq!(update.focus, parent);
         let (_, node) = update.nodes.iter().find(|(id, _)| *id == parent).unwrap();
         assert_eq!(node.children(), &[first, retried]);
@@ -1092,7 +1142,7 @@ mod tests {
         a11y.rollback(checkpoint);
         a11y.end_transaction();
         a11y.nodes.pop();
-        assert_eq!(a11y.end_frame(Default::default()).focus, selected);
+        assert_eq!(a11y.end_frame(Default::default()).unwrap().focus, selected);
     }
 
     #[test]
@@ -1156,7 +1206,7 @@ mod tests {
         assert!(!a11y.focus_ids.contains_key(&item));
         assert!(!a11y.node_bounds.contains_key(&item));
         assert!(!a11y.nodes.has_node(item));
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default()).unwrap();
         assert_eq!(update.focus, ROOT_NODE_ID);
         assert_eq!(update.nodes.len(), 1);
         assert!(update.nodes[0].1.children().is_empty());
@@ -1183,5 +1233,123 @@ mod tests {
         a11y.rollback(outer);
         a11y.end_transaction();
         assert_eq!(a11y.focus_ids[&id], original);
+    }
+
+    /// A tree of rows, each a parent of leaves, by its ids and labels.
+    type Rows = Vec<(u64, u8, Vec<(u64, u8)>)>;
+
+    fn draw(a11y: &mut A11y, rows: &Rows) -> Option<accesskit::TreeUpdate> {
+        a11y.sync_active_flag();
+        a11y.begin_frame(accesskit::Rect::ZERO);
+        let labelled = |label: &u8| {
+            let mut node = test_node();
+            node.set_label(label.to_string());
+            node
+        };
+        for (id, label, leaves) in rows {
+            assert!(a11y.nodes.push(NodeId(*id), labelled(label)));
+            for (id, label) in leaves {
+                assert!(a11y.nodes.push_leaf(NodeId(*id), labelled(label)));
+            }
+            a11y.nodes.pop();
+        }
+        a11y.end_frame(Default::default())
+    }
+
+    /// The tree as assistive technology reads it.
+    fn read(node: accesskit_consumer::NodeRef<'_>) -> (u64, Option<String>, Vec<String>) {
+        let below = node.children().map(|child| format!("{:?}", read(child)));
+        let id = node.tree_state.locate_node(node.id()).unwrap().0;
+        (
+            id.0,
+            node.data().label().map(str::to_owned),
+            below.collect(),
+        )
+    }
+
+    struct Ignore;
+    impl accesskit_consumer::TreeChangeHandler for Ignore {
+        fn node_added(&mut self, _: &accesskit_consumer::NodeRef) {}
+        fn node_updated(
+            &mut self,
+            _: &accesskit_consumer::NodeRef,
+            _: &accesskit_consumer::NodeRef,
+        ) {
+        }
+        fn focus_moved(
+            &mut self,
+            _: Option<&accesskit_consumer::NodeRef>,
+            _: Option<&accesskit_consumer::NodeRef>,
+        ) {
+        }
+        fn node_removed(&mut self, _: &accesskit_consumer::NodeRef) {}
+    }
+
+    #[test]
+    fn an_update_has_only_the_nodes_that_differ() {
+        let mut a11y = new_a11y();
+        let rows = |label| {
+            vec![
+                (1, 0, (10..1000).map(|id| (id, 0)).collect()),
+                (2, label, vec![]),
+            ]
+        };
+        assert_eq!(draw(&mut a11y, &rows(0)).unwrap().nodes.len(), 993);
+        assert!(draw(&mut a11y, &rows(0)).unwrap().nodes.is_empty());
+        let ids = |update: accesskit::TreeUpdate| {
+            update.nodes.iter().map(|(id, _)| id.0).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(draw(&mut a11y, &rows(1)).unwrap()), [2]);
+    }
+
+    #[test]
+    fn an_adapter_activated_again_is_sent_the_whole_tree() {
+        let mut a11y = new_a11y();
+        let rows = vec![(1, 0, vec![(10, 0)])];
+        draw(&mut a11y, &rows);
+        // Between two frames: neither saw the flag change.
+        a11y.activations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(draw(&mut a11y, &rows).unwrap().nodes.len(), 3);
+
+        a11y.active_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(draw(&mut a11y, &rows).is_none());
+        a11y.active_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(draw(&mut a11y, &rows).unwrap().nodes.len(), 3);
+    }
+
+    proptest::proptest! {
+        /// Nodes come, go, change and move between parents. AccessKit panics on
+        /// an update that does not fit its tree.
+        #[test]
+        fn updates_add_up_to_the_tree(
+            frames in proptest::collection::vec(
+                proptest::collection::vec((1..6u64, 0..3u8, proptest::collection::vec((10..30u64, 0..3u8), 0..8)), 0..5),
+                1..20,
+            ),
+        ) {
+            let mut a11y = new_a11y();
+            let mut tree: Option<accesskit_consumer::Tree> = None;
+            for mut rows in frames {
+                let mut seen = std::collections::HashSet::new();
+                rows.retain_mut(|(id, _, leaves)| {
+                    let is_new = seen.insert(*id);
+                    if is_new {
+                        leaves.retain(|(id, _)| seen.insert(*id));
+                    }
+                    is_new
+                });
+                let update = draw(&mut a11y, &rows).unwrap();
+                match &mut tree {
+                    Some(tree) => tree.update_and_process_changes(update, &mut Ignore),
+                    None => tree = Some(accesskit_consumer::Tree::new(update, false)),
+                }
+                let whole = draw(&mut new_a11y(), &rows).unwrap();
+                let whole = accesskit_consumer::Tree::new(whole, false);
+                proptest::prop_assert_eq!(read(tree.as_ref().unwrap().state().root()), read(whole.state().root()));
+            }
+        }
     }
 }
