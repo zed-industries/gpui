@@ -1251,18 +1251,16 @@ impl StateInner {
             anchor.pending_end = !preserve_anchor && provisional;
         }
 
-        // Measure items in the leading overdraw
+        // Measure items in the leading overdraw. Lay them out every frame, even
+        // when measured: scrolling up converts the delta with these sizes, and
+        // a row's content can change size without the list being told.
         if !provisional {
             let mut leading_overdraw = scroll_top.offset_in_item;
             while leading_overdraw < self.overdraw {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
-                    let size = if let ListItem::Measured { size, .. } = item {
-                        *size
-                    } else {
-                        let mut element = render_item(cursor.start().0, window, cx);
-                        element.layout_as_root(available_item_space, window, cx)
-                    };
+                    let mut element = render_item(cursor.start().0, window, cx);
+                    let size = element.layout_as_root(available_item_space, window, cx);
 
                     leading_overdraw += size.height;
                     let ready = self.is_item_ready(cursor.start().0, cx);
@@ -2194,6 +2192,56 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_scrolling_up_over_rows_that_grew_after_measurement(cx: &mut TestAppContext) {
+        struct Transcript(ListState);
+        impl Render for Transcript {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(600.)).h(px(400.)).child(
+                    list(self.0.clone(), |ix, window, cx| {
+                        // Content that loads after the row's first layout, like an image.
+                        let loaded = window.use_keyed_state(ix, cx, |_, cx| {
+                            cx.spawn(async move |this, cx| {
+                                this.update(cx, |loaded: &mut bool, cx| {
+                                    *loaded = true;
+                                    cx.notify();
+                                })
+                            })
+                            .detach();
+                            false
+                        });
+                        let height = if *loaded.read(cx) { 300. } else { 13. };
+                        div().h(px(height)).w_full().into_any()
+                    })
+                    .size_full(),
+                )
+            }
+        }
+
+        let state = ListState::new(60, crate::ListAlignment::Top, px(400.));
+        state.scroll_to(list_offset(60, 0.));
+        let (_, cx) = cx.add_window_view({
+            let state = state.clone();
+            move |_, _| Transcript(state)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        for _ in 0..5 {
+            let top = state.logical_scroll_top().item_ix;
+            let before = state.bounds_for_item(top).unwrap().top();
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let after = state.bounds_for_item(top).unwrap().top();
+            assert_eq!(after - before, px(60.));
+        }
+    }
+
+    #[gpui::test]
     fn test_reversing_at_bottom_before_paint_stops_following(cx: &mut TestAppContext) {
         let cx = &mut cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Bottom, px(200.));
@@ -2898,7 +2946,7 @@ mod test {
                     vec![10, 11, 12, 9],
                     vec![10, 11, 9],
                     vec![10, 11, 9],
-                    vec![10, 11],
+                    vec![10, 11, 9],
                 ]
             };
             for (frame, expected_rendered) in expected_frames.into_iter().enumerate() {
