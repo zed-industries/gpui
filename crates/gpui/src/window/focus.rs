@@ -195,7 +195,9 @@ impl Window {
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        if self.invalidator.not_drawing() {
+            self.refresh();
+        }
     }
 
     /// Remove focus from all elements within this context's window.
@@ -211,7 +213,9 @@ impl Window {
         }
         self.focus = None;
         self.sync_native_view_focus();
-        self.refresh();
+        if self.invalidator.not_drawing() {
+            self.refresh();
+        }
     }
 
     /// Blur the window and don't allow anything in it to be focused again.

@@ -204,7 +204,7 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
-        if inner.draw_phase == DrawPhase::None {
+        if inner.draw_phase.allows_invalidation() {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
             let became_dirty = !inner.dirty;
@@ -312,6 +312,10 @@ impl WindowInvalidator {
 
     pub(crate) fn not_drawing(&self) -> bool {
         self.inner.borrow().draw_phase == DrawPhase::None
+    }
+
+    pub(crate) fn allows_invalidation(&self) -> bool {
+        self.inner.borrow().draw_phase.allows_invalidation()
     }
 
     pub(crate) fn is_paint(&self) -> bool {
@@ -1498,6 +1502,14 @@ pub(crate) enum DrawPhase {
     Prepaint,
     Paint,
     Focus,
+}
+
+impl DrawPhase {
+    /// Whether an invalidation schedules another frame. The frame being drawn
+    /// is already complete when focus listeners run.
+    fn allows_invalidation(self) -> bool {
+        matches!(self, DrawPhase::None | DrawPhase::Focus)
+    }
 }
 
 pub(crate) const PENDING_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -2766,7 +2778,7 @@ impl Window {
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
-        if self.invalidator.not_drawing() {
+        if self.invalidator.allows_invalidation() {
             self.invalidate_for_refresh();
         }
     }
@@ -4051,6 +4063,12 @@ impl Window {
             self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
         }
 
+        // Focus listeners can invalidate the next frame, so settle this one first.
+        // `App::notify` only invalidates windows that recorded the entity.
+        debug_assert!(self.rendered_entity_stack.is_empty());
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
+        self.refreshing = false;
+
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
@@ -4061,10 +4079,7 @@ impl Window {
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
-        debug_assert!(self.rendered_entity_stack.is_empty());
-        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
-        self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
@@ -11143,6 +11158,142 @@ mod tests {
             .unwrap();
         cx.run_frame();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    struct FocusStatus {
+        focus_handle: FocusHandle,
+        status: Rc<Cell<&'static str>>,
+        renders: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for FocusStatus {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.borrow_mut().push(self.status.get());
+            div().size_full().track_focus(&self.focus_handle)
+        }
+    }
+
+    struct FocusStatusRoot {
+        child: Option<Entity<FocusStatus>>,
+    }
+
+    impl Render for FocusStatusRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(
+                self.child
+                    .clone()
+                    .map(|child| child.cached(crate::StyleRefinement::default().size_full())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_notify_in_focus_listener_schedules_frame(cx: &mut TestAppContext) {
+        let renders = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| FocusStatusRoot { child: None });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.run_frame();
+
+        // The child gains focus in the first frame that renders it.
+        window
+            .update(cx, |root, window, cx| {
+                let focus_handle = cx.focus_handle();
+                window.focus(&focus_handle, cx);
+                let child = cx.new(|cx| {
+                    cx.on_focus(&focus_handle, window, |this: &mut FocusStatus, _, cx| {
+                        this.status.set("focused");
+                        cx.notify();
+                    })
+                    .detach();
+                    cx.on_blur(&focus_handle, window, |this: &mut FocusStatus, _, cx| {
+                        this.status.set("blurred");
+                        cx.notify();
+                    })
+                    .detach();
+                    FocusStatus {
+                        focus_handle,
+                        status: Rc::new(Cell::new("new")),
+                        renders: renders.clone(),
+                    }
+                });
+                let observed = observed.clone();
+                cx.observe(&child, move |_, _, _| observed.set(observed.get() + 1))
+                    .detach();
+                root.child = Some(child);
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..4 {
+            cx.run_frame();
+        }
+        assert_eq!(*renders.borrow(), ["new", "focused"]);
+        assert_eq!(observed.get(), 1);
+
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        for _ in 0..4 {
+            cx.run_frame();
+        }
+        assert_eq!(*renders.borrow(), ["new", "focused", "focused", "blurred"]);
+        assert_eq!(observed.get(), 2);
+    }
+
+    #[gpui::test]
+    fn test_refresh_in_focus_lost_listener_schedules_frame(cx: &mut TestAppContext) {
+        let renders = Rc::new(RefCell::new(Vec::new()));
+        let status = Rc::new(Cell::new("focused"));
+        let refresh = Rc::new(Cell::new(false));
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let window = cx.add_window(|window, cx| {
+            let unrendered = cx.focus_handle();
+            cx.on_focus_lost(window, {
+                let status = status.clone();
+                let refresh = refresh.clone();
+                move |_, window, cx| {
+                    status.set("lost");
+                    window.focus(&unrendered, cx);
+                    if refresh.get() {
+                        window.refresh();
+                    }
+                }
+            })
+            .detach();
+            FocusStatusRoot {
+                child: Some(cx.new(|_| FocusStatus {
+                    focus_handle: focus_handle.clone(),
+                    status: status.clone(),
+                    renders: renders.clone(),
+                })),
+            }
+        });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        // Moving focus to an unrendered handle doesn't schedule a frame by itself.
+        for (explicit_refresh, expected) in
+            [(false, vec!["focused"]), (true, vec!["focused", "lost"])]
+        {
+            refresh.set(explicit_refresh);
+            status.set("focused");
+            window
+                .update(cx, |_, window, cx| window.focus(&focus_handle, cx))
+                .unwrap();
+            for _ in 0..4 {
+                cx.run_frame();
+            }
+            renders.borrow_mut().clear();
+
+            window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+            for _ in 0..4 {
+                cx.run_frame();
+            }
+            assert_eq!(*renders.borrow(), expected);
+        }
     }
 
     #[gpui::test]
