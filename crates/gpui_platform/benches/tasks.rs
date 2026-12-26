@@ -117,7 +117,9 @@ fn background_round_trips(tasks: &usize, cx: &mut BenchAppContext) {
 }
 
 /// A background task streams messages to one foreground task through a
-/// bounded channel, so the two wake each other for as long as the stream lasts.
+/// bounded channel. The two mostly run side by side, with the consumer taking
+/// many messages in each poll, so this measures the throughput of a pipeline
+/// more than its wakes. [`background_ping_pong`] has a wake for every message.
 #[gpui::bench(inputs = sizes(), input_name = "messages", group = "Tasks/background stream")]
 fn background_stream(messages: &usize, cx: &mut BenchAppContext) {
     measure(*messages, cx, async |applied, messages, cx| {
@@ -153,6 +155,27 @@ fn foreground_ping_pong(round_trips: &usize, cx: &mut BenchAppContext) {
         }
         drop(requests);
         echo.await;
+    });
+}
+
+/// A background task and a foreground task hand one message back and forth,
+/// so every hop wakes a task on the other thread.
+#[gpui::bench(inputs = sizes(), input_name = "round trips", group = "Tasks/background ping-pong")]
+fn background_ping_pong(round_trips: &usize, cx: &mut BenchAppContext) {
+    measure(*round_trips, cx, async |applied, round_trips, cx| {
+        let (requests, mut received_requests) = mpsc::unbounded();
+        let (replies, mut received_replies) = mpsc::unbounded();
+        let requester = cx.background_executor().spawn(async move {
+            for request in 0..round_trips as u64 {
+                requests.unbounded_send(request).unwrap();
+                assert_eq!(received_replies.next().await, Some(request));
+            }
+        });
+        while let Some(request) = received_requests.next().await {
+            apply(&applied, request, cx);
+            replies.unbounded_send(request).unwrap();
+        }
+        requester.await;
     });
 }
 
@@ -241,6 +264,7 @@ gpui::bench_group!(
     background_round_trips,
     background_stream,
     foreground_ping_pong,
+    background_ping_pong,
     background_stream_with_progress
 );
 gpui::bench_main!(benches);
