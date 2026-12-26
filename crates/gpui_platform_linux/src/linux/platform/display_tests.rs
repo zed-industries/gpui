@@ -43,6 +43,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
         std::env::var(display).unwrap()
     );
 
+    eprintln!("{compositor}: opening the input window");
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
         focus,
@@ -64,14 +65,17 @@ async fn exercise_display(cx: &mut AsyncApp) {
         handle
             .update(cx, |probe, _, _| probe.copy = Some(item))
             .unwrap();
+        eprintln!("{compositor}: copying on F8");
         press_keys(handle, &["F8"], cx).await;
         assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
         assert_eq!(received.next().await, Some(Event::Up("f8".into())));
         for &(target, expected) in targets {
+            eprintln!("{compositor}: pasting {target} from another client");
             assert_eq!(paste(compositor, target).await, expected);
         }
     }
     if compositor == "X11" {
+        eprintln!("X11: checking selection and pointer input");
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
@@ -83,7 +87,9 @@ async fn exercise_display(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+    eprintln!("{compositor}: checking text composition");
     compose::check(cx).await;
+    eprintln!("{compositor}: display checks complete");
 }
 
 #[cfg(feature = "x11")]
