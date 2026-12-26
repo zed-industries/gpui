@@ -60,19 +60,41 @@ impl fmt::Debug for Rgba {
 }
 
 impl Rgba {
-    /// Create a new [`Rgba`] color by blending this and another color together
+    /// Composites `other` over `self`.
+    ///
+    /// All RGBA components should be in `[0.0, 1.0]`.
+    ///
+    /// This method does not validate its inputs and may return values
+    /// outside these ranges due to floating-point imprecision.
+    ///
+    /// Behavior for inputs outside these ranges is unspecified and may
+    /// change. See the implementation for details.
     pub fn blend(&self, other: Rgba) -> Self {
         if other.a >= 1.0 {
             other
-        } else if other.a <= 0.0 {
-            *self
-        } else {
-            Rgba {
-                r: (self.r * (1.0 - other.a)) + (other.r * other.a),
-                g: (self.g * (1.0 - other.a)) + (other.g * other.a),
-                b: (self.b * (1.0 - other.a)) + (other.b * other.a),
-                a: self.a,
+        } else if other.a > 0.0 {
+            if self.a >= 1.0 {
+                let background_weight = 1.0 - other.a;
+                Rgba {
+                    r: self.r * background_weight + other.r * other.a,
+                    g: self.g * background_weight + other.g * other.a,
+                    b: self.b * background_weight + other.b * other.a,
+                    a: 1.0,
+                }
+            } else if self.a > 0.0 {
+                let background_weight = self.a * (1.0 - other.a);
+                let alpha = other.a + background_weight;
+                Rgba {
+                    r: (self.r * background_weight + other.r * other.a) / alpha,
+                    g: (self.g * background_weight + other.g * other.a) / alpha,
+                    b: (self.b * background_weight + other.b * other.a) / alpha,
+                    a: alpha,
+                }
+            } else {
+                other
             }
+        } else {
+            *self
         }
     }
 
@@ -335,7 +357,7 @@ impl TryFrom<&'_ str> for Rgba {
 #[derive(Default, Copy, Clone, Debug)]
 #[repr(C)]
 pub struct Hsla {
-    /// Hue, in a range from 0 to 1
+    /// Hue in turns, conventionally expressed in `[0.0, 1.0)`.
     pub h: f32,
 
     /// Saturation, in a range from 0 to 1
@@ -567,17 +589,16 @@ impl Hsla {
         self.a == 1.0
     }
 
-    /// Blends `other` on top of `self` based on `other`'s alpha value. The resulting color is a combination of `self`'s and `other`'s colors.
+    /// Composites `other` over `self`.
     ///
-    /// If `other`'s alpha value is 1.0 or greater, `other` color is fully opaque, thus `other` is returned as the output color.
-    /// If `other`'s alpha value is 0.0 or less, `other` color is fully transparent, thus `self` is returned as the output color.
-    /// Else, the output color is calculated as a blend of `self` and `other` based on their weighted alpha values.
+    /// Hue should be in `[0.0, 1.0)`. Saturation, lightness, and alpha
+    /// should be in `[0.0, 1.0]`.
     ///
-    /// Assumptions:
-    /// - Alpha values are contained in the range [0, 1], with 1 as fully opaque and 0 as fully transparent.
-    /// - The relative contributions of `self` and `other` is based on `self`'s alpha value (`self.a`) and `other`'s  alpha value (`other.a`), `self` contributing `self.a * (1.0 - other.a)` and `other` contributing its own alpha value.
-    /// - RGB color components are contained in the range [0, 1].
-    /// - If `self` and `other` colors are out of the valid range, the blend operation's output and behavior is undefined.
+    /// This method does not validate its inputs and may return values
+    /// outside these ranges due to floating-point imprecision.
+    ///
+    /// Behavior for inputs outside these ranges is unspecified and may
+    /// change. See the implementation for details.
     pub fn blend(self, other: Hsla) -> Hsla {
         let alpha = other.a;
 

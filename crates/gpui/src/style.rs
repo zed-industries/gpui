@@ -1239,8 +1239,10 @@ mod tests {
             "Combining empty styles should not produce a non-empty style."
         );
 
+        let translucent_red = red().alpha(0.5);
+        let translucent_blue = blue().alpha(0.25);
         let style_b = HighlightStyle {
-            color: Some(red()),
+            color: Some(translucent_red),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
                 color: Some(blue()),
@@ -1272,7 +1274,7 @@ mod tests {
         let style_c = expected_style;
 
         let style_d = HighlightStyle {
-            color: Some(blue().alpha(0.7)),
+            color: Some(translucent_blue),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
                 color: Some(crate::red()),
@@ -1288,8 +1290,14 @@ mod tests {
             }),
         };
 
+        let blended = Rgba {
+            r: 0.6,
+            g: 0.0,
+            b: 0.4,
+            a: 0.625,
+        };
         let expected_style = HighlightStyle {
-            color: Some(red().blend(blue().alpha(0.7))),
+            color: Some(blended.into()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
                 color: Some(red()),
@@ -1311,6 +1319,22 @@ mod tests {
             style_c, expected_style,
             "Blending styles should blend properties where possible and override all others"
         );
+
+        let purple = Rgba {
+            r: 0.75,
+            g: 0.0,
+            b: 0.25,
+            a: 1.0,
+        };
+        for (base, overlay, expected) in [
+            (red(), translucent_blue, purple.into()),
+            (red().alpha(0.0), translucent_blue, translucent_blue),
+            (translucent_red, blue().alpha(0.0), translucent_red),
+            (translucent_red, blue(), blue()),
+        ] {
+            let result = HighlightStyle::color(base).highlight(HighlightStyle::color(overlay));
+            assert_eq!(result.color, Some(expected), "{overlay:?} over {base:?}");
+        }
     }
 
     #[test]
