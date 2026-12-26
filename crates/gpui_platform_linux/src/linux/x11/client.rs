@@ -203,6 +203,7 @@ pub(crate) struct X11ClientState {
 
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    server_has_gpu: bool,
 
     pub(crate) scale_factor: f32,
 
@@ -511,6 +512,7 @@ impl X11Connection {
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        let server_has_gpu = compositor_gpu.is_some();
 
         let xcb_connection = Rc::new(xcb_connection);
 
@@ -543,6 +545,7 @@ impl X11Connection {
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
                 compositor_gpu,
+                server_has_gpu,
                 scale_factor,
 
                 xkb_context,
@@ -1746,6 +1749,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let server_has_gpu = state.server_has_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1757,6 +1761,7 @@ impl X11Client {
             state.common.borrow().foreground_executor.clone(),
             state.gpu_context.clone(),
             compositor_gpu,
+            server_has_gpu,
             params,
             &xcb_connection,
             client_side_decorations_supported,
@@ -2298,26 +2303,30 @@ fn detect_compositor_gpu(
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
 }
 
-fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
-    // Method 1: Check for _NET_WM_CM_S{root}
-    let atom_name = format!("_NET_WM_CM_S{}", root);
-    let atom1 = get_reply(
+pub(crate) fn compositing_manager_running(
+    xcb_connection: &XCBConnection,
+    screen_index: usize,
+) -> bool {
+    let atom_name = format!("_NET_WM_CM_S{screen_index}");
+    let atom = get_reply(
         || format!("Failed to intern {atom_name}"),
         xcb_connection.intern_atom(false, atom_name.as_bytes()),
     );
-    let method1 = match atom1.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name} owner"),
-                xcb_connection.get_selection_owner(atom),
-            )
-            .map(|reply| reply.owner != 0)
-            .log_with_level(Level::Debug)
-            .unwrap_or(false)
-        }
+    match atom.log_with_level(Level::Debug) {
+        Some(reply) if reply.atom != x11rb::NONE => get_reply(
+            || format!("Failed to get {atom_name} owner"),
+            xcb_connection.get_selection_owner(reply.atom),
+        )
+        .map(|reply| reply.owner != 0)
+        .log_with_level(Level::Debug)
+        .unwrap_or(false),
         _ => false,
-    };
+    }
+}
+
+fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
+    // Method 1: Check for _NET_WM_CM_S0
+    let method1 = compositing_manager_running(xcb_connection, 0);
 
     // Method 2: Check for _NET_WM_CM_OWNER
     let atom_name = "_NET_WM_CM_OWNER";

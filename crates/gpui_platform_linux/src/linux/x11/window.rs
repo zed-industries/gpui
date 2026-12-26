@@ -30,7 +30,9 @@ use x11rb::{
 
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{
+    X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, compositing_manager_running,
+};
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -230,6 +232,20 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
     }
 
     set
+}
+
+/// Windows with a transparent visual stay black on lavapipe before Mesa 24.0, so avoid it
+/// when there is no GPU and nothing to blend the window.
+fn pick_visual(set: &VisualSet, compositing: bool, server_has_gpu: bool) -> Visual {
+    let preferred = if compositing || server_has_gpu {
+        set.transparent.or(set.opaque)
+    } else {
+        set.opaque.or(set.transparent)
+    };
+    preferred.unwrap_or_else(|| {
+        log::warn!("Unable to find a TrueColor visual");
+        set.inherit
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -502,6 +518,7 @@ impl X11WindowState {
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        server_has_gpu: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -527,13 +544,8 @@ impl X11WindowState {
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
-        let visual = match visual_set.transparent {
-            Some(visual) => visual,
-            None => {
-                log::warn!("Unable to find a transparent visual",);
-                visual_set.inherit
-            }
-        };
+        let compositing = compositing_manager_running(xcb, x_screen_index);
+        let visual = pick_visual(&visual_set, compositing, server_has_gpu);
         log::info!("Using {:?}", visual);
 
         let colormap = if visual.colormap != 0 {
@@ -954,6 +966,7 @@ impl X11Window {
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        server_has_gpu: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -974,6 +987,7 @@ impl X11Window {
                 executor,
                 gpu_context,
                 compositor_gpu,
+                server_has_gpu,
                 params,
                 xcb,
                 client_side_decorations_supported,
@@ -2254,6 +2268,30 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn opaque_visual_only_without_compositing_and_gpu() {
+        let visual = |id| Visual {
+            id,
+            colormap: 0,
+            depth: 24,
+        };
+        let set = |opaque, transparent| VisualSet {
+            inherit: visual(1),
+            opaque,
+            transparent,
+            root: 0,
+            black_pixel: 0,
+        };
+        let both = set(Some(visual(2)), Some(visual(3)));
+        assert_eq!(pick_visual(&both, true, true).id, 3);
+        assert_eq!(pick_visual(&both, true, false).id, 3);
+        assert_eq!(pick_visual(&both, false, true).id, 3);
+        assert_eq!(pick_visual(&both, false, false).id, 2);
+        assert_eq!(pick_visual(&set(Some(visual(2)), None), true, false).id, 2);
+        assert_eq!(pick_visual(&set(None, Some(visual(3))), false, false).id, 3);
+        assert_eq!(pick_visual(&set(None, None), true, false).id, 1);
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {
