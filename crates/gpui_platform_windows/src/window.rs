@@ -1418,6 +1418,32 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        let order = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: This is the window's owning thread and the HWND is live.
+        unsafe {
+            SetWindowPos(
+                self.inner.hwnd,
+                Some(order),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .log_err();
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        WINDOW_EX_STYLE(get_window_long(self.inner.hwnd, GWL_EXSTYLE) as u32)
+            .contains(WS_EX_TOPMOST)
+    }
+
     fn toggle_fullscreen(&self) {
         self.inner.toggle_fullscreen();
     }

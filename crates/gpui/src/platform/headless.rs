@@ -63,6 +63,7 @@ impl HeadlessWindows {
                     .and_then(|titlebar| titlebar.title)
                     .map(|title| title.to_string())
                     .unwrap_or_default(),
+                is_always_on_top: false,
                 input_handler: None,
                 frame_scheduled: false,
                 last_frame: None,
@@ -86,6 +87,7 @@ struct HeadlessWindow {
 struct HeadlessWindowState {
     window_bounds: WindowBounds,
     title: String,
+    is_always_on_top: bool,
     input_handler: Option<PlatformInputHandler>,
     frame_scheduled: bool,
     last_frame: Option<Instant>,
@@ -332,6 +334,14 @@ impl PlatformWindow for HeadlessWindow {
         });
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        self.state.borrow_mut().is_always_on_top = always_on_top;
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.state.borrow().is_always_on_top
+    }
+
     fn toggle_fullscreen(&self) {
         self.change_mode(|bounds| match bounds {
             WindowBounds::Windowed(bounds) | WindowBounds::Maximized(bounds) => {
@@ -565,6 +575,16 @@ mod tests {
         window.toggle_fullscreen();
         window.set_bounds(other, None);
         assert_eq!(window.window_bounds(), WindowBounds::Windowed(other));
+    }
+
+    #[crate::test]
+    fn windows_remember_always_on_top(cx: &mut TestAppContext) {
+        let window = open(&headless_windows(cx), WindowBounds::default());
+        assert!(!window.is_always_on_top());
+        window.set_always_on_top(true);
+        assert!(window.is_always_on_top());
+        window.set_always_on_top(false);
+        assert!(!window.is_always_on_top());
     }
 
     #[crate::test]

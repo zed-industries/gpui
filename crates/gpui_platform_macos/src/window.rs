@@ -2196,6 +2196,44 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        let (window, saved_style_mask) = {
+            let state = self.0.lock();
+            let saved_style_mask = state
+                .simple_fullscreen_state
+                .as_ref()
+                .map(|saved| saved.style_mask);
+            (state.native_window().retain(), saved_style_mask)
+        };
+        let resizable = saved_style_mask
+            .unwrap_or_else(|| window.styleMask())
+            .contains(NSWindowStyleMask::Resizable);
+
+        // AppKit only infers fullscreen support at the normal level. Keep it
+        // explicit for resizable windows the entire time they float.
+        if !always_on_top {
+            window.setLevel(NSNormalWindowLevel);
+        }
+        let mut behavior = window.collectionBehavior();
+        if resizable
+            && !behavior.intersects(
+                NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::FullScreenNone,
+            )
+        {
+            behavior.set(NSWindowCollectionBehavior::FullScreenPrimary, always_on_top);
+            window.setCollectionBehavior(behavior);
+        }
+        if always_on_top {
+            window.setLevel(NSFloatingWindowLevel);
+        }
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        let window = self.0.lock().native_window().retain();
+        window.level() == NSFloatingWindowLevel
+    }
+
     fn toggle_fullscreen(&self) {
         let this = self.0.lock();
         let window = this.native_window;

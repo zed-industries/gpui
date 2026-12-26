@@ -64,6 +64,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_STATE_ABOVE,
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_FOCUSED,
         _NET_ACTIVE_WINDOW,
@@ -264,6 +265,7 @@ pub(crate) struct Callbacks {
 #[derive(Default)]
 struct WmState {
     active: bool,
+    above: bool,
     fullscreen: bool,
     hidden: bool,
     maximized_vertical: bool,
@@ -276,6 +278,8 @@ impl WmState {
         for atom in values {
             if atom == atoms._NET_WM_STATE_FOCUSED {
                 state.active = true;
+            } else if atom == atoms._NET_WM_STATE_ABOVE {
+                state.above = true;
             } else if atom == atoms._NET_WM_STATE_FULLSCREEN {
                 state.fullscreen = true;
             } else if atom == atoms._NET_WM_STATE_HIDDEN {
@@ -942,8 +946,8 @@ impl Drop for X11Window {
 }
 
 enum WmHintPropertyState {
-    // Remove = 0,
-    // Add = 1,
+    Remove = 0,
+    Add = 1,
     Toggle = 2,
 }
 
@@ -1806,6 +1810,25 @@ impl PlatformWindow for X11Window {
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
         )
         .log_err();
+    }
+
+    fn set_always_on_top(&self, always_on_top: bool) {
+        let state = self.0.state.borrow();
+        self.set_wm_hints(
+            || "X11 SendEvent to change always-on-top state failed.",
+            if always_on_top {
+                WmHintPropertyState::Add
+            } else {
+                WmHintPropertyState::Remove
+            },
+            state.atoms._NET_WM_STATE_ABOVE,
+            xproto::AtomEnum::NONE.into(),
+        )
+        .log_err();
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.0.state.borrow().wm_state.above
     }
 
     fn toggle_fullscreen(&self) {

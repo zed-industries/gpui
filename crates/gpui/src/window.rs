@@ -1279,6 +1279,7 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
+    is_normal: bool,
     is_resizable: bool,
     is_minimizable: bool,
     sprite_atlas: Rc<dyn PlatformAtlas>,
@@ -1758,6 +1759,7 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
+        let is_normal = kind == crate::WindowKind::Normal;
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -2460,6 +2462,7 @@ impl Window {
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
+            is_normal,
             is_resizable,
             is_minimizable,
             sprite_atlas,
@@ -3277,6 +3280,13 @@ impl Window {
     /// fullscreen, which may itself be a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         self.platform_window.set_bounds(bounds, display_id);
+    }
+
+    /// Returns whether this normal window is pinned above other windows.
+    /// On X11 this reflects the last state reported by the window manager.
+    /// Returns `false` for other window kinds and on unsupported platforms.
+    pub fn is_always_on_top(&self) -> bool {
+        self.is_normal && self.platform_window.is_always_on_top()
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -7514,6 +7524,18 @@ impl Window {
         self.platform_window.minimize();
     }
 
+    /// Requests that a [normal window](crate::WindowKind::Normal) stay above
+    /// other normal windows, or return to its usual stacking order.
+    ///
+    /// Supported on macOS, Windows and X11. Other window kinds and platforms
+    /// (including Wayland and the web) ignore the request. Headless windows
+    /// only remember it.
+    pub fn set_always_on_top(&self, always_on_top: bool) {
+        if self.is_normal {
+            self.platform_window.set_always_on_top(always_on_top);
+        }
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();
@@ -10229,6 +10251,39 @@ mod tests {
                 window_state(&mut cx),
                 (scale_factor, expected_bounds, resized_size)
             );
+        }
+    }
+
+    #[gpui::test]
+    fn always_on_top_only_changes_normal_windows(cx: &TestAppContext) {
+        use crate::WindowKind;
+
+        for kind in [
+            WindowKind::Normal,
+            WindowKind::Floating,
+            WindowKind::PopUp,
+            WindowKind::Dialog,
+        ] {
+            let normal = kind == WindowKind::Normal;
+            let options = WindowOptions {
+                kind,
+                ..Default::default()
+            };
+            cx.application_handle()
+                .open_window(options, |window, cx| {
+                    assert!(!window.is_always_on_top());
+                    window.set_always_on_top(true);
+                    window.set_always_on_top(true);
+                    assert_eq!(window.is_always_on_top(), normal);
+                    assert_eq!(window.platform_window.is_always_on_top(), normal);
+                    window.set_always_on_top(false);
+                    assert!(!window.is_always_on_top());
+
+                    window.platform_window.set_always_on_top(true);
+                    assert_eq!(window.is_always_on_top(), normal);
+                    cx.new(|_| EmptyView)
+                })
+                .unwrap();
         }
     }
 

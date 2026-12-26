@@ -1433,6 +1433,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn minimize(&self);
     fn zoom(&self);
+    /// Requests always-on-top for a normal window. Unsupported platforms ignore it.
+    fn set_always_on_top(&self, _always_on_top: bool) {}
+    /// Returns the platform's current always-on-top state, or false if unsupported.
+    fn is_always_on_top(&self) -> bool {
+        false
+    }
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
     /// Platform-specific diagnostic state, for [`App::debug_state`].
