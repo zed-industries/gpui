@@ -17,8 +17,7 @@ use gpui::{
     ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
     HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    SystemMenuType, Task, ThermalState, WindowAppearance, WindowParams, WindowingRequest,
 };
 use gpui_platform_apple::{
     keychain,
@@ -778,12 +777,6 @@ impl Platform for MacPlatform {
         let appearance = self.window_appearance();
         if let Some(windows) = &self.0.lock().headless_windows {
             return Ok(windows.open(options, appearance));
-        }
-
-        // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = options.kind {
-            return Err(PopupNotSupportedError.into());
         }
 
         let (cursor_visible, foreground_executor, renderer_context) = {

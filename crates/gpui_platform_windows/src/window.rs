@@ -2,6 +2,7 @@
 
 mod direct_manipulation;
 mod events;
+mod popup;
 mod registry;
 
 use std::{
@@ -50,6 +51,7 @@ use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
+use crate::window::popup::Popup;
 use gpui::*;
 
 pub(crate) use registry::WindowRegistry;
@@ -225,6 +227,7 @@ pub(crate) struct WindowsWindowInner {
     is_resizable: bool,
     is_minimizable: bool,
     modal_owner: Option<HWND>,
+    popup: Option<Popup>,
 }
 
 impl WindowsWindowState {
@@ -585,6 +588,7 @@ impl WindowsWindowInner {
             is_minimizable: context.is_minimizable,
             system_settings: WindowsSystemSettings::new(),
             modal_owner: context.modal_owner,
+            popup: context.popup.take(),
         }))
     }
 
@@ -748,7 +752,12 @@ impl WindowsWindowInner {
                     Activation::Window => this.show_initially(),
                     Activation::Application => {}
                 }
-                if !this.can_activate() {
+                if this
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| !popup.may_activate())
+                    || !this.can_activate()
+                {
                     return;
                 }
                 // SAFETY: The target is registered on this UI thread. Restoring can
@@ -762,6 +771,7 @@ impl WindowsWindowInner {
                     }
                     // Windows may deny activation. A launcher forwarding an open
                     // request can grant permission with AllowSetForegroundWindow.
+                    let _activating = this.popup.as_ref().map(Popup::activating);
                     let _ = SetForegroundWindow(this.hwnd);
                 }
             })
@@ -785,6 +795,7 @@ impl WindowsWindowInner {
         if !self.is_registered() {
             return;
         }
+        let _activating = self.popup.as_ref().map(Popup::activating);
         // SAFETY: The frame callback returned without closing this window.
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
@@ -830,6 +841,7 @@ struct WindowCreateContext {
     modal_owner: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
+    popup: Option<Popup>,
 }
 
 impl WindowResources {
@@ -843,7 +855,9 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
-        let show = if params.show && !params.focus {
+        let show = if let Some(popup) = &this.popup {
+            popup.show_command()
+        } else if params.show && !params.focus {
             // Keeps the state the window was created in, while
             // `SW_SHOWNOACTIVATE` would restore a maximized window.
             SW_SHOWNA
@@ -882,19 +896,33 @@ impl WindowResources {
             "unrendered test windows must stay hidden"
         );
         register_window_class(self.icon);
+        let popup = match &params.kind {
+            WindowKind::AnchoredPopup(options) => {
+                let size = params.window_bounds.get_bounds().size;
+                Some(Popup::new(&self.registry, options, size)?)
+            }
+            WindowKind::Normal | WindowKind::PopUp | WindowKind::Floating | WindowKind::Dialog => {
+                None
+            }
+        };
         let owner = match params.kind {
             WindowKind::Normal | WindowKind::PopUp => None,
-            WindowKind::AnchoredPopup(_) => return Err(popup::PopupNotSupportedError.into()),
+            WindowKind::AnchoredPopup(_) => popup.as_ref().map(|(popup, _)| popup.parent()),
             WindowKind::Floating => {
                 // SAFETY: GetActiveWindow only queries the calling UI thread.
                 self.registry
                     .get(unsafe { GetActiveWindow() })
+                    .map(|window| window.popup_owner())
                     .filter(|window| window.can_activate() && !window.is_popup())
                     .map(|window| window.hwnd)
             }
             WindowKind::Dialog => {
                 // SAFETY: GetActiveWindow only queries the calling UI thread.
                 let hwnd = unsafe { GetActiveWindow() };
+                let hwnd = self
+                    .registry
+                    .get(hwnd)
+                    .map_or(hwnd, |window| window.popup_owner().hwnd);
                 (!hwnd.is_invalid()).then_some(hwnd)
             }
         };
@@ -938,6 +966,12 @@ impl WindowResources {
         };
         let dwstyle = dwstyle | WS_CAPTION | WS_CLIPSIBLINGS;
         dwexstyle |= WS_EX_WINDOWEDGE;
+        let (mut dwexstyle, dwstyle) = match &params.kind {
+            WindowKind::AnchoredPopup(options) => Popup::window_styles(options),
+            WindowKind::Normal | WindowKind::PopUp | WindowKind::Floating | WindowKind::Dialog => {
+                (dwexstyle, dwstyle)
+            }
+        };
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
         }
@@ -953,19 +987,26 @@ impl WindowResources {
             .upgrade()
             .context("platform closed")?
             .window_appearance();
-        let (display, requested_frame) = restore_bounds(target, params.window_bounds);
+        let (display, requested_frame) = match &popup {
+            Some((_, placement)) => *placement,
+            None => restore_bounds(target, params.window_bounds),
+        };
         let border_offset =
             WindowBorderOffset::new(dwstyle, dwexstyle, display.dpi(), hide_title_bar)?;
         // The visible border can only be measured once the HWND exists, so start
         // from the usual 1px and correct the placement after creation.
         let window_rect = border_offset.window_rect_for_frame(requested_frame, 1);
-        let fullscreen = matches!(params.window_bounds, WindowBounds::Fullscreen(_));
+        let window_bounds = match &popup {
+            Some(_) => WindowBounds::Windowed(params.window_bounds.get_bounds()),
+            None => params.window_bounds,
+        };
+        let fullscreen = matches!(window_bounds, WindowBounds::Fullscreen(_));
         let frame = RestoreFrame {
             bounds: requested_frame,
             monitor: display.handle,
             capture_scale: display.scale_factor(),
         };
-        let (style, rect, restore) = match params.window_bounds {
+        let (style, rect, restore) = match window_bounds {
             WindowBounds::Windowed(_) => (dwstyle, window_rect, None),
             WindowBounds::Maximized(_) => (
                 dwstyle | WS_MAXIMIZE,
@@ -1004,6 +1045,7 @@ impl WindowResources {
             modal_owner,
             border_offset,
             restore,
+            popup: popup.map(|(popup, _)| popup),
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -1035,9 +1077,13 @@ impl WindowResources {
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
         }
+        if this.popup.is_some() {
+            this.use_parent_scale_factor();
+            round_dwm_corners(hwnd, windows_build_number);
+        }
         this.place_requested_frame(
             requested_frame,
-            !is_popup && hide_title_bar && windows_build_number >= 22000,
+            !is_popup && this.popup.is_none() && hide_title_bar && windows_build_number >= 22000,
         )
         .log_err();
         if this.state.is_maximized() && target.handle != display.handle {
@@ -1200,6 +1246,7 @@ impl PlatformWindow for WindowsWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.inner.clone();
+        let requested = size;
         let size = size.to_device_pixels(self.scale_factor());
         let (left, top, right, bottom) = self.state.border_offset.sides();
 
@@ -1207,7 +1254,7 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
-                if this.destroyed.get() {
+                if this.destroyed.get() || this.resize_popup(requested) {
                     return;
                 }
                 // SAFETY: The window is still alive and this task runs on its UI thread.
@@ -1230,6 +1277,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        if self.inner.popup.is_some() {
+            self.resize(bounds.size);
+            return;
+        }
         let this = self.inner.clone();
         self.inner
             .resources
@@ -1393,6 +1444,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn minimize(&self) {
+        if self.inner.popup.is_some() {
+            return;
+        }
         if self.state.pending_show.get().is_some() {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
@@ -1408,6 +1462,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        if self.inner.popup.is_some() {
+            return;
+        }
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
@@ -1419,6 +1476,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn toggle_fullscreen(&self) {
+        if self.inner.popup.is_some() {
+            return;
+        }
         self.inner.toggle_fullscreen();
     }
 
@@ -1496,6 +1556,10 @@ impl PlatformWindow for WindowsWindow {
             .callbacks
             .appearance_changed
             .set(Some(callback));
+    }
+
+    fn window_decorations(&self) -> Decorations {
+        self.inner.decorations()
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -2192,9 +2256,9 @@ impl WindowBorderOffset {
         let (left, _, right, bottom) = self.sides();
         Edges {
             top: DevicePixels(0),
-            right: DevicePixels(right - thickness),
-            bottom: DevicePixels(bottom - thickness),
-            left: DevicePixels(left - thickness),
+            right: DevicePixels((right - thickness).max(0)),
+            bottom: DevicePixels((bottom - thickness).max(0)),
+            left: DevicePixels((left - thickness).max(0)),
         }
     }
 
@@ -2466,6 +2530,24 @@ fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     }
 }
 
+/// Gives anchored popups the rounded corners, border, and shadow of Windows 11 menus.
+fn round_dwm_corners(hwnd: HWND, windows_build_number: u32) {
+    if windows_build_number < 22000 {
+        return;
+    }
+    let preference = DWMWCP_ROUND;
+    // SAFETY: DWM reads one DWM_WINDOW_CORNER_PREFERENCE for the duration of the call.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            std::mem::size_of_val(&preference) as u32,
+        )
+        .log_err();
+    }
+}
+
 fn set_window_composition_attribute(
     hwnd: HWND,
     windows_build_number: u32,
@@ -2560,6 +2642,7 @@ fn window_cloaked(hwnd: HWND) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     mod input;
+    mod popup;
 
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,

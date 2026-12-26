@@ -87,8 +87,10 @@ impl WindowsWindowInner {
             // whichever window was active before the click. If that handler consumes the
             // press, `DefWindowProc` never sees it, so the window is never activated at all.
             // So, let's eagerly activate the window.
-            WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
-            WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_MOUSEACTIVATE => Some(self.mouse_activation() as isize),
+            WM_ACTIVATE => self.handle_activate_msg(wparam, lparam),
+            WM_NCACTIVATE => self.handle_nc_activate_msg(handle, wparam, lparam),
+            WM_ACTIVATEAPP => self.handle_activate_app_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
@@ -185,6 +187,7 @@ impl WindowsWindowInner {
             )?);
         }
         self.state.notify_moved();
+        self.move_popups();
         Some(0)
     }
 
@@ -230,7 +233,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_change(&self, should_resize_renderer: bool) {
+    pub(super) fn handle_size_change(&self, should_resize_renderer: bool) {
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
@@ -292,6 +295,7 @@ impl WindowsWindowInner {
             }
         }
 
+        self.close_popups();
         // DefWindowProcW would destroy the HWND before GPUI processes the close.
         // Leave native destruction to WindowsWindow::drop.
         if let Some(callback) = self.state.callbacks.close.take() {
@@ -899,8 +903,9 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+    fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        self.handle_popup_activation(activated, HWND(lparam.0 as _));
 
         let this = self.clone();
 
@@ -942,6 +947,52 @@ impl WindowsWindowInner {
             })
             .detach();
 
+        None
+    }
+
+    /// Keeps a window's frame visually active while a grabbing popup it owns is active.
+    fn handle_popup_activation(self: &Rc<Self>, activated: bool, other: HWND) {
+        if !self.popup.as_ref().is_some_and(|popup| popup.grabs()) {
+            return;
+        }
+        let owner = self.popup_owner();
+        if !activated
+            && self
+                .resources
+                .registry
+                .get(other)
+                .is_some_and(|window| window.popup_owner().hwnd == owner.hwnd)
+        {
+            return;
+        }
+        // SAFETY: The owner is live on this thread, and the message carries only values.
+        unsafe {
+            SendMessageW(
+                owner.hwnd,
+                WM_NCACTIVATE,
+                Some(WPARAM(activated as usize)),
+                Some(LPARAM(0)),
+            )
+        };
+    }
+
+    fn handle_nc_activate_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        if wparam.0 != 0 || !self.is_activating_a_popup() {
+            return None;
+        }
+        // SAFETY: This forwards the message for the live window receiving it.
+        Some(unsafe { DefWindowProcW(handle, WM_NCACTIVATE, WPARAM(1), lparam) }.0)
+    }
+
+    fn handle_activate_app_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+        if wparam.0 == 0 && self.is_grab_root() {
+            self.close_later();
+        }
         None
     }
 
@@ -987,6 +1038,9 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.popup.is_some() {
+            return Some(0);
+        }
         self.state.window_theme.take();
         let new_dpi = wparam.loword() as f32;
 
@@ -1023,6 +1077,7 @@ impl WindowsWindowInner {
         // either way.
         self.handle_size_change(true);
         self.reconcile_display(handle);
+        self.rescale_popups();
 
         Some(0)
     }
@@ -1268,6 +1323,24 @@ impl WindowsWindowInner {
         None
     }
 
+    /// Closes grabbing popups on presses in areas GPUI doesn't draw, such as native title bars.
+    fn handle_frame_press(&self, handle: HWND, lparam: LPARAM) {
+        let mut position = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        let mut client = RECT::default();
+        // SAFETY: The receiving HWND is live, and both structures are writable.
+        let on_client = unsafe {
+            ScreenToClient(handle, &mut position).as_bool()
+                && GetClientRect(handle, &mut client).is_ok()
+                && PtInRect(&client, position).as_bool()
+        };
+        if !on_client {
+            self.close_grabbing_popups();
+        }
+    }
+
     fn handle_nc_mouse_down_msg(
         &self,
         handle: HWND,
@@ -1275,6 +1348,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.handle_frame_press(handle, lparam);
         self.state.pending_caption_cancel.set(None);
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.

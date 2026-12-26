@@ -5,6 +5,7 @@ cfg_select! {
         mod driver;
         mod macos;
         mod input;
+        mod popup;
         #[path = "../../../gpui_platform/tests/native/runner.rs"]
         mod runner;
         #[path = "../../../gpui_platform/tests/desktop/mod.rs"]

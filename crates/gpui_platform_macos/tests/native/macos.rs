@@ -158,7 +158,7 @@ async fn window_resize_cursors_are_distinct_from_column_and_row_cursors(cx: &mut
     );
 }
 
-async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
+pub(crate) async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     let options = WindowOptions {
         show,
         ..crate::desktop::window_options()
