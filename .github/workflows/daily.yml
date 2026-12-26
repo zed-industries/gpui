@@ -41,6 +41,7 @@ jobs:
       linux: false
       web: true
       ios: true
+      android: true
       freebsd: true
     secrets: &secrets
       R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}

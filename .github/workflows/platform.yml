@@ -7,6 +7,7 @@ on:
       linux: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
+      android: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
@@ -222,3 +223,100 @@ jobs:
           name: gpui-ios-simulator-diagnostics
           retention-days: 7
           path: target/ci-ios/
+
+  android-emulator:
+    if: inputs.android
+    name: Android emulator app and unit tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+        with: *cache
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install jq, zip and the JDK that build-apk.sh and the smoke script call
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq zip
+          for tool in jq zip javac keytool; do
+            command -v "$tool" > /dev/null || { echo "::error::$tool is not on PATH" >&2; exit 1; }
+          done
+          major="$(javac -version 2>&1 | sed -n 's/^javac \([0-9]*\).*/\1/p')"
+          (( major >= 11 )) || { echo "::error::build-apk.sh needs a JDK 11 or later: $(javac -version 2>&1)" >&2; exit 1; }
+      - name: Install the SDK packages the example and the emulator need
+        env:
+          BUILD_TOOLS_VERSION: '35.0.0'
+          NDK_VERSION: '27.1.12297006'
+        run: |
+          : "${ANDROID_HOME:?The runner does not set ANDROID_HOME}"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --licenses <<< "$(printf 'y\n%.0s' {1..50})" > /dev/null
+          # adb comes from platform-tools. build-apk.sh reads the android-35 platform,
+          # the newest build-tools under ANDROID_HOME (never older than the pinned
+          # one), and the NDK, which cargo-ndk finds through ANDROID_NDK_HOME.
+          "$sdkmanager" --install platform-tools emulator \
+            'platforms;android-35' \
+            "build-tools;$BUILD_TOOLS_VERSION" \
+            "ndk;$NDK_VERSION" \
+            'system-images;android-35;google_apis;x86_64'
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [[ -d "$ndk" ]] || { echo "::error::The NDK is not installed at $ndk" >&2; exit 1; }
+          for path in \
+              "$ndk" \
+              "$ANDROID_HOME/platforms/android-35/android.jar" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt2" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/d8" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/zipalign" \
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" \
+              "$ANDROID_HOME/platform-tools/adb"; do
+            [[ -e "$path" ]] || { echo "::error::Missing $path after sdkmanager" >&2; exit 1; }
+          done
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Prepare Rust and cargo-ndk for x86_64
+        run: |
+          rustup target add x86_64-linux-android
+          # Outside the checkout, so the CI Cargo settings and the pinned toolchain do not apply.
+          (cd "$RUNNER_TEMP" && cargo install cargo-ndk --version 4.1.2 --locked)
+      - name: Start the emulator and wait for it to boot
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          mkdir -p target/ci-android
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          "$avdmanager" create avd -n ci -k 'system-images;android-35;google_apis;x86_64' -d pixel_6 <<< no
+          "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -gpu swiftshader_indirect -no-snapshot -no-audio \
+            > target/ci-android/emulator.log 2>&1 &
+          emulator_pid=$!
+          deadline=$((SECONDS + 900))
+          until [[ "$(adb -s "$ANDROID_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo '::error::The emulator exited before it finished booting' >&2
+              exit 1
+            fi
+            if (( SECONDS >= deadline )); then
+              echo '::error::The emulator did not finish booting within 15 minutes' >&2
+              exit 1
+            fi
+            sleep 5
+          done
+      - name: Launch the example and run unit tests on the emulator
+        env:
+          ANDROID_ABI: x86_64
+          ANDROID_SERIAL: emulator-5554
+        run: bash .github/scripts/android-emulator-smoke.sh
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpui-android-emulator-diagnostics
+          retention-days: 7
+          path: target/ci-android/

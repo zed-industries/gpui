@@ -75,6 +75,10 @@ classify() {
         crates/gpui_platform_ios/*) backend=ios ;;
         .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
 
+        # The Android emulator smoke runs in daily.yml instead of on pull requests.
+        crates/gpui_platform_android/*) backend=android ;;
+        .github/scripts/android-emulator-smoke.sh) ;;
+
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
         crates/gpui_visual_tests/*) natives ;;
