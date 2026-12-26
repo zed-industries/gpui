@@ -1928,6 +1928,59 @@ struct DragDropInteractivity {
     drag_listener: Option<DragListener>,
 }
 
+fn scroll_delta_to_reveal(
+    target_start: PrecisePixels,
+    target_end: PrecisePixels,
+    viewport_start: PrecisePixels,
+    viewport_end: PrecisePixels,
+) -> PrecisePixels {
+    let target_len = target_end - target_start;
+    let viewport_len = viewport_end - viewport_start;
+    if target_len > viewport_len {
+        viewport_start - target_start
+    } else if target_start < viewport_start {
+        viewport_start - target_start
+    } else if target_end > viewport_end {
+        viewport_end - target_end
+    } else {
+        PrecisePixels::ZERO
+    }
+}
+
+fn apply_overflow_autoscroll(
+    offset: &Rc<RefCell<Point<PrecisePixels>>>,
+    overflow: Point<Overflow>,
+    viewport: Bounds<Pixels>,
+    target: Bounds<Pixels>,
+    scroll_max: Point<PrecisePixels>,
+) -> Point<Pixels> {
+    let old = *offset.borrow();
+    let mut next = old;
+    if overflow.y == Overflow::Scroll {
+        next.y += scroll_delta_to_reveal(
+            PrecisePixels::from(target.top()),
+            PrecisePixels::from(target.bottom()),
+            PrecisePixels::from(viewport.top()),
+            PrecisePixels::from(viewport.bottom()),
+        );
+        next.y = next.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
+    }
+    if overflow.x == Overflow::Scroll {
+        next.x += scroll_delta_to_reveal(
+            PrecisePixels::from(target.left()),
+            PrecisePixels::from(target.right()),
+            PrecisePixels::from(viewport.left()),
+            PrecisePixels::from(viewport.right()),
+        );
+        next.x = next.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
+    }
+    let delta = next - old;
+    if delta != Point::default() {
+        *offset.borrow_mut() = next;
+    }
+    delta.map(Pixels::from)
+}
+
 /// General-purpose interaction and styling shared by elements.
 #[derive(Default)]
 pub struct Interactivity {
@@ -2118,6 +2171,9 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            if window.should_reveal_focused() && focus_handle.is_focused(window) {
+                window.request_autoscroll(bounds);
+            }
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -2203,6 +2259,15 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, content_size, &style, window);
+                            let scrolling_offset = self.scroll_offset.clone().filter(|_| {
+                                style.overflow.x == Overflow::Scroll
+                                    || style.overflow.y == Overflow::Scroll
+                            });
+                            let prev_autoscroll = scrolling_offset
+                                .is_some()
+                                .then(|| window.take_autoscroll())
+                                .flatten();
+                            let scroll_max = self.scroll_max;
                             let pushed_group =
                                 if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
                                     let contains_mouse = hitbox
@@ -2222,6 +2287,26 @@ impl Interactivity {
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+
+                            if let Some(offset_cell) = scrolling_offset {
+                                if let Some(mut target) = window.take_autoscroll() {
+                                    let delta = apply_overflow_autoscroll(
+                                        &offset_cell,
+                                        style.overflow,
+                                        bounds,
+                                        target,
+                                        scroll_max,
+                                    );
+                                    if delta != Point::default() {
+                                        window.mark_focus_reveal_scrolled();
+                                        target.origin += delta;
+                                    }
+                                    window.request_autoscroll(target);
+                                } else if let Some(prev) = prev_autoscroll {
+                                    window.request_autoscroll(prev);
+                                }
+                            }
+
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -6839,5 +6924,178 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[derive(Clone, Copy)]
+    enum OverflowAxis {
+        Y,
+        X,
+    }
+
+    #[derive(Clone)]
+    struct OverflowTabStops {
+        stops: Vec<FocusHandle>,
+        scroll: ScrollHandle,
+        axis: OverflowAxis,
+    }
+
+    impl Render for OverflowTabStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let axis = self.axis;
+            let rows = self.stops.iter().enumerate().map(move |(i, stop)| {
+                let row = div().id(i).track_focus(stop).flex_none();
+                match axis {
+                    OverflowAxis::Y => row.h(px(40.)),
+                    OverflowAxis::X => row.w(px(40.)).h_full(),
+                }
+            });
+            let content = match axis {
+                OverflowAxis::Y => div().flex().flex_col().children(rows),
+                OverflowAxis::X => div().flex().flex_none().h_full().children(rows),
+            };
+            let viewport = div()
+                .id("viewport")
+                .size(px(200.))
+                .track_scroll(&self.scroll);
+            match axis {
+                OverflowAxis::Y => viewport.overflow_y_scroll().child(content),
+                OverflowAxis::X => viewport.flex().overflow_x_scroll().child(content),
+            }
+        }
+    }
+
+    fn overflow_tab_stops(
+        cx: &mut TestAppContext,
+        axis: OverflowAxis,
+    ) -> (Entity<OverflowTabStops>, VisualTestContext) {
+        cx.add_window_view(move |_, cx| OverflowTabStops {
+            stops: (0..24).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            scroll: ScrollHandle::new(),
+            axis,
+        })
+    }
+
+    /// 24 40px tab stops in a 200px overflow-y viewport. Content is 960px,
+    /// so `max_offset.y` is 760px. Tab to the last row must scroll it into view.
+    /// Regression for https://github.com/zed-industries/gpui/issues/509.
+    #[gpui::test]
+    fn tab_scrolls_focus_into_overflow_y_viewport(cx: &mut TestAppContext) {
+        let (view, mut cx) = overflow_tab_stops(cx, OverflowAxis::Y);
+        cx.update(|window, cx| {
+            let OverflowTabStops { stops, scroll, .. } = view.read(cx).clone();
+            window.draw(cx).clear(cx);
+            assert_eq!(scroll.max_offset().y, px(760.));
+            window.focus(&stops[0], cx);
+            for _ in 1..stops.len() {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            }
+            assert!(stops[23].is_focused(window));
+            assert_eq!(scroll.offset().y, px(-760.));
+        });
+    }
+
+    /// Shift+Tab wrapping from the first row to the last must also reveal the
+    /// last row. Regression for https://github.com/zed-industries/gpui/issues/509.
+    #[gpui::test]
+    fn shift_tab_wrap_scrolls_focus_into_overflow_y_viewport(cx: &mut TestAppContext) {
+        let (view, mut cx) = overflow_tab_stops(cx, OverflowAxis::Y);
+        cx.update(|window, cx| {
+            let OverflowTabStops { stops, scroll, .. } = view.read(cx).clone();
+            window.draw(cx).clear(cx);
+            window.focus(&stops[0], cx);
+            window.draw(cx).clear(cx);
+            window.focus_prev(cx);
+            window.draw(cx).clear(cx);
+            assert!(stops[23].is_focused(window));
+            assert_eq!(scroll.offset().y, px(-760.));
+        });
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_focus_into_overflow_x_viewport(cx: &mut TestAppContext) {
+        let (view, mut cx) = overflow_tab_stops(cx, OverflowAxis::X);
+        cx.update(|window, cx| {
+            let OverflowTabStops { stops, scroll, .. } = view.read(cx).clone();
+            window.draw(cx).clear(cx);
+            assert_eq!(scroll.max_offset().x, px(760.));
+            window.focus(&stops[0], cx);
+            for _ in 1..stops.len() {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            }
+            assert!(stops[23].is_focused(window));
+            assert_eq!(scroll.offset().x, px(-760.));
+            assert_eq!(scroll.offset().y, px(0.));
+        });
+    }
+
+    #[gpui::test]
+    fn programmatic_focus_does_not_scroll_overflow_viewport(cx: &mut TestAppContext) {
+        let (view, mut cx) = overflow_tab_stops(cx, OverflowAxis::Y);
+        cx.update(|window, cx| {
+            let OverflowTabStops { stops, scroll, .. } = view.read(cx).clone();
+            window.draw(cx).clear(cx);
+            window.focus(&stops[23], cx);
+            window.draw(cx).clear(cx);
+            assert!(stops[23].is_focused(window));
+            assert_eq!(scroll.offset().y, px(0.));
+        });
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_nested_overflow_y_viewports(cx: &mut TestAppContext) {
+        #[derive(Clone)]
+        struct Nested {
+            stops: Vec<FocusHandle>,
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self
+                    .stops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, stop)| div().id(i).track_focus(stop).flex_none().h(px(40.)));
+                div()
+                    .id("outer")
+                    .size(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(div().h(px(300.)))
+                    .child(
+                        div()
+                            .id("inner")
+                            .size(px(200.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().flex().flex_col().children(rows)),
+                    )
+            }
+        }
+
+        let (view, mut cx) = cx.add_window_view(|_, cx| Nested {
+            stops: (0..24).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            outer: ScrollHandle::new(),
+            inner: ScrollHandle::new(),
+        });
+        cx.update(|window, cx| {
+            let Nested {
+                stops,
+                outer,
+                inner,
+            } = view.read(cx).clone();
+            window.draw(cx).clear(cx);
+            window.focus(&stops[0], cx);
+            for _ in 1..stops.len() {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            }
+            assert!(stops[23].is_focused(window));
+            assert_eq!(inner.offset().y, px(-760.));
+            assert_eq!(outer.offset().y, px(-300.));
+        });
     }
 }

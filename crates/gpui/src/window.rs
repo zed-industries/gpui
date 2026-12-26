@@ -1308,6 +1308,17 @@ pub struct Window {
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
+    /// Set by [`Self::focus_next`] / [`Self::focus_prev`]. Taken at the start of
+    /// the next [`Self::draw`] so that draw's prepaint can reveal the focused
+    /// element. A later tab during this draw queues a reveal for the following
+    /// frame.
+    pending_focus_reveal: bool,
+    /// True while drawing a frame that should autoscroll overflow containers
+    /// to the focused element.
+    focus_reveal: bool,
+    /// Set during prepaint when a scrolling `div` adjusts its offset to reveal
+    /// the focused element, causing `draw_roots` to re-prepaint once before paint.
+    focus_reveal_scrolled: bool,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -2483,6 +2494,9 @@ impl Window {
             element_opacity: 1.0,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
+            pending_focus_reveal: false,
+            focus_reveal: false,
+            focus_reveal_scrolled: false,
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -3933,6 +3947,7 @@ impl Window {
             || self.window_profiler.now(),
         );
         self.requested_autoscroll = None;
+        self.focus_reveal = mem::take(&mut self.pending_focus_reveal);
 
         // Restore the previously-used input handler back to its owning record so
         // reusing that record keeps the handler intact.
@@ -4251,15 +4266,38 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
-        let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
-        let prepaint_start = self.window_profiler.now();
-        self.layout_engine
-            .as_mut()
-            .unwrap()
-            .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+        let mut prepaint_start = request_layout_start;
+        let mut attempt = 0;
+        let mut root_element = loop {
+            self.focus_reveal_scrolled = false;
+            let result = self.transact(|window| {
+                let mut root_element = window.root.as_ref().unwrap().clone().into_any_element();
+                let root_layout_id = root_element.request_layout(window, cx);
+                #[cfg(feature = "profiler")]
+                {
+                    prepaint_start = window.window_profiler.now();
+                }
+                window
+                    .layout_engine
+                    .as_mut()
+                    .unwrap()
+                    .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
+                root_element.prepaint_as_root(Point::default(), root_size.into(), window, cx);
+                if window.focus_reveal_scrolled && attempt < 2 {
+                    Err(())
+                } else {
+                    Ok(root_element)
+                }
+            });
+            match result {
+                Ok(root_element) => break root_element,
+                Err(()) => {
+                    attempt += 1;
+                    self.requested_autoscroll = None;
+                }
+            }
+        };
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
@@ -4865,6 +4903,14 @@ impl Window {
     pub fn take_autoscroll(&mut self) -> Option<Bounds<Pixels>> {
         self.invalidator.debug_assert_prepaint();
         self.requested_autoscroll.take()
+    }
+
+    pub(crate) fn should_reveal_focused(&self) -> bool {
+        self.focus_reveal
+    }
+
+    pub(crate) fn mark_focus_reveal_scrolled(&mut self) {
+        self.focus_reveal_scrolled = true;
     }
 
     /// Asynchronously load an asset, if the asset hasn't finished loading this will return None.
