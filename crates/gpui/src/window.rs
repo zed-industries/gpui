@@ -1329,6 +1329,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    pub(crate) click_listener_runs: u64,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2500,6 +2501,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            click_listener_runs: 0,
             modifiers,
             capslock,
             scale_factor,
@@ -6848,6 +6850,13 @@ impl Window {
                 window.schedule_touch_momentum_tick();
             }
         });
+    }
+
+    /// How many click listeners (`on_click` or `on_aux_click`) have run in this
+    /// window, from the pointer or the keyboard. Read it before and after a
+    /// tap's dispatch to tell whether any element handled the tap.
+    pub fn click_listener_runs(&self) -> u64 {
+        self.click_listener_runs
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {

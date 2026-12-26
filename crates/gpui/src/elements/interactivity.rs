@@ -2845,6 +2845,7 @@ impl Interactivity {
                                     });
 
                                     for listener in &click_listeners {
+                                        window.click_listener_runs += 1;
                                         listener(&click_event, window, cx);
                                     }
                                 } else {
@@ -2893,6 +2894,7 @@ impl Interactivity {
                                 match btn {
                                     MouseButton::Left => {
                                         for listener in &click_listeners {
+                                            window.click_listener_runs += 1;
                                             listener(&mouse_click, window, cx);
                                         }
                                     }
@@ -2900,6 +2902,7 @@ impl Interactivity {
                                     | MouseButton::Middle
                                     | MouseButton::Navigate(_) => {
                                         for listener in &aux_click_listeners {
+                                            window.click_listener_runs += 1;
                                             listener(&mouse_click, window, cx);
                                         }
                                     }
@@ -6759,5 +6762,61 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct ClickCounterOwner;
+
+    impl Render for ClickCounterOwner {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("button")
+                    .w(px(50.))
+                    .h(px(50.))
+                    .on_click(|_, _, _| {}),
+            )
+        }
+    }
+
+    /// `Window::click_listener_runs` moves across a tap an element's click
+    /// listener handles, and stays put across one that lands on nothing.
+    #[gpui::test]
+    fn click_listener_runs_counts_only_taps_a_listener_handled(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| ClickCounterOwner);
+        let any_window: AnyWindowHandle = window.into();
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let mut tap = |x: f32| {
+            cx.update_window(any_window, |_, window, cx| {
+                let before = window.click_listener_runs();
+                let position = point(px(x), px(25.));
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.click_listener_runs() - before
+            })
+            .unwrap()
+        };
+        assert_eq!(tap(25.), 1, "a tap on the button runs its listener");
+        assert_eq!(tap(120.), 0, "a tap beside it runs none");
     }
 }
