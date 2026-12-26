@@ -341,4 +341,8 @@ impl TestWindow {
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
     }
+
+    pub(crate) fn set_pointer_elsewhere(&self, elsewhere: bool) {
+        self.0.lock().pointer_elsewhere = elsewhere;
+    }
 }

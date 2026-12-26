@@ -79,6 +79,7 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    pointer_elsewhere: bool,
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -216,6 +217,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            pointer_elsewhere: false,
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
     }
@@ -780,6 +782,10 @@ impl PlatformWindow for TestWindow {
 
     fn can_start_external_drag(&self) -> bool {
         true
+    }
+
+    fn is_pointer_elsewhere(&self) -> bool {
+        self.0.lock().pointer_elsewhere
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
