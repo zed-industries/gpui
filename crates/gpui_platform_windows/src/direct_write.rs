@@ -423,6 +423,43 @@ impl DirectWriteState {
         font_id
     }
 
+    /// Caches a face DirectWrite drew text with that isn't cached yet, such as a fallback font's.
+    ///
+    /// Keeps the face itself: looking its family, weight and style up again can find another face
+    /// with other glyphs. While it's alive, DirectWrite returns the same object for the same face.
+    fn cache_font_face(
+        &mut self,
+        components: &DirectWriteComponents,
+        font_face: &IDWriteFontFace3,
+        font_face_key: usize,
+        locale: &HSTRING,
+    ) -> Option<FontId> {
+        // SAFETY: `font_face` and the custom collection are live COM objects.
+        let (names, is_custom) = unsafe {
+            (
+                font_face.GetFamilyNames().log_err()?,
+                self.custom_font_collection
+                    .GetFontFromFontFace(font_face)
+                    .is_ok(),
+            )
+        };
+        let font_collection = if is_custom {
+            &self.custom_font_collection
+        } else {
+            &self.system_font_collection
+        };
+        let info = FontInfo {
+            font_family_h: HSTRING::from(get_name(names, locale).log_err()?),
+            font_face: font_face.clone(),
+            face_info: font_face_info(font_face),
+            features: Self::generate_font_features(&components.factory, &FontFeatures::default())
+                .log_err()?,
+            fallbacks: None,
+            font_collection: font_collection.clone(),
+        };
+        Some(self.cache_font_info(info, font_face_key))
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
@@ -1643,26 +1680,16 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             .get(&font_face_key)
             .copied()
             // in some circumstances, we might be getting served a FontFace that we did not create ourselves
-            // so create a new font from it and cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
-            .map_or_else(
-                || {
-                    let font = font_face_to_font(font_face, &self.locale)
-                        .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
-                    let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
-                        None => context
-                            .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
-                    context
-                        .text_system
-                        .font_info_cache
-                        .insert(font_face_key, font_id);
-                    windows::core::Result::Ok(font_id)
-                },
-                Ok,
-            )?;
+            // so cache it accordingly. The usual culprit here seems to be Segoe UI Symbol
+            .or_else(|| {
+                context.text_system.cache_font_face(
+                    context.components,
+                    font_face,
+                    font_face_key,
+                    &self.locale,
+                )
+            })
+            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
 
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
@@ -1925,21 +1952,8 @@ fn font_style_to_dwrite(style: FontStyle) -> DWRITE_FONT_STYLE {
     }
 }
 
-fn font_style_from_dwrite(value: DWRITE_FONT_STYLE) -> FontStyle {
-    match value {
-        DWRITE_FONT_STYLE_NORMAL => FontStyle::Normal,
-        DWRITE_FONT_STYLE_ITALIC => FontStyle::Italic,
-        DWRITE_FONT_STYLE_OBLIQUE => FontStyle::Oblique,
-        _ => unreachable!(),
-    }
-}
-
 fn font_weight_to_dwrite(weight: FontWeight) -> DWRITE_FONT_WEIGHT {
     DWRITE_FONT_WEIGHT(weight.0 as i32)
-}
-
-fn font_weight_from_dwrite(value: DWRITE_FONT_WEIGHT) -> FontWeight {
-    FontWeight(value.0 as f32)
 }
 
 fn get_font_names_from_collection(
@@ -2049,20 +2063,6 @@ fn get_typographic_names_from_collection(
                 Some(String::from_utf16_lossy(&name[..length]))
             }
         })
-    })
-}
-
-fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<Font> {
-    let localized_family_name = unsafe { font_face.GetFamilyNames().log_err() }?;
-    let family_name = get_name(localized_family_name, locale).log_err()?;
-    let weight = unsafe { font_face.GetWeight() };
-    let style = unsafe { font_face.GetStyle() };
-    Some(Font {
-        family: family_name.into(),
-        features: FontFeatures::default(),
-        weight: font_weight_from_dwrite(weight),
-        style: font_style_from_dwrite(style),
-        fallbacks: None,
     })
 }
 
@@ -2479,6 +2479,42 @@ mod tests {
             }
         }
         assert_eq!(compared, 2);
+        Ok(())
+    }
+
+    /// Bold is added after the font that falls back to its family, so DirectWrite still draws "y"
+    /// with an emboldened Regular. The two faces have different glyph ids for it.
+    #[test]
+    fn fallback_glyphs_belong_to_the_face_that_shaped_them() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+            )),
+        ])?;
+        let font_id = system.font_id(&Font {
+            family: "GpuiTestColor".into(),
+            weight: FontWeight::BOLD,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+            ..Default::default()
+        })?;
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+        ))])?;
+
+        let layout = || system.layout_line("y", px(16.), &[FontRun { len: 1, font_id }]);
+        let line = layout();
+        let run = &line.runs[0];
+        assert_ne!(run.font_id, font_id);
+        assert_eq!(
+            system.glyph_for_char(run.font_id, 'y'),
+            Some(run.glyphs[0].id)
+        );
+
+        let font_count = system.state.read().fonts.len();
+        assert_eq!(layout().runs[0].font_id, run.font_id);
+        assert_eq!(system.state.read().fonts.len(), font_count);
         Ok(())
     }
 
