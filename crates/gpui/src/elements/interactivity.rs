@@ -2372,6 +2372,9 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
+                    if let Some(element_state) = element_state {
+                        self.paint_active_group_handler(element_state, window, cx);
+                    }
                     return;
                 }
 
@@ -3102,6 +3105,57 @@ impl Interactivity {
                 }
             });
         }
+    }
+
+    fn paint_active_group_handler(
+        &self,
+        element_state: &mut InteractiveElementState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let group_hitbox = self
+            .group_active_style
+            .as_ref()
+            .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
+
+        let active_state = if group_hitbox.is_some() {
+            element_state
+                .clicked_state
+                .get_or_insert_with(Default::default)
+                .clone()
+        } else if let Some(active_state) = element_state.clicked_state.as_ref()
+            && active_state.borrow().is_clicked()
+        {
+            active_state.clone()
+        } else {
+            return;
+        };
+
+        // Bind both mouse down and mouse up handlers so a press and release
+        // before a redraw still clear clicked_state, and an element hidden
+        // mid-press does not stay stuck active after release.
+        if let Some(group_hitbox) = group_hitbox {
+            let down_state = active_state.clone();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Bubble
+                    && !window.default_prevented()
+                    && group_hitbox.is_hovered(window)
+                {
+                    *down_state.borrow_mut() = ElementClickedState {
+                        group: true,
+                        element: false,
+                    };
+                    window.refresh();
+                }
+            });
+        }
+
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+            if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
+                *active_state.borrow_mut() = ElementClickedState::default();
+                window.refresh();
+            }
+        });
     }
 
     fn paint_scroll_listener(
@@ -6839,5 +6893,440 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn hidden_group_active_descendant_becomes_visible_while_group_is_pressed(
+        cx: &mut TestAppContext,
+    ) {
+        struct View {
+            hidden_painted: Rc<Cell<bool>>,
+            hidden_paint_count: Rc<Cell<usize>>,
+            hidden_width: Rc<Cell<Pixels>>,
+            unrelated_painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.hidden_painted.set(false);
+                self.unrelated_painted.set(false);
+                let hidden_painted = self.hidden_painted.clone();
+                let hidden_paint_count = self.hidden_paint_count.clone();
+                let hidden_width = self.hidden_width.clone();
+                let unrelated_painted = self.unrelated_painted.clone();
+
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .id("card")
+                            .group("card")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(100.))
+                            .child(
+                                div()
+                                    .id("hidden-card-indicator")
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size(px(20.))
+                                    .invisible()
+                                    .active(|style| style.size(px(40.)))
+                                    .group_active("card", |style| style.visible())
+                                    .child(canvas(
+                                        move |bounds, _, _| hidden_width.set(bounds.size.width),
+                                        move |_, _, _, _| {
+                                            hidden_painted.set(true);
+                                            hidden_paint_count.set(hidden_paint_count.get() + 1);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("hidden-unrelated-group-indicator")
+                                    .absolute()
+                                    .top(px(30.))
+                                    .left_0()
+                                    .size(px(20.))
+                                    .invisible()
+                                    .group_active("other", |style| style.visible())
+                                    .child(canvas(
+                                        |_, _, _| {},
+                                        move |_, _, _, _| unrelated_painted.set(true),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("other-card")
+                            .group("other")
+                            .absolute()
+                            .top_0()
+                            .left(px(100.))
+                            .size(px(100.)),
+                    )
+            }
+        }
+
+        let hidden_painted = Rc::new(Cell::new(false));
+        let hidden_paint_count = Rc::new(Cell::new(0));
+        let hidden_width = Rc::new(Cell::new(px(0.)));
+        let unrelated_painted = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view({
+            let hidden_painted = hidden_painted.clone();
+            let hidden_paint_count = hidden_paint_count.clone();
+            let hidden_width = hidden_width.clone();
+            let unrelated_painted = unrelated_painted.clone();
+            move |_, _| View {
+                hidden_painted,
+                hidden_paint_count,
+                hidden_width,
+                unrelated_painted,
+            }
+        });
+
+        assert!(!hidden_painted.get());
+        assert_eq!(hidden_paint_count.get(), 0);
+        assert!(!unrelated_painted.get());
+
+        // Press inside the parent group, outside the 20x20 hidden child's bounds.
+        cx.simulate_mouse_down(
+            point(px(50.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(
+            hidden_painted.get(),
+            "hidden group_active descendant should paint while its group is pressed"
+        );
+        assert_eq!(hidden_paint_count.get(), 1);
+        assert_eq!(hidden_width.get(), px(20.));
+        assert!(!unrelated_painted.get());
+
+        cx.simulate_mouse_up(
+            point(px(50.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(
+            !hidden_painted.get(),
+            "hidden group_active descendant should become hidden again after release"
+        );
+        assert_eq!(hidden_paint_count.get(), 1);
+
+        // Press over the hidden child's own bounds: the group becomes active, but
+        // the hidden child's own .active() style must not fire while it was hidden.
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(hidden_painted.get());
+        assert_eq!(hidden_paint_count.get(), 2);
+        assert_eq!(
+            hidden_width.get(),
+            px(20.),
+            "hidden child's own active style should not activate while hidden"
+        );
+        // Release outside the group still clears group active state.
+        cx.simulate_mouse_up(
+            point(px(150.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(!hidden_painted.get());
+        assert_eq!(hidden_paint_count.get(), 2);
+
+        // Pressing an unrelated sibling group does not reveal the card's hidden child.
+        cx.simulate_mouse_down(
+            point(px(150.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!hidden_painted.get());
+        assert!(!unrelated_painted.get());
+        cx.simulate_mouse_up(
+            point(px(150.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+
+        // Press and release before a redraw must clear active state so the hidden
+        // descendant does not paint on the next frame.
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(50.), px(50.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(50.), px(50.)),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        assert!(
+            !hidden_painted.get(),
+            "press and release before redraw must not leave hidden descendant visible"
+        );
+        assert_eq!(hidden_paint_count.get(), 2);
+    }
+
+    #[gpui::test]
+    fn hidden_ordinary_elements_stay_non_interactive_and_visible_active_styles_work(
+        cx: &mut TestAppContext,
+    ) {
+        struct View {
+            hidden_painted: Rc<Cell<bool>>,
+            hidden_clicks: Rc<Cell<usize>>,
+            visible_width: Rc<Cell<Pixels>>,
+            visible_clicks: Rc<Cell<usize>>,
+            group_child_width: Rc<Cell<Pixels>>,
+            hide_on_active_painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.hidden_painted.set(false);
+                self.hide_on_active_painted.set(false);
+                let hidden_painted = self.hidden_painted.clone();
+                let hidden_clicks = self.hidden_clicks.clone();
+                let visible_width = self.visible_width.clone();
+                let visible_clicks = self.visible_clicks.clone();
+                let group_child_width = self.group_child_width.clone();
+                let hide_on_active_painted = self.hide_on_active_painted.clone();
+
+                div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .id("ordinary-hidden")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(50.))
+                            .invisible()
+                            .active(|style| style.visible())
+                            .on_click(move |_, _, _| hidden_clicks.set(hidden_clicks.get() + 1))
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, _, _| hidden_painted.set(true),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("visible-button")
+                            .absolute()
+                            .top_0()
+                            .left(px(50.))
+                            .size(px(50.))
+                            .active(|style| style.size(px(60.)))
+                            .on_click(move |_, _, _| visible_clicks.set(visible_clicks.get() + 1))
+                            .child(canvas(
+                                move |bounds, _, _| visible_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-group")
+                            .group("toggle")
+                            .absolute()
+                            .top_0()
+                            .left(px(120.))
+                            .size(px(100.))
+                            .child(
+                                div()
+                                    .id("visible-group-child")
+                                    .size(px(10.))
+                                    .group_active("toggle", |style| style.size(px(30.)))
+                                    .child(canvas(
+                                        move |bounds, _, _| {
+                                            group_child_width.set(bounds.size.width)
+                                        },
+                                        |_, _, _, _| {},
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("hide-on-group-active")
+                                    .size(px(10.))
+                                    .group_active("toggle", |style| style.invisible())
+                                    .child(canvas(
+                                        |_, _, _| {},
+                                        move |_, _, _, _| hide_on_active_painted.set(true),
+                                    )),
+                            ),
+                    )
+            }
+        }
+
+        let hidden_painted = Rc::new(Cell::new(false));
+        let hidden_clicks = Rc::new(Cell::new(0));
+        let visible_width = Rc::new(Cell::new(px(0.)));
+        let visible_clicks = Rc::new(Cell::new(0));
+        let group_child_width = Rc::new(Cell::new(px(0.)));
+        let hide_on_active_painted = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view({
+            let hidden_painted = hidden_painted.clone();
+            let hidden_clicks = hidden_clicks.clone();
+            let visible_width = visible_width.clone();
+            let visible_clicks = visible_clicks.clone();
+            let group_child_width = group_child_width.clone();
+            let hide_on_active_painted = hide_on_active_painted.clone();
+            move |_, _| View {
+                hidden_painted,
+                hidden_clicks,
+                visible_width,
+                visible_clicks,
+                group_child_width,
+                hide_on_active_painted,
+            }
+        });
+
+        assert!(!hidden_painted.get());
+        assert_eq!(visible_width.get(), px(50.));
+        assert_eq!(group_child_width.get(), px(10.));
+        assert!(hide_on_active_painted.get());
+
+        // Ordinary hidden element remains non-interactive and invisible.
+        cx.simulate_mouse_down(
+            point(px(25.), px(25.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!hidden_painted.get());
+        cx.simulate_mouse_up(
+            point(px(25.), px(25.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(!hidden_painted.get());
+        assert_eq!(hidden_clicks.get(), 0);
+
+        // Normal visible element active style and click still work.
+        cx.simulate_mouse_down(
+            point(px(75.), px(25.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(visible_width.get(), px(60.));
+        cx.simulate_mouse_up(
+            point(px(75.), px(25.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(visible_width.get(), px(50.));
+        assert_eq!(visible_clicks.get(), 1);
+
+        // Visible group_active descendants update on press and recover on release,
+        // including one that becomes hidden while the group is active.
+        cx.simulate_mouse_down(
+            point(px(170.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(group_child_width.get(), px(30.));
+        assert!(!hide_on_active_painted.get());
+
+        cx.simulate_mouse_up(
+            point(px(170.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(group_child_width.get(), px(10.));
+        assert!(
+            hide_on_active_painted.get(),
+            "descendant hidden by group_active should become visible again after release"
+        );
+    }
+
+    #[gpui::test]
+    fn cached_view_hidden_group_active_descendant_tracks_rebound_parent_group(
+        cx: &mut TestAppContext,
+    ) {
+        struct ChildView {
+            painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for ChildView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.painted.set(false);
+                let painted = self.painted.clone();
+                div()
+                    .id("cached-hidden-indicator")
+                    .size(px(20.))
+                    .invisible()
+                    .group_active("card", |style| style.visible())
+                    .child(canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true)))
+            }
+        }
+
+        struct ParentView {
+            child: Entity<ChildView>,
+        }
+
+        impl Render for ParentView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("card")
+                        .group("card")
+                        .size(px(100.))
+                        .child(self.child.clone()),
+                )
+            }
+        }
+
+        let painted = Rc::new(Cell::new(false));
+        let (parent, cx) = cx.add_window_view({
+            let painted = painted.clone();
+            move |_, cx| ParentView {
+                child: cx.new(|_| ChildView { painted }),
+            }
+        });
+
+        assert!(!painted.get());
+
+        // Re-render only the parent so its group hitbox changes while ChildView is reused.
+        cx.update(|_, cx| parent.update(cx, |_, cx| cx.notify()));
+        assert!(!painted.get());
+
+        cx.simulate_mouse_down(
+            point(px(60.), px(60.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(
+            painted.get(),
+            "hidden group_active descendant in a cached child view should paint while parent group is pressed"
+        );
+
+        cx.simulate_mouse_up(
+            point(px(60.), px(60.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(
+            !painted.get(),
+            "hidden group_active descendant in a cached child view should hide again after release"
+        );
     }
 }
