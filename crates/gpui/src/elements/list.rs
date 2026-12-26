@@ -1183,6 +1183,12 @@ impl StateInner {
         let at_bottom = reached_end
             && rendered_height + reveal_space - scroll_top.offset_in_item
                 <= available_height + px(1.);
+        // Resuming tail-following must produce the tail layout in this frame,
+        // not leave this layout up to 1px short and shift on the next frame.
+        let resume_tail_following = preserve_anchor
+            && !provisional
+            && at_bottom
+            && matches!(follow_state, FollowState::Tail { .. });
 
         // Prepare to start walking upward from the item at the scroll top.
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
@@ -1190,10 +1196,12 @@ impl StateInner {
         // If the rendered items do not fill the visible region, then adjust
         // the scroll top upward.
         let mut backfill = available_height - rendered_height;
-        if reveal_space > px(0.) {
+        if reveal_space > px(0.) && !resume_tail_following {
             backfill = backfill.max(reveal_space);
         }
+        let mut backfilled = false;
         if !provisional && backfill > -scroll_top.offset_in_item {
+            backfilled = true;
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
             while backfill > px(0.) {
@@ -1279,6 +1287,52 @@ impl StateInner {
         let measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
         if !preserve_anchor || (!provisional && at_bottom) {
             follow_state.start_following();
+
+            if preserve_anchor && follow_state.is_following() && !backfilled {
+                // Lay out from the tail in this frame, matching the layout
+                // following will produce from the end on the next frame. When
+                // the tail only moves down within the already laid-out items,
+                // drop any layouts that end up entirely above the viewport.
+                if available_height <= padding.top + padding.bottom {
+                    scroll_top = ListOffset {
+                        item_ix: self.items.summary().count,
+                        offset_in_item: px(0.),
+                    };
+                    item_layouts.clear();
+                    scroll_anchor = Some(ScrollAnchor {
+                        position: scroll_top,
+                        ..Default::default()
+                    });
+                } else {
+                    scroll_top.offset_in_item = rendered_height - available_height;
+                    let mut dropped_layouts = false;
+                    while let Some(layout) = item_layouts.front() {
+                        if scroll_top.offset_in_item < layout.size.height {
+                            break;
+                        }
+                        scroll_top.offset_in_item -= layout.size.height;
+                        scroll_top.item_ix = layout.index + 1;
+                        item_layouts.pop_front();
+                        dropped_layouts = true;
+                    }
+                    if dropped_layouts && rendered_focused_item {
+                        let mut cursor = self.items.cursor::<Count>(());
+                        rendered_focused_item = item_layouts.iter().any(|layout| {
+                            cursor.seek(&Count(layout.index), Bias::Right);
+                            cursor
+                                .item()
+                                .is_some_and(|item| item.contains_focused(window, cx))
+                        });
+                    }
+                    scroll_anchor = match self.alignment {
+                        ListAlignment::Top => Some(ScrollAnchor {
+                            position: scroll_top,
+                            ..Default::default()
+                        }),
+                        ListAlignment::Bottom => None,
+                    };
+                }
+            }
         }
         let items = replace_item_range(&self.items, measured_range, measured_items);
 
@@ -4365,6 +4419,318 @@ mod test {
         assert!(!state.is_following_tail());
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_lays_out_from_tail_in_same_frame(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let last_item_height = Rc::new(Cell::new(50.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let last_item_height = last_item_height.clone();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| {
+                    let height = if index == 9 {
+                        last_item_height.get()
+                    } else {
+                        50.
+                    };
+                    painted_item(index, height, &painted)
+                },
+                cx,
+            );
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+
+        // Scroll 40px up, then shrink the last row from 50px to 10.5px so the
+        // list's end sits 0.5px below the viewport, within the 1px tolerance
+        // that resumes tail-following.
+        state.scroll_by(px(-40.));
+        last_item_height.set(10.5);
+        state.remeasure_items(9..10);
+
+        let expected = [
+            (5, px(-10.5), px(39.5)),
+            (6, px(39.5), px(89.5)),
+            (7, px(89.5), px(139.5)),
+            (8, px(139.5), px(189.5)),
+            (9, px(189.5), px(200.)),
+        ];
+        for frame in 0..2 {
+            draw(cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                painted.borrow().as_slice(),
+                expected.as_slice(),
+                "frame {frame}"
+            );
+        }
+        assert_eq!(state.logical_scroll_top(), list_offset(5, 10.5));
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_snaps_across_item_boundary(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| painted_item(index, 50., &painted),
+                cx,
+            );
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+
+        // Anchor 0.2px before the end of item 5, so the content bottom is
+        // 0.2px below the viewport and resuming tail-following lands on item 6.
+        state.scroll_to(list_offset(5, 49.8));
+
+        let expected = [
+            (6, px(0.), px(50.)),
+            (7, px(50.), px(100.)),
+            (8, px(100.), px(150.)),
+            (9, px(150.), px(200.)),
+        ];
+        for frame in 0..2 {
+            draw(cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(6, 0.),
+                "frame {frame}"
+            );
+            assert_eq!(
+                painted.borrow().as_slice(),
+                expected.as_slice(),
+                "frame {frame}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_with_padding_filling_viewport(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(1, crate::ListAlignment::Bottom, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [50., 50.5], |_| 50., cx);
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        state.scroll_to(list_offset(0, 49.8));
+
+        for frame in 0..2 {
+            let painted = draw(cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(1, 0.),
+                "frame {frame}"
+            );
+            assert_eq!(
+                state.0.borrow().scroll_anchor.map(|anchor| anchor.position),
+                Some(list_offset(1, 0.)),
+                "frame {frame}"
+            );
+            assert!(painted.is_empty(), "frame {frame}");
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_ignores_pending_reveal_space(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let heights = [16., 16., 16., 16., 15., 20., 2.];
+        let state = ListState::new(heights.len(), crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |viewport_height, cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                viewport_height,
+                move |index| painted_item(index, heights[index], &painted),
+                cx,
+            );
+        };
+
+        // Measure rows 0..=4 at the top; row 5 has no height hint yet.
+        state.scroll_to(list_offset(0, 0.));
+        draw(70., cx);
+        assert_eq!(painted.borrow().len(), 5);
+
+        // Prepare a pending reveal of row 5, then resume tail-following.
+        state.set_follow_mode(FollowMode::Tail);
+        state.scroll_to(list_offset(0, 0.));
+        state.scroll_to_reveal_item(5);
+
+        let expected = [
+            (0, px(-1.), px(15.)),
+            (1, px(15.), px(31.)),
+            (2, px(31.), px(47.)),
+            (3, px(47.), px(63.)),
+            (4, px(63.), px(78.)),
+            (5, px(78.), px(98.)),
+            (6, px(98.), px(100.)),
+        ];
+        for frame in 0..2 {
+            draw(100., cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(0, 1.),
+                "frame {frame}"
+            );
+            assert_eq!(
+                painted.borrow().as_slice(),
+                expected.as_slice(),
+                "frame {frame}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_bottom_alignment_anchor(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(0.)).measure_all();
+        let last_item_height = Rc::new(Cell::new(50.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let last_item_height = last_item_height.clone();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| {
+                    let height = if index == 9 {
+                        last_item_height.get()
+                    } else {
+                        50.
+                    };
+                    painted_item(index, height, &painted)
+                },
+                cx,
+            );
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), list_offset(10, 0.));
+
+        state.pause_following_tail();
+        state.scroll_to(list_offset(5, 10.));
+        last_item_height.set(10.5);
+        state.remeasure_items(9..10);
+
+        let expected = [
+            (5, px(-10.5), px(39.5)),
+            (6, px(39.5), px(89.5)),
+            (7, px(89.5), px(139.5)),
+            (8, px(139.5), px(189.5)),
+            (9, px(189.5), px(200.)),
+        ];
+        for frame in 0..2 {
+            draw(cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(10, 0.),
+                "frame {frame}"
+            );
+            assert_eq!(
+                painted.borrow().as_slice(),
+                expected.as_slice(),
+                "frame {frame}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_normalizes_zero_height_leading_items(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(2, crate::ListAlignment::Top, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(
+                &state,
+                200.,
+                |index| {
+                    div()
+                        .h(px(if index == 0 { 0. } else { 200. }))
+                        .w_full()
+                        .into_any()
+                },
+                cx,
+            );
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 0.));
+
+        state.scroll_to(list_offset(0, 0.));
+        for frame in 0..2 {
+            draw(cx);
+            assert!(state.is_following_tail(), "frame {frame}");
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(1, 0.),
+                "frame {frame}"
+            );
+            assert_eq!(state.bounds_for_item(0), None, "frame {frame}");
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_keeps_focus_fallback_for_popped_item(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let focus_handle = cx.update(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            focus_handle
+        });
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        state.splice_focusable(
+            0..10,
+            (0..10).map(|index| (index == 5).then(|| focus_handle.clone())),
+        );
+        let rendered = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            rendered.borrow_mut().clear();
+            let rendered = rendered.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| {
+                    rendered.borrow_mut().push(index);
+                    div().h(px(50.)).w_full().into_any()
+                },
+                cx,
+            );
+        };
+
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        state.scroll_to(list_offset(5, 49.8));
+
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(6, 0.));
+        assert_eq!(
+            rendered.borrow().as_slice(),
+            &[5, 6, 7, 8, 9, 5],
+            "the focused item popped above the viewport must still be rendered for the off-screen focus fallback"
+        );
     }
 
     fn draw_painted_list(
