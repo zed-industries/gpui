@@ -453,7 +453,7 @@ impl ListState {
         let new_items = {
             let mut cursor = state.items.cursor::<Count>(());
             let mut new_items = cursor.slice(&Count(range.start), Bias::Right);
-            let invalidated = cursor.slice(&Count(range.end), Bias::Right);
+            let invalidated = cursor.slice(&Count(range.end.max(range.start)), Bias::Right);
             new_items.extend(
                 invalidated.iter().map(|item| ListItem::Unmeasured {
                     size_hint: item.size_hint(),
@@ -508,6 +508,7 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        let old_range = old_range.start..old_range.end.max(old_range.start);
 
         let mut spliced_count = 0;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
@@ -567,7 +568,7 @@ impl ListState {
 
         let start_pixel_offset = cursor.start().height + current_offset.offset_in_item;
         let new_pixel_offset = (start_pixel_offset + distance).max(px(0.));
-        if new_pixel_offset > start_pixel_offset {
+        if new_pixel_offset >= cursor.start().height {
             cursor.seek_forward(&Height(new_pixel_offset), Bias::Right);
         } else {
             cursor.seek(&Height(new_pixel_offset), Bias::Right);
@@ -869,7 +870,7 @@ fn replace_item_range(
 ) -> SumTree<ListItem> {
     let mut cursor = items.cursor::<Count>(());
     let mut result = cursor.slice(&Count(range.start), Bias::Right);
-    cursor.seek_forward(&Count(range.end), Bias::Right);
+    cursor.seek_forward(&Count(range.end.max(range.start)), Bias::Right);
     result.extend(replacements, ());
     result.append(cursor.suffix(), ());
     result
@@ -998,6 +999,7 @@ impl StateInner {
             scroll_top.item_ix = item_count;
             scroll_top.offset_in_item = px(0.);
         } else {
+            scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
             self.follow_state.stop_following();
         }
         self.set_scroll_anchor(Some(scroll_top));
@@ -4365,6 +4367,35 @@ mod test {
         assert!(!state.is_following_tail());
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    #[gpui::test]
+    fn test_inverted_ranges_are_treated_as_empty(_cx: &mut TestAppContext) {
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        state.scroll_to(list_offset(6, 0.));
+
+        state.remeasure_items(5..2);
+        assert_eq!(state.item_count(), 10);
+        assert_eq!(state.logical_scroll_top(), list_offset(6, 0.));
+
+        state.splice(5..2, 1);
+        assert_eq!(state.item_count(), 11);
+        assert_eq!(state.logical_scroll_top(), list_offset(7, 0.));
+    }
+
+    #[gpui::test]
+    fn test_negative_scroll_offset_is_clamped(_cx: &mut TestAppContext) {
+        let state =
+            ListState::new(3, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(100.));
+
+        state.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(-50.),
+        });
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 0.));
+
+        state.scroll_by(px(10.));
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 10.));
     }
 
     fn draw_painted_list(

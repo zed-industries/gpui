@@ -1,0 +1,1 @@
+gpui: `ListState` no longer panics with `cannot seek backward` when `remeasure_items` or `splice` gets a range whose end is before its start, or when `scroll_to` gets a negative `offset_in_item` and the list is scrolled afterward. Inverted ranges are treated as empty (an inverted `splice` inserts at its start) and negative offsets are clamped to the item's start.
