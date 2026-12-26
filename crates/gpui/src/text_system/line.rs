@@ -443,7 +443,7 @@ pub struct WrappedLine {
 }
 
 impl WrappedLine {
-    fn placement(
+    pub(crate) fn placement(
         &self,
         origin: Point<Pixels>,
         line_height: Pixels,
@@ -454,7 +454,9 @@ impl WrappedLine {
             .map(|b| b.size.width)
             .or(self.wrap_width)
             .unwrap_or(self.unwrapped_layout.width);
-        self.placed(line_height, align, width).at(origin)
+        self.placed(line_height, align, width)
+            .with_text(&self.text)
+            .at(origin)
     }
 
     /// The length of the underlying, unwrapped layout, in utf-8 bytes.
@@ -1308,6 +1310,72 @@ mod tests {
             .unwrap();
             assert_eq!(segments, [(0..2, px(14.), px(10.))]);
             assert_eq!(window.flatten_painted_scene().quads.len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_wrapped_text_alignment_ignores_trailing_spaces() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        test_underline_handler_at_scales(&mut cx, |window, cx| {
+            let text = "ab  cd  ef";
+            let wrap_width = px(48.);
+            let lines = window
+                .text_system()
+                .shape_text(
+                    text.into(),
+                    px(20.),
+                    &[TextRun {
+                        len: text.len(),
+                        font: font("Lilex"),
+                        color: black(),
+                        background_color: Some(crate::blue()),
+                        ..TextRun::default()
+                    }],
+                    Some(wrap_width),
+                    None,
+                )
+                .unwrap();
+            let line = &lines[0];
+            assert_eq!(line.wrap_boundaries().len(), 2);
+
+            let origin = point(px(8.), px(8.));
+            let line_height = px(24.);
+            for (align, offset) in [
+                (TextAlign::Left, px(0.)),
+                (TextAlign::Center, px(12.)),
+                (TextAlign::Right, px(24.)),
+            ] {
+                window.next_frame.scene.clear();
+                line.paint_background(origin, line_height, align, None, window, cx)
+                    .unwrap();
+                line.paint(origin, line_height, align, None, window, cx)
+                    .unwrap();
+
+                let scene = &window.next_frame.scene;
+                let scale = window.scale_factor();
+                let aligned_origin = point(origin.x + offset, origin.y);
+                let aligned_x = aligned_origin.x.scale(scale);
+                let placement = line.placement(origin, line_height, align, None);
+                assert_eq!(placement.index_for_position(aligned_origin), Ok(0));
+                assert_eq!(
+                    placement.position_for_index(0, crate::WrapAffinity::Downstream),
+                    Some(aligned_origin)
+                );
+                assert_eq!(scene.quads.len(), 3);
+                for (row, (glyph_index, width)) in
+                    [(0, 48.), (4, 48.), (8, 24.)].into_iter().enumerate()
+                {
+                    let glyph = &scene.monochrome_sprites[glyph_index];
+                    // CountingTextSystem's glyph raster starts one device pixel past the pen.
+                    assert_eq!(glyph.bounds.origin.x, aligned_x + crate::ScaledPixels(1.));
+                    assert_eq!(scene.quads[row].bounds.origin.x, aligned_x);
+                    assert_eq!(scene.quads[row].bounds.size.width, px(width).scale(scale));
+                }
+            }
         });
     }
 
