@@ -10,11 +10,12 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
-    ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
-    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
-    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ActivityGuard, AnyWindowHandle, BgraImage, ClipboardEntry, ClipboardImagePreferences,
+    ClipboardItem, ClipboardKind, ClipboardReadError, ClipboardString, CursorId, CursorImage,
+    CursorStyle, CustomCursors, ForegroundExecutor, GestureTuning, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    ScrollPhysics, SharedString, Task, WindowAppearance, WindowKind, WindowParams,
+    popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -42,7 +43,8 @@ pub struct WebPlatform {
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<SharedString>>,
+    custom_cursors: RefCell<CustomCursors<SharedString>>,
     gestures: Rc<WebGestures>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
@@ -178,7 +180,7 @@ impl WebPlatform {
             Rc::new(WebDisplay::new(browser_window.clone()));
 
         let cursor_visible = Rc::new(Cell::new(true));
-        let last_cursor_css = Rc::new(Cell::new("default"));
+        let last_cursor_css = Rc::<RefCell<SharedString>>::default();
         let cursor_restore_listeners = cursor_restore_listeners(
             &browser_window,
             cursor_visible.clone(),
@@ -202,6 +204,7 @@ impl WebPlatform {
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
             last_cursor_css,
+            custom_cursors: RefCell::default(),
             gestures,
             clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
@@ -535,7 +538,7 @@ impl Platform for WebPlatform {
 
     fn set_cursor_style(&self, style: CursorStyle) {
         let css_cursor = match style {
-            CursorStyle::Arrow => "default",
+            CursorStyle::Arrow | CursorStyle::Custom(_) => "default",
             CursorStyle::IBeam => "text",
             CursorStyle::Crosshair => "crosshair",
             CursorStyle::ClosedHand => "grabbing",
@@ -558,10 +561,35 @@ impl Platform for WebPlatform {
             CursorStyle::ContextualMenu => "context-menu",
         };
 
-        self.last_cursor_css.set(css_cursor);
-        if self.cursor_visible.get() {
-            set_body_cursor(&self.browser_window, css_cursor);
+        let mut css_cursor = SharedString::new_static(css_cursor);
+        if let CursorStyle::Custom(id) = style {
+            let scale_factor = self.browser_window.device_pixel_ratio() as f32;
+            if let Some(image) =
+                self.custom_cursors
+                    .borrow_mut()
+                    .get_or_create(id, scale_factor, |image| {
+                        image_cursor_css(&self.browser_window, image, scale_factor)
+                    })
+            {
+                css_cursor = image.clone();
+            }
         }
+
+        if css_cursor == *self.last_cursor_css.borrow() {
+            return;
+        }
+        if self.cursor_visible.get() {
+            set_body_cursor(&self.browser_window, &css_cursor);
+        }
+        *self.last_cursor_css.borrow_mut() = css_cursor;
+    }
+
+    fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.custom_cursors.borrow_mut().insert(id, image);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        drop(self.custom_cursors.borrow_mut().remove(id));
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -773,7 +801,7 @@ fn log_clipboard_entry_error(type_key: &str, error: &JsValue) {
 fn cursor_restore_listeners(
     browser_window: &web_sys::Window,
     cursor_visible: Rc<Cell<bool>>,
-    last_cursor_css: Rc<Cell<&'static str>>,
+    last_cursor_css: Rc<RefCell<SharedString>>,
 ) -> Vec<EventListenerHandle> {
     let mut handles = Vec::new();
     let Some(document) = browser_window.document() else {
@@ -789,7 +817,7 @@ fn cursor_restore_listeners(
             event_name,
             move |_event: JsValue| {
                 if !cursor_visible.replace(true) {
-                    set_body_cursor(&browser_window, last_cursor_css.get());
+                    set_body_cursor(&browser_window, &last_cursor_css.borrow());
                 }
             },
         ));
@@ -820,6 +848,43 @@ fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &a
         "Failed to initialize browser graphics: {error}"
     )));
     body.append_child(&message).ok();
+}
+
+fn image_cursor_css(
+    browser_window: &web_sys::Window,
+    image: &CursorImage,
+    scale_factor: f32,
+) -> Result<SharedString> {
+    let bitmap = image.rasterize(scale_factor)?;
+    let data_url = png_data_url(browser_window, &bitmap.image)
+        .map_err(|error| anyhow::anyhow!(js_error_message(&error)))?;
+    let (x, y) = (image.hotspot.x.as_f32(), image.hotspot.y.as_f32());
+    Ok(format!("image-set(url({data_url}) {scale_factor}x) {x} {y}, default").into())
+}
+
+fn png_data_url(browser_window: &web_sys::Window, image: &BgraImage) -> Result<String, JsValue> {
+    let (width, height) = (image.size().width.into(), image.size().height.into());
+    let rgba: Vec<u8> = image
+        .pixels()
+        .iter()
+        .flat_map(|&[b, g, r, a]| [r, g, b, a])
+        .collect();
+    // `ImageData` rejects views of shared memory, so copy the pixels out of it.
+    let rgba = js_sys::Uint8ClampedArray::from(rgba.as_slice());
+    let image_data = web_sys::ImageData::new_with_js_u8_clamped_array_and_sh(&rgba, width, height)?;
+    let canvas = browser_window
+        .document()
+        .ok_or("the window has no document")?
+        .create_element("canvas")?
+        .dyn_into::<web_sys::HtmlCanvasElement>()?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    canvas
+        .get_context("2d")?
+        .ok_or("the canvas has no 2D context")?
+        .dyn_into::<web_sys::CanvasRenderingContext2d>()?
+        .put_image_data(&image_data, 0., 0.)?;
+    canvas.to_data_url()
 }
 
 fn set_body_cursor(browser_window: &web_sys::Window, css_cursor: &str) {

@@ -518,13 +518,14 @@ impl WindowsWindowInner {
         })
     }
 
-    pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
-        // SAFETY: The window and the shared system cursor belong to the live UI thread.
+    pub(crate) fn apply_cursor(&self, platform: &WindowsPlatformInner) -> bool {
+        // SAFETY: The window belongs to the live UI thread. The cursor is shared by the
+        // system or outlives its use, since dropping an `ImageCursor` replaces it first.
         unsafe {
             if self.state.resizing_cursor.get() || !IsWindowEnabled(self.hwnd).as_bool() {
                 return false;
             }
-            SetCursor(cursor);
+            SetCursor(platform.cursor_handle(self.state.scale_factor.get()));
         }
         true
     }
@@ -3775,6 +3776,106 @@ mod tests {
             (displayed, hand)
         })?;
         assert_eq!(displayed, hand);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_cursors_show_until_they_are_removed() -> anyhow::Result<()> {
+        use crate::util::load_cursor;
+        use gpui::{CursorImage, CursorStyle, Platform, point, px};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::{BITMAP, GetObjectW, HBITMAP},
+            UI::WindowsAndMessaging::{
+                GetCursor, GetIconInfo, HCURSOR, HICON, HTCLIENT, ICONINFO, SendMessageW,
+                SetCursor, WM_SETCURSOR,
+            },
+        };
+        use windows::core::Owned;
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (scale_factor, shown, info, refreshed, before_refresh, removed) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#;
+                let id = cx
+                    .update(|_, cx| {
+                        let image = cx.svg_renderer().render_single_frame(svg, 1.)?;
+                        let hotspot = point(px(8.), px(4.));
+                        cx.register_cursor(CursorImage { image, hotspot })
+                    })
+                    .unwrap()
+                    .unwrap();
+                let set_cursor = || {
+                    // SAFETY: The message targets the live test window and carries scalars.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SETCURSOR,
+                            Some(WPARAM(hwnd.0 as usize)),
+                            Some(LPARAM(HTCLIENT as isize)),
+                        );
+                        GetCursor()
+                    }
+                };
+                let target = platform.window_for_test(hwnd).unwrap();
+                // SAFETY: `SetCursor` accepts no cursor, and the replaced one is restored below.
+                let previous = unsafe { SetCursor(None) };
+                platform.set_cursor_style(CursorStyle::Custom(id));
+                let refreshed = dispatch_cursor_refresh(target.resources.platform_window_handle);
+                let shown = set_cursor();
+
+                let mut info = ICONINFO::default();
+                let mut bitmap = BITMAP::default();
+                // SAFETY: Both outputs are live. `GetIconInfo` returns bitmaps that the caller
+                // owns, and a cursor is a kind of icon.
+                unsafe {
+                    GetIconInfo(HICON(shown.0), &mut info).unwrap();
+                    let _bitmaps: [Owned<HBITMAP>; 2] =
+                        [Owned::new(info.hbmColor), Owned::new(info.hbmMask)];
+                    GetObjectW(
+                        info.hbmColor.into(),
+                        size_of::<BITMAP>() as i32,
+                        Some((&raw mut bitmap).cast()),
+                    );
+                }
+
+                platform.remove_cursor(id);
+                // SAFETY: Reads the calling thread's cursor.
+                let before_refresh = unsafe { GetCursor() };
+                dispatch_cursor_refresh(target.resources.platform_window_handle);
+                // SAFETY: As above.
+                let removed = [unsafe { GetCursor() }, set_cursor()];
+                // SAFETY: The cursor was showing before the test.
+                unsafe { SetCursor((!previous.is_invalid()).then_some(previous)) };
+                let info = [
+                    bitmap.bmWidth,
+                    bitmap.bmHeight,
+                    info.xHotspot as i32,
+                    info.yHotspot as i32,
+                ];
+                (
+                    target.state.scale_factor.get(),
+                    shown,
+                    info,
+                    refreshed,
+                    before_refresh,
+                    removed,
+                )
+            },
+        )?;
+
+        let arrow: HCURSOR = load_cursor(CursorStyle::Arrow)?;
+        assert_ne!(shown, arrow);
+        assert_eq!(
+            info,
+            [20., 10., 8., 4.].map(|length| (length * scale_factor) as i32)
+        );
+        assert!(refreshed);
+        assert_eq!(before_refresh, shown);
+        assert_eq!(removed, [arrow; 2]);
         Ok(())
     }
 

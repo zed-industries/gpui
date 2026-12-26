@@ -1,4 +1,5 @@
 mod app_menu;
+mod custom_cursor;
 mod deprecated;
 mod keyboard;
 mod keystroke;
@@ -66,6 +67,7 @@ mod test;
 mod visual_test;
 
 pub use app_menu::*;
+pub use custom_cursor::{CursorBitmap, CursorId, CursorImage, CustomCursors};
 pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
@@ -629,7 +631,17 @@ pub trait Platform: 'static {
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
+    /// Shows `style`. A [`CursorStyle::Custom`] that isn't registered, or that the
+    /// platform can't show, falls back to [`CursorStyle::Arrow`].
     fn set_cursor_style(&self, style: CursorStyle);
+
+    /// Makes `image` available as [`CursorStyle::Custom`]. The image is not empty and
+    /// contains its hotspot.
+    fn register_cursor(&self, id: CursorId, image: CursorImage);
+
+    /// Releases a cursor other than the one last shown. Windows that still use it show
+    /// the arrow.
+    fn remove_cursor(&self, id: CursorId);
 
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
@@ -3488,6 +3500,7 @@ impl From<&str> for PromptButton {
 #[derive(
     Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, EnumIter,
 )]
+#[serde(remote = "Self")]
 pub enum CursorStyle {
     /// The default cursor
     #[default]
@@ -3572,6 +3585,29 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// An image registered with [`App::register_cursor`].
+    ///
+    /// The ID is only valid while the app runs, so this serializes as [`Self::Arrow`].
+    #[serde(skip)]
+    #[strum(disabled)]
+    Custom(CursorId),
+}
+
+impl Serialize for CursorStyle {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let style = match self {
+            Self::Custom(_) => &Self::Arrow,
+            style => style,
+        };
+        Self::serialize(style, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CursorStyle {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
 }
 
 /// A clipboard provided by the operating system.

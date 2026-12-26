@@ -72,14 +72,15 @@ use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    ClipboardKind, ClipboardReadError, CursorId, CursorImage, CursorStyle, DispatchPhase,
+    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, FocusHandle, FocusId,
+    ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId, Menu,
+    MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
+    PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
+    SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
+    TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance,
+    WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -1024,6 +1025,9 @@ pub struct App {
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) cursor_hide_mode: CursorHideMode,
+    cursor_style: CursorStyle,
+    /// A removed cursor that is still showing, released once another replaces it.
+    removed_cursor: Option<CursorId>,
     reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1149,6 +1153,8 @@ impl App {
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode,
                 cursor_hide_mode: CursorHideMode::default(),
+                cursor_style: CursorStyle::default(),
+                removed_cursor: None,
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
@@ -1427,6 +1433,52 @@ impl App {
     /// See [`App::set_cursor_hide_mode`].
     pub fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
+    }
+
+    /// Registers an image to use as a mouse cursor, as [`CursorStyle::Custom`].
+    /// It stays registered until [`Self::remove_cursor`].
+    ///
+    /// ```no_run
+    /// # use gpui::{App, CursorImage, CursorStyle, Result, point, px};
+    /// # fn register(svg: &[u8], cx: &mut App) -> Result<()> {
+    /// let brush = cx.register_cursor(CursorImage {
+    ///     image: cx.svg_renderer().render_single_frame(svg, 1.0)?,
+    ///     hotspot: point(px(12.), px(12.)),
+    /// })?;
+    /// let style = CursorStyle::Custom(brush);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the image is empty or the hotspot is outside it.
+    pub fn register_cursor(&mut self, image: CursorImage) -> Result<CursorId> {
+        image.validate()?;
+        let id = CursorId::next();
+        self.platform.register_cursor(id, image);
+        Ok(id)
+    }
+
+    /// Releases a cursor registered with [`Self::register_cursor`]. If it is showing, it
+    /// stays until the cursor next changes, so you can remove a cursor as soon as you
+    /// replace it. After that, elements that still use it show
+    /// [`CursorStyle::Arrow`].
+    pub fn remove_cursor(&mut self, id: CursorId) {
+        if self.cursor_style == CursorStyle::Custom(id) {
+            self.removed_cursor = Some(id);
+        } else {
+            self.platform.remove_cursor(id);
+        }
+    }
+
+    pub(crate) fn show_cursor(&mut self, style: CursorStyle) {
+        self.platform.set_cursor_style(style);
+        if std::mem::replace(&mut self.cursor_style, style) != style
+            && let Some(id) = self.removed_cursor.take()
+        {
+            self.platform.remove_cursor(id);
+        }
     }
 
     /// Returns whether non-essential animations (e.g. loading spinners) should

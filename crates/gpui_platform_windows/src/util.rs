@@ -8,14 +8,14 @@ use windows::{
     },
     Win32::{
         Foundation::*,
-        Graphics::Dwm::*,
+        Graphics::{Dwm::*, Gdi::CreateBitmap},
         System::{
             Com::{COINIT, CoInitializeEx, CoUninitialize},
             SystemInformation::OSVERSIONINFOW,
         },
         UI::WindowsAndMessaging::*,
     },
-    core::BOOL,
+    core::{BOOL, Owned},
 };
 
 use gpui::*;
@@ -98,7 +98,8 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         | CursorStyle::ClosedHand
         | CursorStyle::OpenHand
         | CursorStyle::DragCopy
-        | CursorStyle::ContextualMenu => IDC_ARROW,
+        | CursorStyle::ContextualMenu
+        | CursorStyle::Custom(_) => IDC_ARROW,
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => IDC_IBEAM,
         CursorStyle::Crosshair => IDC_CROSS,
         CursorStyle::PointingHand | CursorStyle::DragLink => IDC_HAND,
@@ -116,6 +117,69 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
     };
     // SAFETY: All names are predefined system cursors. Windows owns the shared handle.
     unsafe { LoadCursorW(None, name) }
+}
+
+pub(crate) struct ImageCursor(HCURSOR);
+
+impl ImageCursor {
+    pub(crate) fn new(image: &CursorImage, scale_factor: f32) -> anyhow::Result<Self> {
+        let CursorBitmap { image, hotspot } = image.rasterize(scale_factor)?;
+        let (width, height) = (image.size().width.0, image.size().height.0);
+        // Windows only uses the mask when every pixel is transparent. Rows are 16-bit aligned.
+        let mask = vec![0xff_u8; (width as usize).div_ceil(16) * 2 * height as usize];
+        // SAFETY: Both buffers hold as many rows of the given format as `CreateBitmap`
+        // reads, and it copies them.
+        let (color, mask) = unsafe {
+            (
+                Owned::new(CreateBitmap(
+                    width,
+                    height,
+                    1,
+                    32,
+                    Some(image.as_bytes().as_ptr().cast()),
+                )),
+                Owned::new(CreateBitmap(
+                    width,
+                    height,
+                    1,
+                    1,
+                    Some(mask.as_ptr().cast()),
+                )),
+            )
+        };
+        anyhow::ensure!(
+            !color.is_invalid() && !mask.is_invalid(),
+            "failed to create a {width}x{height} cursor bitmap"
+        );
+        // SAFETY: Both bitmaps outlive the call, which copies them.
+        let icon = unsafe {
+            CreateIconIndirect(&ICONINFO {
+                fIcon: false.into(),
+                xHotspot: hotspot.x.into(),
+                yHotspot: hotspot.y.into(),
+                hbmMask: *mask,
+                hbmColor: *color,
+            })
+        }?;
+        Ok(Self(HCURSOR(icon.0)))
+    }
+
+    pub(crate) fn handle(&self) -> HCURSOR {
+        self.0
+    }
+}
+
+impl Drop for ImageCursor {
+    fn drop(&mut self) {
+        // SAFETY: The handle belongs to this value, and Windows must not be showing it
+        // when it is destroyed.
+        unsafe {
+            if GetCursor() == self.0 {
+                SetCursor(load_cursor(CursorStyle::Arrow).log_err());
+            }
+            DestroyCursor(self.0).log_err();
+        }
+    }
 }
 
 /// Configures dark mode for the built-in title bar.
@@ -216,5 +280,50 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         // SAFETY: `new` initialized COM on this thread.
         unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageCursor;
+    use gpui::{CursorImage, ImageFrame, Point, RenderImage};
+    use std::{sync::Arc, time::Duration};
+    use windows::{
+        Win32::{
+            Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject},
+            UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON},
+        },
+        core::Owned,
+    };
+
+    #[test]
+    fn image_cursors_blend_straight_alpha() {
+        let pixels = [100, 100, 100, 128].repeat(4);
+        let frame = ImageFrame::from_bgra(2, 2, pixels, Duration::ZERO).unwrap();
+        let cursor = ImageCursor::new(
+            &CursorImage {
+                image: Arc::new(RenderImage::from_frames([frame])),
+                hotspot: Point::default(),
+            },
+            1.,
+        )
+        .unwrap();
+
+        // SAFETY: The device context is only used here, and the bitmap is deselected before
+        // it is deleted. The cursor outlives the drawing.
+        let blended = unsafe {
+            let context = CreateCompatibleDC(None);
+            let target = Owned::new(CreateBitmap(2, 2, 1, 32, Some([0_u32; 4].as_ptr().cast())));
+            let previous = SelectObject(context, (*target).into());
+            let icon = HICON(cursor.handle().0);
+            DrawIconEx(context, 0, 0, icon, 2, 2, 0, None, DI_NORMAL).unwrap();
+            let blended = GetPixel(context, 0, 0);
+            SelectObject(context, previous);
+            DeleteDC(context).unwrap();
+            blended
+        };
+        for channel in blended.0.to_le_bytes()[..3].iter() {
+            assert!((49..=51).contains(channel), "{blended:?}");
+        }
     }
 }

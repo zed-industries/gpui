@@ -1,9 +1,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
-    GraphicalEnvironment, HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow,
-    WindowAppearance, WindowParams, WindowingModes,
+    AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorId,
+    CursorImage, CursorStyle, GraphicalEnvironment, HeadlessWindows, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformWindow, WindowAppearance, WindowParams, WindowingModes,
 };
 
 use super::LinuxKeyboardLayout;
@@ -159,6 +159,14 @@ impl DisplayConnection {
 
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
         dispatch!(self, connection => connection.set_cursor_style(style), headless => ())
+    }
+
+    pub(crate) fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        dispatch!(self, connection => connection.register_cursor(id, image), headless => ())
+    }
+
+    pub(crate) fn remove_cursor(&self, id: CursorId) {
+        dispatch!(self, connection => connection.remove_cursor(id), headless => ())
     }
 
     pub(crate) fn hide_cursor_until_mouse_moves(&self) {

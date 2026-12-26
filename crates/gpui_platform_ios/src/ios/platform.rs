@@ -17,10 +17,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
-    WindowParams,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorId, CursorImage,
+    CursorStyle, ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -380,6 +380,10 @@ impl Platform for IosPlatform {
     fn set_cursor_style(&self, _style: CursorStyle) {
         // iOS doesn't have visible cursors (except for Apple Pencil hover on iPad)
     }
+
+    fn register_cursor(&self, _id: CursorId, _image: CursorImage) {}
+
+    fn remove_cursor(&self, _id: CursorId) {}
 
     fn hide_cursor_until_mouse_moves(&self) {}
 

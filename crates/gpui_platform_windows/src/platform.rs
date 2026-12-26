@@ -50,7 +50,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{ImageCursor, get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -111,6 +111,9 @@ struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     jump_list: RefCell<JumpList>,
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
+    custom_cursors: RefCell<CustomCursors<ImageCursor>>,
+    /// Kept until the next refresh, since Windows may still be showing one.
+    removed_cursors: RefCell<Vec<ImageCursor>>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
     vsync: RefCell<Option<Arc<VsyncWorker>>>,
@@ -138,6 +141,8 @@ impl WindowsPlatformState {
             callbacks,
             jump_list: RefCell::default(),
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
+            custom_cursors: RefCell::default(),
+            removed_cursors: RefCell::default(),
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
             vsync: RefCell::new(None),
@@ -991,17 +996,30 @@ impl Platform for WindowsPlatform {
 
     fn set_cursor_style(&self, style: CursorStyle) {
         let state = &self.inner.state;
-        let (previous_style, previous_handle) = state.current_cursor.get();
-        if style == previous_style {
+        if style == state.current_cursor.get().0 {
             return;
         }
         let Some(handle) = load_cursor(style).log_err() else {
             return;
         };
         state.current_cursor.set((style, handle));
-        if handle == previous_handle || !state.cursor_visible.get() {
-            return;
+        if state.cursor_visible.get() {
+            self.request_cursor_refresh();
         }
+    }
+
+    fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.inner
+            .state
+            .custom_cursors
+            .borrow_mut()
+            .insert(id, image);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        let state = &self.inner.state;
+        let removed = state.custom_cursors.borrow_mut().remove(id);
+        state.removed_cursors.borrow_mut().extend(removed);
         self.request_cursor_refresh();
     }
 
@@ -1194,9 +1212,23 @@ impl WindowsPlatformInner {
         }))
     }
 
-    pub(crate) fn cursor_handle(&self) -> Option<HCURSOR> {
-        let (_, handle) = self.state.current_cursor.get();
-        self.state.cursor_visible.get().then_some(handle)
+    pub(crate) fn cursor_handle(&self, scale_factor: f32) -> Option<HCURSOR> {
+        if !self.state.cursor_visible.get() {
+            return None;
+        }
+        let (style, handle) = self.state.current_cursor.get();
+        if let CursorStyle::Custom(id) = style
+            && let Some(cursor) =
+                self.state
+                    .custom_cursors
+                    .borrow_mut()
+                    .get_or_create(id, scale_factor, |image| {
+                        ImageCursor::new(image, scale_factor)
+                    })
+        {
+            return Some(cursor.handle());
+        }
+        Some(handle)
     }
 
     /// Returns whether the cursor was hidden before this call.
@@ -1225,7 +1257,7 @@ impl WindowsPlatformInner {
         if capture.is_invalid() && !window.is_hovered() {
             return;
         }
-        window.apply_cursor(self.cursor_handle());
+        window.apply_cursor(self);
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {
@@ -1293,6 +1325,7 @@ impl WindowsPlatformInner {
             }
             WM_GPUI_REFRESH_CURSOR => {
                 self.refresh_cursor();
+                self.state.removed_cursors.take();
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {

@@ -280,6 +280,11 @@ impl TestPlatform {
 #[cfg(test)]
 impl TestPlatform {
     pub(crate) fn cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
+        match *self.active_cursor.lock() {
+            CursorStyle::Custom(id) if !self.registered_cursors.borrow().contains(&id) => {
+                CursorStyle::Arrow
+            }
+            style => style,
+        }
     }
 }

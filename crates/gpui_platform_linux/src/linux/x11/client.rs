@@ -27,11 +27,12 @@ use x11rb::{
     cursor,
     errors::ConnectionError,
     protocol::randr::ConnectionExt as _,
+    protocol::render::ConnectionExt as _,
     protocol::xinput::ConnectionExt,
     protocol::xkb::ConnectionExt as _,
     protocol::xproto::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
-        ConnectionExt as _, EventMask, Visibility,
+        ConnectionExt as _, EventMask, GcontextWrapper, PixmapWrapper, Visibility,
     },
     protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
@@ -55,7 +56,7 @@ use crate::linux::{
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
-    reveal_path_internal,
+    premultiplied_bgra, reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{
@@ -63,11 +64,11 @@ use crate::linux::{
 };
 
 use gpui::{
-    AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    AnyWindowHandle, Bounds, ClipboardItem, CursorBitmap, CursorId, CursorImage, CursorStyle,
+    CustomCursors, FileDropEvent, FrameRequestSource, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta, Size,
+    TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -237,6 +238,7 @@ pub(crate) struct X11ClientState {
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
+    custom_cursors: CustomCursors<xproto::Cursor>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
@@ -569,6 +571,7 @@ impl X11Connection {
                 cursor_handle,
                 cursor_styles: FxHashMap::default(),
                 cursor_cache: FxHashMap::default(),
+                custom_cursors: CustomCursors::default(),
                 cursor_hidden_window: None,
                 invisible_cursor_cache: None,
 
@@ -1840,6 +1843,33 @@ impl X11Client {
         state.xcb_connection.flush().log_err();
     }
 
+    pub(crate) fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.0.borrow_mut().custom_cursors.insert(id, image);
+    }
+
+    pub(crate) fn remove_cursor(&self, id: CursorId) {
+        let mut state = self.0.borrow_mut();
+        let removed = state.custom_cursors.remove(id);
+        if let Some(arrow) = state.get_cursor_icon(CursorStyle::Arrow) {
+            for (window, style) in &state.cursor_styles {
+                if *style == CursorStyle::Custom(id) && state.cursor_hidden_window != Some(*window)
+                {
+                    state
+                        .xcb_connection
+                        .change_window_attributes(
+                            *window,
+                            &ChangeWindowAttributesAux::new().cursor(arrow),
+                        )
+                        .log_err();
+                }
+            }
+        }
+        for cursor in removed {
+            state.xcb_connection.free_cursor(cursor).log_err();
+        }
+        xcb_flush(&state.xcb_connection);
+    }
+
     pub(crate) fn hide_cursor_until_mouse_moves(&self) {
         self.0.borrow_mut().hide_cursor_until_mouse_moves();
     }
@@ -2111,6 +2141,16 @@ impl X11ClientState {
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
+        if let CursorStyle::Custom(id) = style {
+            let scale_factor = self.scale_factor;
+            let cursor = self
+                .custom_cursors
+                .get_or_create(id, scale_factor, |image| {
+                    create_image_cursor(&self.xcb_connection, &image.rasterize(scale_factor)?)
+                })
+                .copied();
+            return cursor.or_else(|| self.get_cursor_icon(CursorStyle::Arrow));
+        }
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
         }
@@ -2628,6 +2668,68 @@ fn create_invisible_cursor(
     connection.free_pixmap(empty_pixmap)?;
 
     xcb_flush(connection);
+    Ok(cursor)
+}
+
+fn create_image_cursor(
+    connection: &XCBConnection,
+    bitmap: &CursorBitmap,
+) -> anyhow::Result<xproto::Cursor> {
+    let formats = connection.render_query_pict_formats()?.reply()?;
+    let format = formats
+        .formats
+        .iter()
+        .find(|format| {
+            format.depth == 32
+                && matches!(
+                    format.direct,
+                    render::Directformat {
+                        red_shift: 16,
+                        red_mask: 0xff,
+                        green_shift: 8,
+                        green_mask: 0xff,
+                        blue_shift: 0,
+                        blue_mask: 0xff,
+                        alpha_shift: 24,
+                        alpha_mask: 0xff,
+                    }
+                )
+        })
+        .context("the X server has no ARGB32 picture format")?
+        .id;
+
+    let size = bitmap.image.size();
+    let (width, height) = (size.width.0.try_into()?, size.height.0.try_into()?);
+    let root = connection.setup().roots[0].root;
+    let pixmap = PixmapWrapper::create_pixmap(connection, 32, root, width, height)?;
+    let gc = GcontextWrapper::create_gc(connection, pixmap.pixmap(), &Default::default())?;
+    connection.put_image(
+        xproto::ImageFormat::Z_PIXMAP,
+        pixmap.pixmap(),
+        gc.gcontext(),
+        width,
+        height,
+        0,
+        0,
+        0,
+        32,
+        &premultiplied_bgra(&bitmap.image),
+    )?;
+    let picture = render::PictureWrapper::create_picture(
+        connection,
+        pixmap.pixmap(),
+        format,
+        &Default::default(),
+    )?;
+    let cursor = connection.generate_id()?;
+    connection
+        .render_create_cursor(
+            cursor,
+            picture.picture(),
+            bitmap.hotspot.x.0.try_into()?,
+            bitmap.hotspot.y.0.try_into()?,
+        )?
+        .check()?;
     Ok(cursor)
 }
 

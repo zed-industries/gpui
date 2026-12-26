@@ -301,6 +301,10 @@ name = "list_example"
 path = "examples/list_example.rs"
 
 [[example]]
+name = "custom_cursor"
+path = "examples/custom_cursor.rs"
+
+[[example]]
 name = "mouse_pressure"
 path = "examples/mouse_pressure.rs"
 

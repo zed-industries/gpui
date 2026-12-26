@@ -1,7 +1,8 @@
 use crate::{
     AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
-    events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
-    renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
+    cursor::image_cursor, events::key_to_menu_equivalent, main_thread_marker, ns_string,
+    pasteboard::Pasteboard, remove_image_cursor, renderer, set_active_window_cursor_style,
+    system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -14,11 +15,11 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
-    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, ClipboardKind, CursorId, CursorImage, CursorStyle, CustomCursors,
+    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem,
+    OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -257,6 +258,8 @@ pub(crate) struct MacPlatformState {
     dock_menu: Option<Retained<NSMenu>>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
+    /// One `NSCursor` covers every scale factor, so all are cached under 1.
+    custom_cursors: CustomCursors<Retained<NSCursor>>,
     system_notifications: crate::system_notifications::SystemNotificationState,
 }
 
@@ -329,6 +332,7 @@ impl MacPlatform {
             on_system_wake: None,
             system_power_observers_registered: false,
             cursor_visible: Arc::new(AtomicBool::new(true)),
+            custom_cursors: CustomCursors::default(),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         });
         Self(state, marker)
@@ -1255,9 +1259,27 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        let image_cursor = if let CursorStyle::Custom(id) = style {
+            let mut state = self.0.lock();
+            state
+                .custom_cursors
+                .get_or_create(id, 1., image_cursor)
+                .cloned()
+        } else {
+            None
+        };
         unsafe {
-            set_active_window_cursor_style(style);
+            set_active_window_cursor_style(style, image_cursor);
         }
+    }
+
+    fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.0.lock().custom_cursors.insert(id, image);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        remove_image_cursor(id, self.1);
+        drop(self.0.lock().custom_cursors.remove(id));
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

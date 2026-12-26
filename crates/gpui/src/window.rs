@@ -6426,7 +6426,7 @@ impl Window {
             ));
     }
 
-    fn reset_cursor_style(&self, cx: &mut App) {
+    pub(crate) fn reset_cursor_style(&self, cx: &mut App) {
         // The web cursor is set on the page body, so a focused page also changes it off the canvas.
         if self.is_window_hovered() || (cfg!(target_family = "wasm") && self.is_window_active()) {
             // A drag can start before the next paint records its cursor in the frame.
@@ -6434,7 +6434,7 @@ impl Window {
                 .active_drag_cursor_style()
                 .or_else(|| self.rendered_frame.cursor_style(self))
                 .unwrap_or(CursorStyle::Arrow);
-            cx.platform.set_cursor_style(style);
+            cx.show_cursor(style);
         }
     }
 
