@@ -112,7 +112,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, msg),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -366,7 +366,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND, msg: u32) -> Option<isize> {
         self.state.mouse_tracking.set(false);
         // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
         // GPUI handles input in both, so it shouldn't count as leaving the window.
@@ -374,6 +374,28 @@ impl WindowsWindowInner {
         if unsafe { GetCursorPos(&mut cursor) }.is_ok()
             && unsafe { WindowFromPoint(cursor) } == handle
         {
+            // The leave ended the tracking, and the pointer can leave the window from the area
+            // it's in now without another move there, so track that area. Ask the window's own
+            // hit test which one it is: with the title bar hidden, the client area also covers
+            // the caption, its buttons and the top resize border.
+            let position = (cursor.x as u16 as u32) | ((cursor.y as u16 as u32) << 16);
+            // SAFETY: WM_NCHITTEST carries the position by value and `handle` is live.
+            let hit = unsafe {
+                SendMessageW(handle, WM_NCHITTEST, None, Some(LPARAM(position as isize)))
+            };
+            let in_client_area = hit.0 == HTCLIENT as isize;
+            // When the pointer is back in the area it left, a move there is on its way and
+            // tracks it. Tracking it here could post another leave at once, without end.
+            if in_client_area != (msg == WM_MOUSELEAVE) {
+                self.track_mouse_leave(
+                    handle,
+                    if in_client_area {
+                        TME_LEAVE
+                    } else {
+                        TME_LEAVE | TME_NONCLIENT
+                    },
+                );
+            }
             return Some(0);
         }
         self.state.hovered.set(false);
@@ -1262,7 +1284,8 @@ impl WindowsWindowInner {
                 point(px(-1.), px(-1.)),
                 window.state.click_state.current_count.get(),
             );
-            window.handle_mouse_leave_msg(handle);
+            // The press was on a caption button, in the non-client area.
+            window.handle_mouse_leave_msg(handle, WM_NCMOUSELEAVE);
         });
         self.state.pending_caption_cancel.set(Some(cancel));
         None
@@ -1743,17 +1766,25 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Asks for a message when the pointer leaves the client area, or the non-client area with
+    /// `TME_NONCLIENT`.
+    fn track_mouse_leave(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+        // SAFETY: The struct outlives the call and `handle` is live.
+        let tracking = unsafe {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: flags,
+                hwndTrack: handle,
+                dwHoverTime: HOVER_DEFAULT,
+            })
+            .log_err()
+        };
+        self.state.mouse_tracking.set(tracking.is_some());
+    }
+
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.mouse_tracking.replace(true) {
-            unsafe {
-                TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: flags,
-                    hwndTrack: handle,
-                    dwHoverTime: HOVER_DEFAULT,
-                })
-                .log_err()
-            };
+        if !self.state.mouse_tracking.get() {
+            self.track_mouse_leave(handle, flags);
         }
         if !self.state.hovered.replace(true) {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
