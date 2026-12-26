@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
+import { sep } from "node:path";
 import { test } from "node:test";
 import { releaseEntries } from "../src/lib/gpui-docs.mjs";
+
+async function docsIndexPaths(docs) {
+  const paths = await readdir(docs, { recursive: true });
+  return paths
+    .map((path) => path.replaceAll(sep, "/"))
+    .filter((path) => path === "index.html" || path.endsWith("/index.html"));
+}
 
 test("builds the GPUI book with working chapter links, anchors, snippets and images", async () => {
   const dist = new URL("../dist/", import.meta.url);
@@ -191,11 +199,9 @@ test("builds the keyboard search dialog and a search index for book chapters", a
     await readFile(new URL("pagefind/pagefind-entry.json", dist), "utf8"),
   );
   const docs = new URL("docs/", dist);
-  const pages = await readdir(docs, { recursive: true });
+  const pages = await docsIndexPaths(docs);
   const rendered = await Promise.all(
-    pages
-      .filter((path) => path.endsWith("index.html"))
-      .map((path) => readFile(new URL(path, docs), "utf8")),
+    pages.map((path) => readFile(new URL(path, docs), "utf8")),
   );
   const community = await readFile(
     new URL("community/index.html", dist),
@@ -215,13 +221,11 @@ test("builds the keyboard search dialog and a search index for book chapters", a
 
 test("shares one social card with page-specific metadata across the docs", async () => {
   const dist = new URL("../dist/", import.meta.url);
-  const docs = await readdir(new URL("docs/", dist), { recursive: true });
+  const docs = await docsIndexPaths(new URL("docs/", dist));
   const paths = [
     "index.html",
     "community/index.html",
-    ...docs
-      .filter((path) => path.endsWith("index.html"))
-      .map((path) => `docs/${path}`),
+    ...docs.map((path) => `docs/${path}`),
   ];
   const image = "https://gpui.rs/og.png";
   const png = await readFile(new URL("og.png", dist));
@@ -261,10 +265,8 @@ test("shares one social card with page-specific metadata across the docs", async
 
 test("serves every docs page as Markdown at its URL plus .md", async () => {
   const dist = new URL("../dist/", import.meta.url);
-  const docs = await readdir(new URL("docs/", dist), { recursive: true });
-  const pages = docs
-    .filter((path) => path.endsWith("index.html"))
-    .map((path) => `/docs/${path.replace(/index\.html$/, "")}`);
+  const docs = await docsIndexPaths(new URL("docs/", dist));
+  const pages = docs.map((path) => `/docs/${path.replace(/index\.html$/, "")}`);
   const headers = await readFile(new URL("_headers", dist), "utf8");
 
   for (const href of pages) {
