@@ -30,6 +30,9 @@ impl CursorId {
 /// rasterized again for each scale factor, so it stays sharp on high-density displays.
 /// Its scale factor argument changes the size of the cursor. Raster images are resampled.
 /// Animations show their first frame.
+///
+/// Browsers show the arrow instead of a cursor larger than 128 pixels, or of one larger
+/// than 32 pixels that would extend past the edge of the page.
 #[derive(Clone, Debug)]
 pub struct CursorImage {
     /// The image to show.
