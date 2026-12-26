@@ -215,9 +215,11 @@ impl MetalView {
     }
 
     fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+        // One reading of the touch clock serves every touch in the callback.
+        let clock = TouchClock::now();
         for touch in touches {
             self.ivars()
-                .with_window(|window| window.handle_touch(&touch, event));
+                .with_window(|window| window.handle_touch(&touch, event, &clock));
         }
     }
 }
@@ -519,28 +521,47 @@ impl IosWindowState {
     }
 
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
-    fn handle_touch(&self, touch: &UITouch, _event: Option<&UIEvent>) {
-        // Only the newest sample is delivered; UIKit's coalesced samples are
-        // not replayed.
+    ///
+    /// A moved touch is delivered as every sample UIKit coalesced since the last
+    /// callback, oldest first, each at its own position and UIKit timestamp. When
+    /// a frame is slow, the moves since the last callback arrive merged, and
+    /// delivering only the newest sample would turn them into one event with one
+    /// timestamp. The touch itself closes the list and is skipped when it is not
+    /// later than the last sample sent.
+    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>, clock: &TouchClock) {
         let id = touch_id(touch);
-        self.handle_touch_sample(touch, id);
-    }
+        let phase = touch_phase(touch);
+        // The time of the last sample sent for this touch.
+        let mut last_sent = None;
+        let mut send = |sample: &UITouch| {
+            let timestamp = clock.sampled_at(sample);
+            if !is_later(&mut last_sent, timestamp) {
+                return;
+            }
+            let position = touch_location_in_view(sample, &self.view);
+            self.mouse_position.set(position);
 
-    fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
-        let position = touch_location_in_view(touch, &self.view);
-        self.mouse_position.set(position);
-
-        let event = TouchEvent {
-            id,
-            phase: touch_phase(touch),
-            position,
-            predicted_position: None,
-            force: touch_force(touch),
-            timestamp: touch_sampled_at(touch),
+            let touch_event = TouchEvent {
+                id,
+                phase,
+                position,
+                predicted_position: None,
+                force: touch_force(sample),
+                timestamp,
+            };
+            self.handle_keyboard_dismiss_touch(&touch_event);
+            self.input_callback
+                .with(|callback| callback(PlatformInput::Touch(touch_event)));
         };
-        self.handle_keyboard_dismiss_touch(&event);
-        self.input_callback
-            .with(|callback| callback(PlatformInput::Touch(event)));
+        if phase == TouchPhase::Moved {
+            // The samples UIKit took since the last callback, oldest first. The
+            // list ends with the touch itself, which is sent below.
+            let coalesced = event.and_then(|event| event.coalescedTouchesForTouch(touch));
+            for sample in coalesced.iter().flat_map(|samples| samples.iter()) {
+                send(&sample);
+            }
+        }
+        send(touch);
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
