@@ -2,6 +2,7 @@
 
 mod clock;
 mod executor;
+mod local_session;
 #[cfg(any(test, feature = "test-support"))]
 mod test_clock;
 #[cfg(any(test, feature = "test-support"))]
@@ -15,6 +16,7 @@ pub use async_task::{
 };
 pub use clock::*;
 pub use executor::*;
+pub use local_session::{LocalSession, SessionSeed, Turn, TurnKind};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_clock::*;
 #[cfg(any(test, feature = "test-support"))]
@@ -25,15 +27,18 @@ use std::{
     future::Future,
     panic::Location,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
-/// When to poll a task on its local queue. The policy never changes its destination.
+/// When to give a [`LocalSession`] a turn. It never changes which session gets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalDispatch {
-    /// Enqueue each poll as ordinary local work.
+    /// Schedule each turn as ordinary local work.
     Normal,
     /// Prefer idle time where supported. The timeout applies separately to each poll.
     WhenIdle {
@@ -128,35 +133,16 @@ impl RunnableMeta {
     }
 }
 
+/// Services shared by every thread of an application or test.
+///
+/// It runs `Send` work. Local work belongs to a [`LocalSession`], which the
+/// thread that polls it owns.
 pub trait Scheduler: Send + Sync {
     /// Whether the current execution context is the scheduler's main thread.
     fn is_main_thread(&self) -> bool;
 
     /// Number of logical CPUs available for background work.
     fn num_cpus(&self) -> usize;
-
-    /// Block until the given future completes or timeout occurs.
-    ///
-    /// Returns `true` if the future completed, `false` if it timed out.
-    /// The future is passed as a pinned mutable reference so the caller
-    /// retains ownership and can continue polling or return it on timeout.
-    #[cfg(not(target_family = "wasm"))]
-    fn block(
-        &self,
-        session_id: Option<SessionId>,
-        future: Pin<&mut dyn Future<Output = ()>>,
-        timeout: Option<Duration>,
-    ) -> bool;
-
-    /// Schedule a runnable on the local (session-pinned) queue for `session_id`.
-    /// Runnables scheduled here run in order on the thread draining the session.
-    /// Queues without idle scheduling can treat both policies as ordinary work.
-    fn schedule_local(
-        &self,
-        session_id: SessionId,
-        runnable: Runnable<RunnableMeta>,
-        policy: LocalDispatch,
-    );
 
     /// Remaining time in the current idle slice, if metered.
     fn idle_time_remaining(&self) -> Option<Duration> {
@@ -215,12 +201,14 @@ pub struct DedicatedOptions {
     pub priority: ThreadPriority,
 }
 
+/// Identifies a [`LocalSession`] within the process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SessionId(u16);
+pub struct SessionId(u64);
 
 impl SessionId {
-    pub fn new(id: u16) -> Self {
-        SessionId(id)
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Relaxed))
     }
 }
 
