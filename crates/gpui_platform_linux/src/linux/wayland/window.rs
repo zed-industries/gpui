@@ -444,6 +444,15 @@ impl WaylandSurfaceState {
         }
     }
 
+    fn default_decorations(&self) -> WindowDecorations {
+        match self {
+            // A layer has no toplevel frame. Client shadows would extend the
+            // buffer beyond the size configured by the compositor.
+            Self::LayerShell(_) => WindowDecorations::Server,
+            Self::Xdg(_) | Self::Popup(_) => WindowDecorations::Client,
+        }
+    }
+
     fn decoration(&self) -> Option<&zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1> {
         if let WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { decoration, .. }) = self {
             decoration.as_ref()
@@ -663,6 +672,7 @@ impl WaylandWindowState {
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
         Ok(Self {
+            decorations: surface_state.default_decorations(),
             surface_state,
             parent,
             children: FxHashMap::default(),
@@ -679,7 +689,6 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
-            decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
             maximized: false,
@@ -2228,12 +2237,14 @@ impl PlatformWindow for WaylandWindow {
                 update_window(state);
             }
             None => {
-                if matches!(decorations, WindowDecorations::Server) {
+                let fallback = state.surface_state.default_decorations();
+                if decorations == WindowDecorations::Server && fallback == WindowDecorations::Client
+                {
                     log::info!(
                         "Server-side decorations requested, but the Wayland server does not support them. Falling back to client-side decorations."
                     );
                 }
-                state.decorations = WindowDecorations::Client;
+                state.decorations = fallback;
                 update_window(state);
             }
         }
@@ -2631,6 +2642,12 @@ mod layer_shell_size_tests {
         let surface =
             zwlr_layer_surface_v1::ZwlrLayerSurfaceV1::inert(connection.backend().downgrade());
         WaylandLayerSurfaceState::new(surface, Anchor::all(), requested)
+    }
+
+    #[test]
+    fn layer_surfaces_do_not_fall_back_to_client_decorations() {
+        let surface = WaylandSurfaceState::LayerShell(panel(size(px(320.), px(38.))));
+        assert_eq!(surface.default_decorations(), WindowDecorations::Server);
     }
 
     #[test]
