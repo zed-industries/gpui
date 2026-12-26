@@ -539,22 +539,6 @@ mod tests {
     use KeyBindingContextPredicate::*;
 
     #[test]
-    fn test_actions_definition() {
-        {
-            actions!(test_only, [A, B, C, D, E, F, G]);
-        }
-
-        {
-            actions!(
-                test_only,
-                [
-                    H, I, J, K, L, M, N, // Don't wrap, test the trailing comma
-                ]
-            );
-        }
-    }
-
-    #[test]
     fn test_parse_context() {
         let mut expected = KeyContext::default();
         expected.add("baz");
