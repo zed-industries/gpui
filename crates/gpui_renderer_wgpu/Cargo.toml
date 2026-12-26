@@ -70,3 +70,8 @@ wgpu = { workspace = true, features = ["noop"] }
 [[bench]]
 name = "layout_line"
 harness = false
+
+[[bench]]
+name = "renderer_creation"
+harness = false
+required-features = ["bench-support"]

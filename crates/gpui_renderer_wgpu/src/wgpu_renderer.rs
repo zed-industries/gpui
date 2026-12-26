@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
+use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -122,6 +123,7 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+#[derive(Clone)]
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
@@ -170,12 +172,56 @@ struct InstanceBindings {
     polychrome_sprites: InstanceBinding,
 }
 
+#[derive(Clone)]
 struct WgpuBindGroupLayouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+}
+
+/// The pipelines built so far on one device, shared by every renderer using it.
+///
+/// Building them parses and compiles every shader, which dominates the time it takes to
+/// open a window. `WgpuContext` owns the cache, so a device recovery starts an empty one.
+#[derive(Clone, Default)]
+pub(crate) struct PipelineCache(Arc<Mutex<CachedPipelines>>);
+
+#[derive(Default)]
+struct CachedPipelines {
+    bind_group_layouts: Option<WgpuBindGroupLayouts>,
+    pipelines: Vec<(PipelineKey, WgpuPipelines)>,
+}
+
+/// What can differ between the pipelines of two renderers on the same device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PipelineKey {
+    surface_format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+}
+
+impl PipelineCache {
+    fn bind_group_layouts(
+        &self,
+        create: impl FnOnce() -> WgpuBindGroupLayouts,
+    ) -> WgpuBindGroupLayouts {
+        self.0
+            .lock()
+            .bind_group_layouts
+            .get_or_insert_with(create)
+            .clone()
+    }
+
+    fn pipelines(&self, key: PipelineKey, create: impl FnOnce() -> WgpuPipelines) -> WgpuPipelines {
+        let mut cached = self.0.lock();
+        if let Some((_, pipelines)) = cached.pipelines.iter().find(|(k, _)| *k == key) {
+            return pipelines.clone();
+        }
+        let pipelines = create();
+        cached.pipelines.push((key, pipelines.clone()));
+        pipelines
+    }
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -197,6 +243,7 @@ enum InstanceData {
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    pipeline_cache: PipelineCache,
     pipelines: WgpuPipelines,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
@@ -1280,16 +1327,24 @@ impl WgpuRendererCore {
         let rendering_params = RenderingParameters::new();
         let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
-        let bind_group_layouts =
-            Self::create_bind_group_layouts(&device, uses_texture_instance_data);
-        let pipelines = Self::create_pipelines(
-            &device,
-            &bind_group_layouts,
-            target_format,
+        let pipeline_cache = context.pipeline_cache.clone();
+        let bind_group_layouts = pipeline_cache.bind_group_layouts(|| {
+            Self::create_bind_group_layouts(&device, uses_texture_instance_data)
+        });
+        let key = PipelineKey {
+            surface_format: target_format,
             alpha_mode,
-            dual_source_blending,
-            uses_texture_instance_data,
-        );
+        };
+        let pipelines = pipeline_cache.pipelines(key, || {
+            Self::create_pipelines(
+                &device,
+                &bind_group_layouts,
+                target_format,
+                alpha_mode,
+                dual_source_blending,
+                uses_texture_instance_data,
+            )
+        });
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1373,6 +1428,7 @@ impl WgpuRendererCore {
             resources: WgpuResources {
                 device,
                 queue,
+                pipeline_cache,
                 pipelines,
                 bind_group_layouts,
                 atlas_sampler,
@@ -1412,14 +1468,20 @@ impl WgpuRendererCore {
         {
             self.target_format = surface_format;
         }
-        self.resources.pipelines = Self::create_pipelines(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
+        let key = PipelineKey {
             surface_format,
             alpha_mode,
-            self.dual_source_blending,
-            self.uses_texture_instance_data,
-        );
+        };
+        self.resources.pipelines = self.resources.pipeline_cache.pipelines(key, || {
+            Self::create_pipelines(
+                &self.resources.device,
+                &self.resources.bind_group_layouts,
+                surface_format,
+                alpha_mode,
+                self.dual_source_blending,
+                self.uses_texture_instance_data,
+            )
+        });
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -3089,6 +3151,29 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renderers_on_one_device_share_pipelines() -> anyhow::Result<()> {
+        use wgpu::CompositeAlphaMode::{Opaque, PreMultiplied};
+
+        let first = WgpuHeadlessRenderer::new()?;
+        let mut second = WgpuHeadlessRenderer::new()?;
+        // Compared with `assert!` because the pipelines' debug output is enormous.
+        let quads =
+            |renderer: &WgpuHeadlessRenderer| renderer.core.resources.pipelines.quads.clone();
+        assert!(quads(&first) == quads(&second));
+
+        // Another alpha mode blends differently, so it needs its own pipelines.
+        let format = second.core.target_format;
+        second.core.rebuild_pipelines(format, PreMultiplied);
+        assert!(quads(&first) != quads(&second));
+        assert!(second.core.resources.pipelines.premultiplied_alpha);
+
+        second.core.rebuild_pipelines(format, Opaque);
+        assert!(quads(&first) == quads(&second));
         Ok(())
     }
 
