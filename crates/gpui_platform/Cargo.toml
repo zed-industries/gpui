@@ -65,6 +65,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "image_drop"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "inspector_render"
 harness = false
 required-features = ["bench-support"]
