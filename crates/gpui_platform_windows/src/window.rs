@@ -1079,6 +1079,14 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.visibility_change.take();
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
+        // Hiding a dialog while its owner is disabled makes Windows activate
+        // another application's window.
+        if let Some(owner) = self.inner.modal_owner {
+            // SAFETY: The dialog is still alive, and Windows destroys owned windows first.
+            unsafe {
+                let _ = EnableWindow(owner, true);
+            }
+        }
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
         let destruction = self.inner.resources.executor.spawn(async move {
@@ -3279,6 +3287,40 @@ mod tests {
                 anyhow::ensure!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
                 anyhow::ensure!(platform.window_stack() == Some(vec![popup, dialog, owner.handle]));
                 anyhow::ensure!(target(Some(owner.clone())) == Some(dialog));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn closing_a_dialog_reenables_its_owner_before_the_dialog_is_destroyed() -> anyhow::Result<()> {
+        use super::{IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use gpui::{WindowBounds, WindowKind};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, owner, _| {
+                // SAFETY: The owner belongs to this UI thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let dialog = open_on_private_desktop(cx, WindowKind::Dialog).await?;
+                // SAFETY: The owner stays alive for the whole test.
+                anyhow::ensure!(!unsafe { IsWindowEnabled(owner) }.as_bool());
+                let handle = platform.window_for_test(dialog).unwrap().handle;
+                handle.update(cx, |_, window, _| window.remove_window())?;
+                // SAFETY: IsWindow accepts any handle, and the owner is still alive.
+                unsafe {
+                    anyhow::ensure!(IsWindow(Some(dialog)).as_bool());
+                    anyhow::ensure!(IsWindowEnabled(owner).as_bool());
+                }
                 Ok(())
             },
         )?
