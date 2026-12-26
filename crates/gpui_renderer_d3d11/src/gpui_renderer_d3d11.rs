@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod directx_atlas;
+mod directx_blur;
 mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]

@@ -11,8 +11,9 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
+    SceneSegment, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -67,6 +68,7 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
+use crate::directx_blur::{BlurPipeline, BlurTarget};
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
@@ -159,6 +161,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    backdrop_blur: BlurPipeline,
 }
 
 struct DirectXGlobalElements {
@@ -510,74 +513,100 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
+        for segment in scene.segments() {
+            let SceneSegment {
+                batches,
+                quads,
+                backdrop_blurs,
+            } = segment;
+            if !quads.is_empty() {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads ({})", quads.len())),
+                    )
+                });
+                self.draw_opaque_quads(quads)?;
+            }
+
+            for batch in batches {
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
+                }
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range.start, range.len())
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_paths(tiles_start..path_tile_cursor)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range.start, range.len())
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                    // Native views are only composited on macOS.
+                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                    // Drawn between segments below.
+                    PrimitiveBatch::BackdropBlurs(_) => Ok(()),
+                }
+                .with_context(|| {
+                    format!(
+                        "scene too large:\
+                        {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                        scene.paths.len(),
+                        scene.shadows.len(),
+                        scene.quads.len(),
+                        scene.underlines.len(),
+                        scene.monochrome_sprites.len(),
+                        scene.subpixel_sprites.len(),
+                        scene.polychrome_sprites.len(),
+                        scene.surfaces.len(),
+                    )
+                })?;
+            }
+
+            if backdrop_blurs.is_empty() {
+                continue;
+            }
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("backdrop blurs ({})", backdrop_blurs.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
-        }
-
-        let mut quad_cursor: u32 = 0;
-        let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
-                .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
-
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+            let depth = quad_depth(quad_cursor, depth_scale);
+            for blur in &scene.backdrop_blurs[backdrop_blurs] {
+                self.draw_backdrop_blur(blur, depth)
+                    .context("drawing backdrop blur")?;
             }
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-            }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
         }
         self.discard_depth_buffer();
         Ok(())
@@ -685,7 +714,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: Range<u32>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -694,8 +723,36 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads,
         )
+    }
+
+    fn draw_backdrop_blur(&mut self, blur: &gpui::BackdropBlur, depth: f32) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let target = BlurTarget {
+            texture: resources
+                .render_target
+                .as_ref()
+                .context("render target missing")?,
+            view: resources
+                .render_target_view
+                .as_ref()
+                .context("render target view missing")?,
+            depth_view: resources.depth_stencil_view.as_ref(),
+            viewport: resources.viewport,
+            size: Size {
+                width: DevicePixels(self.width as i32),
+                height: DevicePixels(self.height as i32),
+            },
+            blend_state: &self.pipelines.quad_pipeline.blend_state,
+            depth_state: &self.pipelines.quad_pipeline.depth_stencil_state,
+            sampler: self.globals.sampler.as_ref(),
+            depth,
+        };
+        self.pipelines
+            .backdrop_blur
+            .draw(&devices.device, &devices.device_context, blur, &target)
     }
 
     /// Resizes the render target, requesting device recovery if the resize fails.
@@ -1168,6 +1225,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            backdrop_blur: BlurPipeline::new(device)?,
         })
     }
 }
@@ -1437,22 +1495,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// Draws `quads`, last first. The vertex shader drops all but opaque
     /// rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: Range<u32>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quads.len() as u32;
+        quad_pipeline.ensure_range(quads.start, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, quads.end - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1932,6 +1991,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropBlurDownsample,
+        BackdropBlurGaussian,
+        BackdropBlurComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1975,6 +2037,24 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::BackdropBlurDownsample, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_downsample_vs")
+            }
+            (ShaderModule::BackdropBlurDownsample, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_downsample_ps")
+            }
+            (ShaderModule::BackdropBlurGaussian, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_gaussian_vs")
+            }
+            (ShaderModule::BackdropBlurGaussian, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_gaussian_ps")
+            }
+            (ShaderModule::BackdropBlurComposite, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_composite_vs")
+            }
+            (ShaderModule::BackdropBlurComposite, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_composite_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
