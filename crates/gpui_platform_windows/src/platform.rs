@@ -1176,6 +1176,12 @@ impl WindowsPlatformInner {
         }
     }
 
+    pub(crate) fn wake_vsync_for_frame(&self) {
+        if let Some(worker) = self.state.vsync.borrow().as_ref() {
+            worker.wake_for_frame();
+        }
+    }
+
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let preferences = self.clipboard_image_preferences.borrow().clone();
         read_from_clipboard(preferences.as_ref())
