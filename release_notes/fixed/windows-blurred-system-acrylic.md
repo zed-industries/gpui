@@ -1,0 +1,1 @@
+gpui_platform_windows: Use the Windows 11 system Acrylic backdrop (`DWMSBT_TRANSIENTWINDOW`) for `WindowBackgroundAppearance::Blurred` on build 22621 and later, falling back to the legacy accent policy on older builds.
