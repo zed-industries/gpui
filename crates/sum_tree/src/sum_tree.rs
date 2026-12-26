@@ -1987,6 +1987,30 @@ mod tests {
     }
 
     #[test]
+    fn test_iter_contract() {
+        for len in 0..40u8 {
+            let tree = SumTree::from_iter(0..len, ());
+            for consumed in 0..=len {
+                let mut iter = tree.iter();
+                assert!(iter.by_ref().take(consumed.into()).copied().eq(0..consumed));
+
+                let remaining = usize::from(len - consumed);
+                let (lower, upper) = iter.size_hint();
+                assert!(lower <= remaining);
+                assert!(upper.is_none_or(|upper| upper >= remaining));
+                assert_eq!(iter.last().copied(), (consumed..len).last());
+            }
+
+            let mut iter = tree.iter();
+            assert_eq!(iter.by_ref().count(), len.into());
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.last(), None);
+        }
+    }
+
+    #[test]
     fn test_inserts_in_place() {
         use std::collections::BTreeSet;
 
