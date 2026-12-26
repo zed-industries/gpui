@@ -46,8 +46,11 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::clipboard_image;
-use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
+use crate::linux::platform::{clipboard_image, parse_uri_list};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardKind, ExternalPaths, Image,
+    ImageFormat,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -78,7 +81,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
@@ -197,6 +200,7 @@ struct ClipboardData {
 enum ReadData {
     Image(Image),
     Text(ClipboardData),
+    Files(ExternalPaths, Option<ClipboardData>),
 }
 
 enum ReadSelNotifyResult {
@@ -314,6 +318,17 @@ impl Inner {
             Ok(_) | Err(_) => None,
         };
 
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        if let Some(files) = read_files(
+            self.atoms.URI_LIST,
+            text_formats,
+            targets.as_deref(),
+            deadline,
+            |atom| self.read_single(&reader, selection, atom, deadline),
+        ) {
+            return Ok(files);
+        }
+
         let canonical = preferences
             .formats()
             .iter()
@@ -358,6 +373,7 @@ impl Inner {
                     self.atoms.ATOM,
                     self.atoms.INCR,
                     self.atoms.ARBOARD_CLIPBOARD,
+                    self.atoms.URI_LIST,
                 ],
                 preferences,
                 |atom| {
@@ -375,7 +391,7 @@ impl Inner {
             &images,
             text_formats,
             targets.as_deref(),
-            Instant::now() + LONG_TIMEOUT_DUR,
+            deadline,
             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
         )
     }
@@ -884,6 +900,40 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
     candidates
 }
 
+fn read_files(
+    uri_list: Atom,
+    text_formats: &[Atom],
+    advertised: Option<&[Atom]>,
+    deadline: Instant,
+    mut convert: impl FnMut(Atom) -> Result<ClipboardData>,
+) -> Option<ReadData> {
+    let offered = |atom| advertised.is_none_or(|targets| targets.contains(&atom));
+    if !offered(uri_list) || Instant::now() >= deadline {
+        return None;
+    }
+    let data = convert(uri_list).ok()?;
+    if data.format != uri_list {
+        return None;
+    }
+    let paths = parse_uri_list(&data.bytes);
+    if paths.is_empty() {
+        return None;
+    }
+
+    // Keep the paths even if the optional text conversion fails.
+    let text = text_formats
+        .iter()
+        .copied()
+        .filter(|atom| offered(*atom))
+        .take_while(|_| Instant::now() < deadline)
+        .find_map(|atom| {
+            convert(atom)
+                .ok()
+                .filter(|data| text_formats.contains(&data.format))
+        });
+    Some(ReadData::Files(ExternalPaths(paths), text))
+}
+
 fn read_representations(
     images: &[(Atom, ImageFormat)],
     text_formats: &[Atom],
@@ -1149,8 +1199,19 @@ impl Clipboard {
         let result = match self.inner.read(selection, preferences, text_format_atoms)? {
             ReadData::Image(image) => return Ok(image.into()),
             ReadData::Text(data) => data,
+            ReadData::Files(paths, text) => {
+                let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
+                if let Some(text) = text.and_then(|data| self.text_from_data(data).ok()) {
+                    entries.extend(text.into_entries());
+                }
+                return Ok(ClipboardItem { entries });
+            }
         };
 
+        self.text_from_data(result)
+    }
+
+    fn text_from_data(&self, result: ClipboardData) -> Result<ClipboardItem> {
         let text = if result.format == self.inner.atoms.STRING {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
@@ -1402,6 +1463,38 @@ mod tests {
                 (1002, ImageFormat::from_mime_type("image/custom-a").unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn file_lists_keep_optional_text_and_allow_fallback_for_non_file_uris() {
+        let read = |uris: &[u8], targets: &[Atom]| {
+            read_files(
+                1,
+                &[2],
+                Some(targets),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |format| {
+                    Ok(ClipboardData {
+                        bytes: match format {
+                            1 => uris.to_vec(),
+                            2 => b"label".to_vec(),
+                            _ => unreachable!(),
+                        },
+                        format,
+                    })
+                },
+            )
+        };
+        let Some(ReadData::Files(paths, Some(text))) = read(b"file:///tmp/a", &[1, 2]) else {
+            panic!("expected files and text");
+        };
+        assert_eq!(paths.paths(), &[std::path::PathBuf::from("/tmp/a")]);
+        assert_eq!(text.bytes, b"label");
+        assert!(matches!(
+            read(b"file:///tmp/a", &[1]),
+            Some(ReadData::Files(_, None))
+        ));
+        assert!(read(b"https://example.org", &[1, 2]).is_none());
     }
 
     #[test]
