@@ -28,7 +28,14 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -240,7 +247,7 @@ struct RawWindow {
     visual_id: u32,
 }
 
-// Safety: The raw pointers in RawWindow point to X11 connection
+// Safety: The raw pointers in RawWindow point to the renderer's X11 connection
 // which is valid for the window's lifetime. These are used only for
 // passing to wgpu which needs Send+Sync for surface creation.
 unsafe impl Send for RawWindow {}
@@ -352,7 +359,28 @@ pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
+    renderer_connection: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    pub(crate) frame_demand: Rc<FrameDemand>,
+}
+
+/// Tracks whether a window has requested a frame, so its refresh loop can stop while it's idle.
+#[derive(Default)]
+pub(crate) struct FrameDemand {
+    pub(crate) wanted: Cell<bool>,
+    pub(crate) parked: Cell<bool>,
+    pub(crate) wake: RefCell<Option<calloop::ping::Ping>>,
+}
+
+impl FrameDemand {
+    pub(crate) fn schedule(&self) {
+        self.wanted.set(true);
+        if self.parked.replace(false)
+            && let Some(wake) = self.wake.borrow().as_ref()
+        {
+            wake.ping();
+        }
+    }
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -504,6 +532,7 @@ impl X11WindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        renderer_connection: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
@@ -789,7 +818,7 @@ impl X11WindowState {
             let mut renderer = {
                 let raw_window = RawWindow {
                     connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        xcb,
+                        &**renderer_connection,
                     ) as *mut _,
                     screen_id: x_screen_index,
                     window_id: x_window,
@@ -956,6 +985,7 @@ impl X11Window {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        renderer_connection: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
@@ -976,6 +1006,7 @@ impl X11Window {
                 compositor_gpu,
                 params,
                 xcb,
+                renderer_connection,
                 client_side_decorations_supported,
                 net_moveresize_supported_by_screen,
                 x_main_screen_index,
@@ -989,7 +1020,9 @@ impl X11Window {
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
+            renderer_connection: renderer_connection.clone(),
             x_window,
+            frame_demand: Rc::new(FrameDemand::default()),
         };
 
         let state = ptr.state.borrow_mut();
@@ -1212,6 +1245,8 @@ impl X11WindowStatePtr {
 
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
+        // Restart a parked refresh loop so the redraw happens.
+        self.frame_demand.schedule();
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -1438,6 +1473,19 @@ impl PlatformWindow for X11Window {
         fn set_exclusive_edge(&self, _edge: gpui::layer_shell::Anchor) {}
 
         fn set_client_corner_radii(&self, _radii: gpui::Corners<Pixels>) {}
+    }
+
+    fn schedule_frame(&self) {
+        self.0.frame_demand.schedule();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_demand = Rc::downgrade(&self.0.frame_demand);
+        Some(Rc::new(move || {
+            if let Some(frame_demand) = frame_demand.upgrade() {
+                frame_demand.schedule();
+            }
+        }))
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
@@ -1881,7 +1929,7 @@ impl PlatformWindow for X11Window {
         if renderer.device_lost() {
             let raw_window = RawWindow {
                 connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
+                    &*self.0.renderer_connection,
                 ) as *mut _,
                 screen_id: inner.x_screen_index,
                 window_id: self.0.x_window,
@@ -1895,6 +1943,9 @@ impl PlatformWindow for X11Window {
             }
 
             inner.redraw_requested = true;
+            // Keep the refresh loop running for the redraw. `schedule` doesn't touch `state`,
+            // which is borrowed here.
+            self.0.frame_demand.schedule();
             return gpui::DrawOutcome::Presented;
         }
 
@@ -1902,6 +1953,7 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
+            self.0.frame_demand.schedule();
         }
         gpui::DrawOutcome::Presented
     }
@@ -2291,5 +2343,37 @@ mod tests {
                 "{stage}"
             );
         }
+    }
+
+    #[test]
+    fn frame_demand_wakes_only_a_parked_refresh_loop() {
+        let mut event_loop = calloop::EventLoop::<usize>::try_new().expect("event loop");
+        let (ping, source) = calloop::ping::make_ping().expect("ping");
+        event_loop
+            .handle()
+            .insert_source(source, |(), &mut (), wakes| *wakes += 1)
+            .expect("ping source");
+        let demand = FrameDemand::default();
+        *demand.wake.borrow_mut() = Some(ping);
+        let mut wakes = 0;
+
+        // While the loop is running, a frame request only marks a frame as wanted.
+        demand.schedule();
+        event_loop
+            .dispatch(Some(std::time::Duration::ZERO), &mut wakes)
+            .expect("dispatch");
+        assert!(demand.wanted.get());
+        assert_eq!(wakes, 0);
+
+        // While the loop is parked, several frame requests wake it once.
+        demand.wanted.set(false);
+        demand.parked.set(true);
+        demand.schedule();
+        demand.schedule();
+        event_loop
+            .dispatch(Some(std::time::Duration::ZERO), &mut wakes)
+            .expect("dispatch");
+        assert!(!demand.parked.get());
+        assert_eq!(wakes, 1);
     }
 }

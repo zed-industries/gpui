@@ -18,6 +18,7 @@ cfg_select! {
         #[path = "../desktop/mod.rs"]
         mod desktop;
         mod bounds;
+        mod idle;
         mod runner;
         mod state;
         mod transition;
