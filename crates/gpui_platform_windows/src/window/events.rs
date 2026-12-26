@@ -520,6 +520,7 @@ impl WindowsWindowInner {
         self.state.pending_caption_cancel.set(None);
         // SAFETY: The receiving HWND belongs to this UI thread.
         unsafe { SetCapture(handle) };
+        self.end_ime_composition(handle);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -819,7 +820,42 @@ impl WindowsWindowInner {
         }
     }
 
+    /// Ends an IME composition before a mouse press can move the caret or the focus, keeping
+    /// its text as it stands. Some input methods keep composing through a click, and the next
+    /// key would then put the composition back at the old position.
+    fn end_ime_composition(&self, handle: HWND) {
+        let composing = self
+            .with_input_handler(|input_handler| {
+                if input_handler.marked_text_range().is_none() {
+                    return false;
+                }
+                input_handler.unmark_text();
+                true
+            })
+            .unwrap_or(false);
+        if !composing {
+            return;
+        }
+        if let Some(ctx) = ImeContext::get(handle) {
+            // This can send IME messages to this window before it returns, so no callback or
+            // input handler may be taken here. Ignore any `WM_IME_COMPOSITION` sent during the
+            // cancel so the IME neither deletes nor changes the text before the press is
+            // resolved against the current layout.
+            self.state.cancelling_ime_composition.set(true);
+            let _reset = gpui_util::defer(|| self.state.cancelling_ime_composition.set(false));
+            // SAFETY: `ctx` is this window's input context, and the call takes no pointers.
+            unsafe {
+                ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                    .ok()
+                    .log_err();
+            }
+        }
+    }
+
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        if self.state.cancelling_ime_composition.get() {
+            return Some(0);
+        }
         let ctx = ImeContext::get(handle)?;
         self.handle_ime_composition_inner(*ctx, lparam)
     }
@@ -828,9 +864,12 @@ impl WindowsWindowInner {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+            // there is no composition string. Leave an unmarked field alone so a late
+            // cancel after a pointer press cannot delete a new selection.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if input_handler.marked_text_range().is_some() {
+                    input_handler.replace_text_in_range(None, "");
+                }
             })?;
             Some(0)
         } else {
@@ -843,8 +882,14 @@ impl WindowsWindowInner {
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
-                let caret_pos =
-                    (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
+                if comp_string.is_empty() {
+                    self.with_input_handler(|input_handler| {
+                        if input_handler.marked_text_range().is_some() {
+                            input_handler.replace_and_mark_text_in_range(None, "", None);
+                        }
+                    })?;
+                } else {
+                    let caret_pos = (lparam & GCS_CURSORPOS.0 > 0).then(|| {
                         let cursor_pos = retrieve_composition_cursor_position(ctx);
                         let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
                             cursor_pos
@@ -853,13 +898,14 @@ impl WindowsWindowInner {
                         };
                         pos..pos
                     });
-                self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(
-                        None,
-                        &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
-                    );
-                })?;
+                    self.with_input_handler(|input_handler| {
+                        input_handler.replace_and_mark_text_in_range(
+                            None,
+                            &String::from_utf16_lossy(&comp_string),
+                            caret_pos,
+                        );
+                    })?;
+                }
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
                 return Some(0);
