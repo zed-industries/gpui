@@ -91,6 +91,8 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_unreadable_keymap(platform, handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        #[cfg(feature = "x11")]
+        check_custom_cursor(cx).await;
     }
     #[cfg(feature = "wayland")]
     if compositor == "Wayland" {
@@ -580,6 +582,92 @@ async fn check_unreadable_keymap(
     assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
     assert_eq!(events.next().await, Some(Event::Up("f8".into())));
     replace_keyboard(keyboard);
+}
+
+#[cfg(feature = "x11")]
+struct CursorView {
+    cursor: gpui::CursorId,
+    moved: mpsc::UnboundedSender<()>,
+}
+
+#[cfg(feature = "x11")]
+impl Render for CursorView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .cursor(gpui::CursorStyle::Custom(self.cursor))
+            .on_mouse_move(cx.listener(|this, _, _, _| {
+                let _ = this.moved.unbounded_send(());
+            }))
+    }
+}
+
+#[cfg(feature = "x11")]
+async fn check_custom_cursor(cx: &mut AsyncApp) {
+    use gpui::{App, CursorImage, ImageFrame, RenderImage};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::{xfixes::ConnectionExt as _, xproto::ConnectionExt as _};
+
+    let register = |bgra: [u8; 4], cx: &mut App| {
+        let frame = ImageFrame::from_bgra(4, 4, bgra.repeat(16), Duration::ZERO).unwrap();
+        cx.register_cursor(CursorImage {
+            image: std::sync::Arc::new(RenderImage::from_frames([frame])),
+            hotspot: point(px(2.), px(1.)),
+        })
+        .unwrap()
+    };
+    let (connection, _) = x11rb::connect(None).unwrap();
+    connection
+        .xfixes_query_version(5, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let shown = || {
+        let cursor = connection
+            .xfixes_get_cursor_image()
+            .unwrap()
+            .reply()
+            .unwrap();
+        (cursor.xhot, cursor.yhot, cursor.cursor_image[0])
+    };
+
+    let (moved, mut moves) = mpsc::unbounded();
+    let old = cx.update(|cx| register([200, 100, 50, 128], cx));
+    let handle = open_window(cx, point(px(440.), px(40.)), move |_| CursorView {
+        cursor: old,
+        moved,
+    })
+    .await;
+    let window: u32 = x11_window(handle, cx).parse().unwrap();
+    connection
+        .warp_pointer(x11rb::NONE, window, 0, 0, 0, 0, 50, 50)
+        .unwrap();
+    connection.flush().unwrap();
+    moves.next().await.unwrap();
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let hotspot = ((2. * scale) as u16, scale as u16);
+    assert_eq!(shown(), (hotspot.0, hotspot.1, 0x8019_3264));
+
+    let (send, drawn) = oneshot::channel();
+    handle
+        .update(cx, |view, window, cx| {
+            let new = register([0, 0, 255, 255], cx);
+            cx.remove_cursor(std::mem::replace(&mut view.cursor, new));
+            cx.notify();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            });
+        })
+        .unwrap();
+    drawn.await.unwrap();
+    assert_eq!(shown(), (hotspot.0, hotspot.1, 0xffff_0000));
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 struct CountRenders(Rc<Cell<usize>>);

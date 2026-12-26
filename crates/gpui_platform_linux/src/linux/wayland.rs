@@ -4,6 +4,7 @@ mod cursor;
 mod display;
 mod popup;
 mod serial;
+mod shm;
 mod toplevel_icon;
 mod window;
 
@@ -18,7 +19,7 @@ use gpui::CursorStyle;
 
 pub(super) fn to_shape(style: CursorStyle) -> Shape {
     match style {
-        CursorStyle::Arrow => Shape::Default,
+        CursorStyle::Arrow | CursorStyle::Custom(_) => Shape::Default,
         CursorStyle::IBeam => Shape::Text,
         CursorStyle::Crosshair => Shape::Crosshair,
         CursorStyle::ClosedHand => Shape::Grabbing,

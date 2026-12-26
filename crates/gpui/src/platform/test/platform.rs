@@ -1,8 +1,8 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, ForegroundSession, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, SharedString, SystemNotification, SystemNotificationResponse, Task,
-    WindowAppearance, WindowId, WindowParams,
+    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorId,
+    CursorImage, CursorStyle, ForegroundExecutor, ForegroundSession, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, SharedString, SystemNotification,
+    SystemNotificationResponse, Task, WindowAppearance, WindowId, WindowParams,
     platform::{
         HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 use futures::channel::oneshot;
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
 use std::{
@@ -48,6 +48,7 @@ pub struct TestPlatform {
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Cell<CursorStyle>,
+    registered_cursors: RefCell<FxHashSet<CursorId>>,
     cursor_visible: Cell<bool>,
     clipboards: RefCell<FxHashMap<ClipboardKind, ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -137,6 +138,7 @@ impl TestPlatform {
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
+            registered_cursors: RefCell::default(),
             cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
@@ -586,6 +588,14 @@ impl Platform for TestPlatform {
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
         self.active_cursor.set(style);
+    }
+
+    fn register_cursor(&self, id: CursorId, _image: CursorImage) {
+        self.registered_cursors.borrow_mut().insert(id);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        self.registered_cursors.borrow_mut().remove(&id);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {

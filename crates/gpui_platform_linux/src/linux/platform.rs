@@ -20,20 +20,20 @@ use ashpd::desktop::{
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel::Sender};
 use futures::channel::oneshot;
-use gpui_util::{ResultExt as _, new_std_command};
+use gpui_util::{ResultExt as _, collections::FxHashMap, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{Backend, DisplayConnection, LinuxDispatcher, select_backend};
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    ClipboardReadError, Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession,
-    GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
-    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ClipboardReadError, Coalesced, CursorId, CursorImage, CursorStyle, ForegroundExecutor,
+    ForegroundSession, GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, Pixels, Point, px};
+use gpui::{BackgroundExecutor, BgraImage, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -296,6 +296,8 @@ pub(crate) struct LinuxPlatform {
     loop_handle: LoopHandle<'static, ()>,
     registrations: Vec<RegistrationToken>,
     connection: RefCell<DisplayConnection>,
+    /// Registered again with each new connection, since native cursors belong to one.
+    cursor_images: RefCell<FxHashMap<CursorId, CursorImage>>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
@@ -351,6 +353,7 @@ impl LinuxPlatform {
             loop_handle,
             registrations,
             connection: RefCell::new(connection),
+            cursor_images: RefCell::default(),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -466,6 +469,9 @@ impl LinuxPlatform {
     /// Installs `connection`, then drops the previous one outside the borrow, since dropping a
     /// connection can call back into the platform.
     fn replace_connection(&self, connection: DisplayConnection) {
+        for (id, image) in &*self.cursor_images.borrow() {
+            connection.register_cursor(*id, image.clone());
+        }
         let previous = std::mem::replace(&mut *self.connection.borrow_mut(), connection);
         drop(previous);
         // The app caches the keyboard layout and the displays, which belong to
@@ -1075,6 +1081,16 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().set_cursor_style(style)
     }
 
+    fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.connection.borrow().register_cursor(id, image.clone());
+        self.cursor_images.borrow_mut().insert(id, image);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        self.connection.borrow().remove_cursor(id);
+        self.cursor_images.borrow_mut().remove(&id);
+    }
+
     fn hide_cursor_until_mouse_moves(&self) {
         self.connection.borrow().hide_cursor_until_mouse_moves()
     }
@@ -1453,11 +1469,20 @@ pub(super) fn read_fd_with_deadline(
 pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn premultiplied_bgra(image: &BgraImage) -> Vec<u8> {
+    let mut pixels = image.as_bytes().to_vec();
+    for pixel in pixels.as_chunks_mut().0 {
+        gpui::premultiply(pixel);
+    }
+    pixels
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'static str] {
     // Based on cursor names from chromium:
     // https://github.com/chromium/chromium/blob/d3069cf9c973dc3627fa75f64085c6a86c8f41bf/ui/base/cursor/cursor_factory.cc#L113
     match style {
-        CursorStyle::Arrow => &[DEFAULT_CURSOR_ICON_NAME],
+        CursorStyle::Arrow | CursorStyle::Custom(_) => &[DEFAULT_CURSOR_ICON_NAME],
         CursorStyle::IBeam => &["text", "xterm"],
         CursorStyle::Crosshair => &["crosshair", "cross"],
         CursorStyle::ClosedHand => &["closedhand", "grabbing", "hand2"],

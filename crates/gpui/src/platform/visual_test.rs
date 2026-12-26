@@ -6,9 +6,10 @@
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, Task, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorId, CursorImage,
+    CursorStyle, ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, Task, WindowAppearance,
+    WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -202,6 +203,14 @@ impl Platform for VisualTestPlatform {
 
     fn set_cursor_style(&self, style: CursorStyle) {
         self.platform.set_cursor_style(style)
+    }
+
+    fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.platform.register_cursor(id, image);
+    }
+
+    fn remove_cursor(&self, id: CursorId) {
+        self.platform.remove_cursor(id);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
