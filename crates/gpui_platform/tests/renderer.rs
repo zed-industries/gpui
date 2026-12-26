@@ -8,15 +8,18 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
-    linear_gradient,
+    Corners, DevicePixels, Edges, FontId, GlyphId, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderGlyphParams, RenderImageParams,
+    RenderSvgParams, ScaledPixels, Scene, SharedString, Size, TransformationMatrix,
+    linear_color_stop, linear_gradient, px,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
 /// drivers and gradient dithering without pinning exact rasterizer output.
 const TOLERANCE: u8 = 3;
+
+/// The size of a 1024x1024 texture with four bytes per pixel.
+const FULL_COLOR_TEXTURE_BYTES: usize = 1024 * 1024 * 4;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
@@ -333,8 +336,8 @@ fn images_draw_their_pixels_in_place() -> Result<()> {
 fn removing_a_tile_frees_its_space_for_reuse() -> Result<()> {
     let renderer = headless_renderer()?;
     let atlas = renderer.sprite_atlas();
-    let small = device_size(64, 64);
-    let medium = device_size(500, 500);
+    let small = device_size(32, 32);
+    let medium = device_size(250, 250);
 
     let keeper = insert_blank_image(&*atlas, 1, small)?;
     let removed = insert_blank_image(&*atlas, 2, medium)?;
@@ -370,6 +373,116 @@ fn tiles_too_wide_for_a_shared_texture_get_their_own() -> Result<()> {
     let small = insert_blank_image(&*atlas, 2, device_size(32, 32))?;
     assert_ne!(wide.texture_id, small.texture_id);
     assert_eq!(wide.bounds.size, wide_size);
+    Ok(())
+}
+
+/// Most windows draw few images, so the first texture they share is smaller than the ones
+/// added once it is full.
+#[test]
+fn images_fill_a_small_texture_before_full_size_ones() -> Result<()> {
+    let renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let quarter = device_size(256, 256);
+
+    let first = insert_blank_image(&*atlas, 1, quarter)?;
+    assert!(atlas.texture_bytes(first.texture_id) < FULL_COLOR_TEXTURE_BYTES);
+    for id in 2..=4 {
+        let tile = insert_blank_image(&*atlas, id, quarter)?;
+        assert_eq!(tile.texture_id, first.texture_id);
+    }
+
+    let overflow = insert_blank_image(&*atlas, 5, quarter)?;
+    assert_ne!(overflow.texture_id, first.texture_id);
+    assert!(atlas.texture_bytes(overflow.texture_id) >= FULL_COLOR_TEXTURE_BYTES);
+    Ok(())
+}
+
+/// An image that doesn't fit in the small first texture still draws, whether or not that
+/// texture is there already.
+#[test]
+fn images_larger_than_the_first_texture_draw() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let mut draw = |id, side: i32, color| -> Result<AtlasTile> {
+        let bytes = bgra(color).repeat(side as usize * side as usize);
+        let tile = insert_image(&*atlas, id, device_size(side, side), &bytes)?;
+        let image = renderer
+            .render_scene_to_image(&sprite_scene(tile, side as f32), device_size(side, side))?;
+        let last = side as usize - 1;
+        for (x, y) in [(0, 0), (last, 0), (0, last), (last, last)] {
+            assert_pixel(&image, x, y, color);
+        }
+        Ok(tile)
+    };
+
+    let before = draw(1, 600, RED)?;
+    let small = draw(2, 8, GREEN)?;
+    assert!(atlas.texture_bytes(small.texture_id) < FULL_COLOR_TEXTURE_BYTES);
+    let after = draw(3, 600, BLUE)?;
+    // Small enough to share a texture, but the first one no longer has room.
+    let shared = draw(4, 512, WHITE)?;
+    assert!(atlas.texture_bytes(shared.texture_id) >= FULL_COLOR_TEXTURE_BYTES);
+
+    for tile in [before, after, shared] {
+        assert_ne!(tile.texture_id, small.texture_id);
+    }
+    Ok(())
+}
+
+/// Once every image is gone, the next one starts over with a small texture.
+#[test]
+fn first_image_texture_is_small_again_after_removal() -> Result<()> {
+    let renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let largest_shared = device_size(512, 512);
+
+    let first = insert_blank_image(&*atlas, 1, largest_shared)?;
+    let first_bytes = atlas.texture_bytes(first.texture_id);
+    assert!(first_bytes < FULL_COLOR_TEXTURE_BYTES);
+    let second = insert_blank_image(&*atlas, 2, largest_shared)?;
+    assert_ne!(second.texture_id, first.texture_id);
+
+    // A full-size texture is still there, so its free space is used.
+    atlas.remove(&image_key(1));
+    assert_eq!(atlas.texture_bytes(first.texture_id), 0);
+    let third = insert_blank_image(&*atlas, 3, largest_shared)?;
+    assert_eq!(third.texture_id, second.texture_id);
+
+    atlas.remove(&image_key(2));
+    atlas.remove(&image_key(3));
+    let restarted = insert_blank_image(&*atlas, 4, largest_shared)?;
+    assert_eq!(atlas.texture_bytes(restarted.texture_id), first_bytes);
+    Ok(())
+}
+
+/// Color glyphs don't share textures with images, so they start with a small one too.
+/// Monochrome tiles take a quarter of the memory and start with a full-size texture.
+#[test]
+fn color_glyphs_start_with_a_small_texture() -> Result<()> {
+    let renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let size = device_size(32, 32);
+    let image = insert_blank_image(&*atlas, 1, size)?;
+    let glyph_key = AtlasKey::Glyph(RenderGlyphParams {
+        font_id: FontId(0),
+        glyph_id: GlyphId(1),
+        font_size: px(32.),
+        subpixel_variant: Point::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    });
+    let glyph = atlas
+        .get_or_insert_with(glyph_key, &mut || {
+            Ok(Some((size, Cow::Owned(vec![0; 32 * 32 * 4]))))
+        })?
+        .context("the glyph wasn't added to the atlas")?;
+    assert_ne!(glyph.texture_id, image.texture_id);
+    assert!(atlas.texture_bytes(glyph.texture_id) < FULL_COLOR_TEXTURE_BYTES);
+
+    let icon = insert_svg(&*atlas, "icon", size, &[255; 32 * 32])?;
+    assert!(atlas.texture_bytes(icon.texture_id) >= 1024 * 1024);
     Ok(())
 }
 

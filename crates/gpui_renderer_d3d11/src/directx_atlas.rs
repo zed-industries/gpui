@@ -29,8 +29,38 @@ const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
+/// The size of the first page that color sprites share. Many windows draw only a few of them,
+/// and a color page takes four bytes per pixel. A tile too large for it gets a dedicated texture.
+const FIRST_COLOR_PAGE_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+    height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+};
+
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+/// Returns the size of the next page shared by tiles of this kind.
+fn shared_page_size(
+    textures: &AtlasTextureList<DirectXAtlasTexture>,
+    kind: AtlasTextureKind,
+    is_image: bool,
+) -> Size<DevicePixels> {
+    match kind {
+        AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel => DEFAULT_ATLAS_SIZE,
+        AtlasTextureKind::Polychrome => {
+            let has_page = textures
+                .textures
+                .iter()
+                .flatten()
+                .any(|texture| !texture.dedicated && texture.is_image == is_image);
+            if has_page {
+                DEFAULT_ATLAS_SIZE
+            } else {
+                FIRST_COLOR_PAGE_SIZE
+            }
+        }
+    }
 }
 
 pub(crate) struct DirectXAtlas {
@@ -236,7 +266,12 @@ impl DirectXAtlasTextures {
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
         } else {
-            DEFAULT_ATLAS_SIZE
+            let textures = match kind {
+                AtlasTextureKind::Monochrome => &self.monochrome_textures,
+                AtlasTextureKind::Polychrome => &self.polychrome_textures,
+                AtlasTextureKind::Subpixel => &self.subpixel_textures,
+            };
+            shared_page_size(textures, kind, is_image)
         };
         let pixel_format;
         let bind_flag;

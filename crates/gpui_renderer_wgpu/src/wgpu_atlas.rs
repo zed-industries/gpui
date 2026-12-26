@@ -24,8 +24,38 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
+/// The size of the first page that color sprites share. Many windows draw only a few of them,
+/// and a color page takes four bytes per pixel. A tile too large for it gets a dedicated texture.
+const FIRST_COLOR_PAGE_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+    height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+};
+
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+/// Returns the size of the next page shared by tiles of this kind.
+fn shared_page_size(
+    textures: &AtlasTextureList<WgpuAtlasTexture>,
+    kind: AtlasTextureKind,
+    is_image: bool,
+) -> Size<DevicePixels> {
+    match kind {
+        AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel => DEFAULT_ATLAS_SIZE,
+        AtlasTextureKind::Polychrome => {
+            let has_page = textures
+                .textures
+                .iter()
+                .flatten()
+                .any(|texture| !texture.dedicated && texture.is_image == is_image);
+            if has_page {
+                DEFAULT_ATLAS_SIZE
+            } else {
+                FIRST_COLOR_PAGE_SIZE
+            }
+        }
+    }
 }
 
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -448,7 +478,7 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            shared_page_size(&self.storage[kind], kind, is_image).min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
