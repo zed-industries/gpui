@@ -109,12 +109,16 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         removed
     }
 
+    /// Removes the keys from `start` up to but excluding `end`. Does nothing if `end` is before
+    /// `start`.
     pub fn remove_range(&mut self, start: &impl MapSeekTarget<K>, end: &impl MapSeekTarget<K>) {
         let start = MapSeekTargetAdaptor(start);
         let end = MapSeekTargetAdaptor(end);
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
         let mut new_tree = cursor.slice(&start, Bias::Left);
-        cursor.seek(&end, Bias::Left);
+        if end.cmp(cursor.start(), ()).is_ge() {
+            cursor.seek_forward(&end, Bias::Left);
+        }
         new_tree.append(cursor.suffix(), ());
         drop(cursor);
         self.0 = new_tree;
@@ -468,6 +472,24 @@ mod tests {
         assert_eq!(map.get(&"b"), Some(&2));
         assert_eq!(map.get(&"c"), Some(&3));
         assert_eq!(map.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn test_remove_range() {
+        let map = TreeMap::from_ordered_entries((1..=10).map(|key| (key * 2, ())));
+        for start in 0..=22 {
+            for end in 0..=22 {
+                let mut map = map.clone();
+                map.remove_range(&start, &end);
+                let expected = (1..=10)
+                    .map(|key| key * 2)
+                    .filter(|key| !(start..end).contains(key));
+                assert!(
+                    map.iter().map(|(key, _)| *key).eq(expected),
+                    "{start}..{end}: {map:?}"
+                );
+            }
+        }
     }
 
     #[test]
