@@ -1112,13 +1112,33 @@ impl X11Client {
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
-                window.set_active(true);
                 let mut state = self.0.borrow_mut();
-                state.keyboard_focused_window = Some(event.event);
-                if let Some(handler) = state.xim_handler.as_mut() {
+                // Sync modifier and capslock state from XKB before activating
+                // the window so `on_active_status_change` reads the current
+                // keyboard state instead of whatever was held when focus left.
+                let X11ClientState {
+                    xkb,
+                    modifiers,
+                    last_modifiers_changed_event,
+                    capslock,
+                    last_capslock_changed_event,
+                    keyboard_focused_window,
+                    xim_handler,
+                    ..
+                } = &mut *state;
+                sync_modifiers_from_xkb(
+                    xkb,
+                    modifiers,
+                    last_modifiers_changed_event,
+                    capslock,
+                    last_capslock_changed_event,
+                );
+                *keyboard_focused_window = Some(event.event);
+                if let Some(handler) = xim_handler.as_mut() {
                     handler.window = event.event;
                 }
                 drop(state);
+                window.set_active(true);
                 self.enable_ime();
             }
             Event::FocusOut(event) => {
@@ -1158,31 +1178,29 @@ impl X11Client {
             }
             Event::XkbStateNotify(event) => {
                 let mut state = self.0.borrow_mut();
-                let old_layout = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-                let new_layout = u32::from(event.group);
-                state.xkb.update_mask(
-                    event.base_mods.into(),
-                    event.latched_mods.into(),
-                    event.locked_mods.into(),
-                    event.base_group as u32,
-                    event.latched_group as u32,
-                    event.locked_group.into(),
+                let X11ClientState {
+                    xkb,
+                    modifiers,
+                    last_modifiers_changed_event,
+                    capslock,
+                    last_capslock_changed_event,
+                    keyboard_focused_window,
+                    ..
+                } = &mut *state;
+                let update = apply_xkb_state_notify(
+                    xkb,
+                    &event,
+                    modifiers,
+                    last_modifiers_changed_event,
+                    capslock,
+                    last_capslock_changed_event,
+                    *keyboard_focused_window,
                 );
-                let modifiers = modifiers_from_xkb(&state.xkb);
-                let capslock = capslock_from_xkb(&state.xkb);
-                if state.last_modifiers_changed_event == modifiers
-                    && state.last_capslock_changed_event == capslock
-                {
-                    drop(state);
-                } else {
-                    let focused_window_id = state.keyboard_focused_window?;
-                    state.modifiers = modifiers;
-                    state.last_modifiers_changed_event = modifiers;
-                    state.capslock = capslock;
-                    state.last_capslock_changed_event = capslock;
-                    drop(state);
+                drop(state);
 
-                    let focused_window = self.get_window(focused_window_id)?;
+                if let Some((focused_window_id, modifiers, capslock)) = update.modifiers_changed
+                    && let Some(focused_window) = self.get_window(focused_window_id)
+                {
                     focused_window.handle_input(PlatformInput::ModifiersChanged(
                         ModifiersChangedEvent {
                             modifiers,
@@ -1191,7 +1209,7 @@ impl X11Client {
                     ));
                 }
 
-                if new_layout != old_layout {
+                if update.layout_changed {
                     self.handle_keyboard_layout_change();
                 }
             }
@@ -2917,6 +2935,67 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct XkbStateUpdate {
+    modifiers_changed: Option<(xproto::Window, Modifiers, Capslock)>,
+    layout_changed: bool,
+}
+
+fn sync_modifiers_from_xkb(
+    xkb: &xkbc::State,
+    modifiers: &mut Modifiers,
+    last_modifiers_changed_event: &mut Modifiers,
+    capslock: &mut Capslock,
+    last_capslock_changed_event: &mut Capslock,
+) {
+    let next_modifiers = modifiers_from_xkb(xkb);
+    let next_capslock = capslock_from_xkb(xkb);
+    *modifiers = next_modifiers;
+    *last_modifiers_changed_event = next_modifiers;
+    *capslock = next_capslock;
+    *last_capslock_changed_event = next_capslock;
+}
+
+fn apply_xkb_state_notify(
+    xkb: &mut xkbc::State,
+    event: &xkb::StateNotifyEvent,
+    modifiers: &mut Modifiers,
+    last_modifiers_changed_event: &mut Modifiers,
+    capslock: &mut Capslock,
+    last_capslock_changed_event: &mut Capslock,
+    keyboard_focused_window: Option<xproto::Window>,
+) -> XkbStateUpdate {
+    let old_layout = xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
+    let new_layout = u32::from(event.group);
+    xkb.update_mask(
+        event.base_mods.into(),
+        event.latched_mods.into(),
+        event.locked_mods.into(),
+        event.base_group as u32,
+        event.latched_group as u32,
+        event.locked_group.into(),
+    );
+    let next_modifiers = modifiers_from_xkb(xkb);
+    let next_capslock = capslock_from_xkb(xkb);
+    let modifiers_changed = if *last_modifiers_changed_event == next_modifiers
+        && *last_capslock_changed_event == next_capslock
+    {
+        None
+    } else {
+        // Track modifier and capslock changes while no window has keyboard
+        // focus so the stored state stays current when focus returns.
+        *modifiers = next_modifiers;
+        *last_modifiers_changed_event = next_modifiers;
+        *capslock = next_capslock;
+        *last_capslock_changed_event = next_capslock;
+        keyboard_focused_window.map(|window_id| (window_id, next_modifiers, next_capslock))
+    };
+    XkbStateUpdate {
+        modifiers_changed,
+        layout_changed: new_layout != old_layout,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3327,5 +3406,261 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    fn state_notify_event(
+        base_mods: xproto::ModMask,
+        locked_mods: xproto::ModMask,
+        group: xkb::Group,
+    ) -> xkb::StateNotifyEvent {
+        xkb::StateNotifyEvent {
+            response_type: 0,
+            xkb_type: 0,
+            sequence: 0,
+            time: 0,
+            device_id: 0,
+            mods: base_mods | locked_mods,
+            base_mods,
+            latched_mods: xproto::ModMask::default(),
+            locked_mods,
+            group,
+            base_group: 0,
+            latched_group: 0,
+            locked_group: group,
+            compat_state: xproto::ModMask::default(),
+            grab_mods: xproto::ModMask::default(),
+            compat_grab_mods: xproto::ModMask::default(),
+            lookup_mods: xproto::ModMask::default(),
+            compat_loockup_mods: xproto::ModMask::default(),
+            ptr_btn_state: xproto::KeyButMask::default(),
+            changed: xkb::StatePart::default(),
+            keycode: 0,
+            event_type: 0,
+            request_major: 0,
+            request_minor: 0,
+        }
+    }
+
+    #[test]
+    fn xkb_state_notify_updates_modifiers_and_capslock_while_unfocused() {
+        let keymap = test_keymap("us,ru");
+        let mut xkb = xkbc::State::new(&keymap);
+        let mut modifiers = Modifiers::default();
+        let mut last_modifiers_changed_event = Modifiers::default();
+        let mut capslock = Capslock::default();
+        let mut last_capslock_changed_event = Capslock::default();
+
+        // While no window has keyboard focus, pressing Alt, toggling CapsLock,
+        // and switching layout updates stored state and reports the layout
+        // change without emitting a window ModifiersChanged event.
+        let unfocused_press =
+            state_notify_event(xproto::ModMask::M1, xproto::ModMask::LOCK, xkb::Group::M2);
+        let update = apply_xkb_state_notify(
+            &mut xkb,
+            &unfocused_press,
+            &mut modifiers,
+            &mut last_modifiers_changed_event,
+            &mut capslock,
+            &mut last_capslock_changed_event,
+            None,
+        );
+        assert_eq!(modifiers, Modifiers::alt());
+        assert_eq!(last_modifiers_changed_event, Modifiers::alt());
+        assert_eq!(capslock, Capslock { on: true });
+        assert_eq!(last_capslock_changed_event, Capslock { on: true });
+        assert_eq!(
+            update,
+            XkbStateUpdate {
+                modifiers_changed: None,
+                layout_changed: true,
+            }
+        );
+
+        // Releasing Alt while still unfocused clears the stored modifier.
+        let unfocused_release = state_notify_event(
+            xproto::ModMask::default(),
+            xproto::ModMask::LOCK,
+            xkb::Group::M2,
+        );
+        let update = apply_xkb_state_notify(
+            &mut xkb,
+            &unfocused_release,
+            &mut modifiers,
+            &mut last_modifiers_changed_event,
+            &mut capslock,
+            &mut last_capslock_changed_event,
+            None,
+        );
+        assert_eq!(modifiers, Modifiers::default());
+        assert_eq!(last_modifiers_changed_event, Modifiers::default());
+        assert_eq!(capslock, Capslock { on: true });
+        assert_eq!(last_capslock_changed_event, Capslock { on: true });
+        assert_eq!(
+            update,
+            XkbStateUpdate {
+                modifiers_changed: None,
+                layout_changed: false,
+            }
+        );
+
+        // Once a window is focused, modifier changes produce a ModifiersChanged
+        // event for that window, while duplicate notifications do not.
+        let focused_window_id: xproto::Window = 7;
+        let focused_shift = state_notify_event(
+            xproto::ModMask::SHIFT,
+            xproto::ModMask::LOCK,
+            xkb::Group::M2,
+        );
+        let update = apply_xkb_state_notify(
+            &mut xkb,
+            &focused_shift,
+            &mut modifiers,
+            &mut last_modifiers_changed_event,
+            &mut capslock,
+            &mut last_capslock_changed_event,
+            Some(focused_window_id),
+        );
+        assert_eq!(modifiers, Modifiers::shift());
+        assert_eq!(
+            update,
+            XkbStateUpdate {
+                modifiers_changed: Some((
+                    focused_window_id,
+                    Modifiers::shift(),
+                    Capslock { on: true },
+                )),
+                layout_changed: false,
+            }
+        );
+
+        let duplicate = apply_xkb_state_notify(
+            &mut xkb,
+            &focused_shift,
+            &mut modifiers,
+            &mut last_modifiers_changed_event,
+            &mut capslock,
+            &mut last_capslock_changed_event,
+            Some(focused_window_id),
+        );
+        assert_eq!(
+            duplicate,
+            XkbStateUpdate {
+                modifiers_changed: None,
+                layout_changed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn focus_in_syncs_modifiers_and_capslock_from_xkb_before_activation() {
+        struct MockFocusState {
+            xkb: xkbc::State,
+            modifiers: Modifiers,
+            last_modifiers_changed_event: Modifiers,
+            capslock: Capslock,
+            last_capslock_changed_event: Capslock,
+            keyboard_focused_window: Option<xproto::Window>,
+        }
+
+        let keymap = test_keymap("us");
+        let mut xkb = xkbc::State::new(&keymap);
+        let alt_mask = u16::from(xproto::ModMask::M1) as xkbc::ModMask;
+        let lock_mask = u16::from(xproto::ModMask::LOCK) as xkbc::ModMask;
+        xkb.update_mask(alt_mask, 0, lock_mask, 0, 0, 0);
+
+        // Start with stale stored state while XKB already reflects Alt held and CapsLock on.
+        let state = RefCell::new(MockFocusState {
+            xkb,
+            modifiers: Modifiers::control(),
+            last_modifiers_changed_event: Modifiers::control(),
+            capslock: Capslock { on: false },
+            last_capslock_changed_event: Capslock { on: false },
+            keyboard_focused_window: None,
+        });
+
+        let focused_window_id: xproto::Window = 42;
+        {
+            let mut state = state.borrow_mut();
+            let MockFocusState {
+                xkb,
+                modifiers,
+                last_modifiers_changed_event,
+                capslock,
+                last_capslock_changed_event,
+                keyboard_focused_window,
+            } = &mut *state;
+            sync_modifiers_from_xkb(
+                xkb,
+                modifiers,
+                last_modifiers_changed_event,
+                capslock,
+                last_capslock_changed_event,
+            );
+            *keyboard_focused_window = Some(focused_window_id);
+        }
+
+        // Mirrors `window.set_active(true)` reading `platform_window.modifiers()`
+        // and `platform_window.capslock()` after the mutable borrow is released.
+        let (active_modifiers, active_capslock) = {
+            let state = state.borrow();
+            (state.modifiers, state.capslock)
+        };
+        assert_eq!(active_modifiers, Modifiers::alt());
+        assert_eq!(active_capslock, Capslock { on: true });
+
+        // Because `last_modifiers_changed_event` and `last_capslock_changed_event`
+        // were synced too, a matching XkbStateNotify does not re-emit, and
+        // releasing Alt immediately reports the release to the focused window.
+        let mut state = state.borrow_mut();
+        let MockFocusState {
+            xkb,
+            modifiers,
+            last_modifiers_changed_event,
+            capslock,
+            last_capslock_changed_event,
+            keyboard_focused_window,
+        } = &mut *state;
+        let same_state =
+            state_notify_event(xproto::ModMask::M1, xproto::ModMask::LOCK, xkb::Group::M1);
+        assert_eq!(
+            apply_xkb_state_notify(
+                xkb,
+                &same_state,
+                modifiers,
+                last_modifiers_changed_event,
+                capslock,
+                last_capslock_changed_event,
+                *keyboard_focused_window,
+            ),
+            XkbStateUpdate {
+                modifiers_changed: None,
+                layout_changed: false,
+            }
+        );
+
+        let release_alt = state_notify_event(
+            xproto::ModMask::default(),
+            xproto::ModMask::LOCK,
+            xkb::Group::M1,
+        );
+        assert_eq!(
+            apply_xkb_state_notify(
+                xkb,
+                &release_alt,
+                modifiers,
+                last_modifiers_changed_event,
+                capslock,
+                last_capslock_changed_event,
+                *keyboard_focused_window,
+            ),
+            XkbStateUpdate {
+                modifiers_changed: Some((
+                    focused_window_id,
+                    Modifiers::default(),
+                    Capslock { on: true },
+                )),
+                layout_changed: false,
+            }
+        );
     }
 }
