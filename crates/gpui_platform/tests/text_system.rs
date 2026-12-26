@@ -19,7 +19,6 @@ use std::{
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 /// A weight axis from 100 to 900 and no named instances; covers "m" and "l".
-#[cfg(not(target_os = "windows"))]
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
@@ -258,10 +257,6 @@ fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
 }
 
 /// A variable font is drawn at a weight between its named instances.
-///
-/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
-/// until #420.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -285,10 +280,6 @@ fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
 }
 
 /// A variable font without named instances is drawn at the requested weight.
-///
-/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
-/// until #420.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -313,7 +304,6 @@ fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<
 
 /// Text laid out in a variable font is drawn at the requested weight, not only the glyphs looked
 /// up in it directly.
-#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_lays_out_text_at_the_requested_weight() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -1609,10 +1599,9 @@ fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
 
 /// A variable fallback font is drawn at the requested weight when the font lacks it.
 ///
-/// DirectWrite provides only a variable font's named instances, and Core Text draws a fallback
-/// font at the weight of the font it falls back from, so this holds only for cosmic-text, used on
-/// Linux and the web, until #418 and #420.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Core Text draws a fallback font at the weight of the font it falls back from, so this isn't
+/// checked on macOS until #418.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -1654,6 +1643,55 @@ fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
         widths.is_sorted_by(|a, b| a < b),
         "fallback stems at 100, 400 and 900 should widen, got {widths:?}"
     );
+    Ok(())
+}
+
+/// A static fallback font is laid out with the face it is drawn with when it falls back from a
+/// variable font.
+///
+/// Core Text draws a fallback font at the weight of the font it falls back from, so this isn't
+/// checked on macOS until #418.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn static_fallback_fonts_of_a_variable_font_keep_their_own_advances() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(WEIGHT_AXIS_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    for (weight, face_weight) in [
+        (FontWeight::NORMAL, FontWeight::NORMAL),
+        (FontWeight::BOLD, FontWeight::BOLD),
+        (FontWeight::BLACK, FontWeight::BOLD),
+    ] {
+        let font_id = text_system.font_id(&Font {
+            weight,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+            ..font("GpuiTestWeightAxis")
+        })?;
+        let fallback_id = text_system.font_id(&Font {
+            weight: face_weight,
+            ..font("GpuiTestFallback")
+        })?;
+        let layout = text_system.layout_line("ly", px(16.), &[FontRun { font_id, len: 2 }]);
+
+        let drawn = shaped_glyph_at(&*text_system, &layout, 1);
+        assert_eq!(
+            drawn,
+            expected_glyph(&*text_system, fallback_id, 'y'),
+            "face at {weight:?}"
+        );
+        let run = layout.runs.last().context("no fallback run")?;
+        let glyph = run.glyphs.last().context("no fallback glyph")?;
+        let units = text_system.font_metrics(run.font_id).units_per_em as f32;
+        let advance = text_system.advance(run.font_id, glyph.id)?.width / units * 16.;
+        let laid_out = layout.width - glyph.position.x;
+        assert!(
+            (laid_out - px(advance)).abs() < px(0.01),
+            "'y' at {weight:?} is laid out {laid_out:?} wide and drawn {advance} wide"
+        );
+    }
     Ok(())
 }
 
