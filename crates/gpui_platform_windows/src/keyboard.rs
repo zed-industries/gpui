@@ -1,8 +1,9 @@
 use crate::util::HiLoWord;
 use anyhow::Result;
 use gpui_util::collections::FxHashMap;
+use smallvec::SmallVec;
 use std::rc::Rc;
-use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyState, GetKeyboardLayoutNameW, GetKeyboardState, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC,
@@ -306,6 +307,54 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
         key_char,
         result_c != result_c_no_modifiers || c != c_no_modifiers,
     )
+}
+
+/// Returns the UTF-16 units that `TranslateMessage` would post for a key press, or none
+/// if it types nothing or is itself a dead key.
+///
+/// With `keep_dead_key`, a pending dead key stays pending. Without it, Windows updates the
+/// dead key as `TranslateMessage` does.
+fn typed_units(wparam: WPARAM, lparam: LPARAM, keep_dead_key: bool) -> SmallVec<[u16; 8]> {
+    let mut keyboard_state = [0u8; 256];
+    let mut buffer = [0u16; 8];
+    // SAFETY: Both buffers are live and writable for the duration of their calls.
+    let len = unsafe {
+        if GetKeyboardState(&mut keyboard_state).is_err() {
+            return SmallVec::new();
+        }
+        ToUnicode(
+            wparam.loword().into(),
+            lparam.hiword().into(),
+            Some(&keyboard_state),
+            &mut buffer,
+            if keep_dead_key { 0x4 } else { 0 },
+        )
+    };
+    buffer.into_iter().take(len.max(0) as usize).collect()
+}
+
+/// Ends a pending dead key if this key press types a control character after its accent,
+/// as Backspace, Enter, Escape and Tab do. Returns the accent.
+pub(crate) fn take_accent_before_control_key(wparam: WPARAM, lparam: LPARAM) -> SmallVec<[u16; 8]> {
+    let mut units = typed_units(wparam, lparam, true);
+    let control = units
+        .pop()
+        .and_then(|unit| char::from_u32(unit.into()))
+        .is_some_and(char::is_control);
+    if !control || units.is_empty() {
+        return SmallVec::new();
+    }
+    typed_units(wparam, lparam, false);
+    units
+}
+
+/// Ends a pending dead key as `TranslateMessage` would for this key press, without typing.
+/// Keys that type nothing, such as the arrows, leave it pending.
+pub(crate) fn end_dead_key(wparam: WPARAM, lparam: LPARAM) {
+    // A handled key that is a dead key itself must not become pending.
+    if !typed_units(wparam, lparam, true).is_empty() {
+        typed_units(wparam, lparam, false);
+    }
 }
 
 #[inline]

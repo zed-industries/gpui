@@ -43,7 +43,7 @@ use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
-use crate::keyboard::WindowsKeyboardLayout;
+use crate::keyboard::{WindowsKeyboardLayout, end_dead_key, take_accent_before_control_key};
 use crate::messages::{
     WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST,
     WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_REFRESH_CURSOR,
@@ -1233,9 +1233,24 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.windows
-            .get(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+        let Some(window) = self.windows.get(msg.hwnd) else {
+            return false;
+        };
+        // Windows ends a pending dead key in `TranslateMessage`, which is skipped for keys
+        // the app handles. Backspace, Enter, Escape and Tab first type its accent.
+        if msg.message == WM_KEYDOWN {
+            for unit in take_accent_before_control_key(msg.wParam, msg.lParam) {
+                window.handle_char_msg(WPARAM(unit.into()));
+                if !window.is_registered() {
+                    return true;
+                }
+            }
+        }
+        let handled = window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0);
+        if handled {
+            end_dead_key(msg.wParam, msg.lParam);
+        }
+        handled
     }
 
     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.

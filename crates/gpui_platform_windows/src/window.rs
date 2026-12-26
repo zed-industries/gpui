@@ -718,7 +718,7 @@ impl WindowsWindowInner {
             .detach();
     }
 
-    fn is_registered(&self) -> bool {
+    pub(crate) fn is_registered(&self) -> bool {
         !self.destroyed.get()
             && self
                 .resources
