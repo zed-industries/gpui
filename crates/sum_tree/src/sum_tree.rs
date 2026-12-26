@@ -1706,6 +1706,8 @@ mod tests {
                         assert_eq!(cursor.next_item(), None);
                     }
 
+                    assert_eq!(cursor.clone().suffix().items(()), reference_items[pos..]);
+
                     if i < 5 {
                         cursor.next();
                         if pos < reference_items.len() {
@@ -1893,6 +1895,20 @@ mod tests {
         assert_eq!(cursor.prev_item(), None);
         assert_eq!(cursor.next_item(), Some(&1));
         assert_eq!(cursor.start().sum, 0);
+
+        // Seeking forward from before the first item starts at the first item.
+        assert_eq!(cursor.clone().suffix().items(()), tree.items(()));
+        assert_eq!(
+            cursor.clone().slice(&Count(2), Bias::Right).items(()),
+            [1, 2]
+        );
+        assert_eq!(
+            cursor.clone().summary::<_, Sum>(&Count(2), Bias::Right),
+            Sum(3)
+        );
+        let mut sought = cursor.clone();
+        assert!(sought.seek_forward(&Count(2), Bias::Right));
+        assert_eq!(sought.item(), Some(&3));
 
         cursor.next();
         assert_eq!(cursor.item(), Some(&1));
