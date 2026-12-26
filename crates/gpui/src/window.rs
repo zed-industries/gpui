@@ -11028,23 +11028,23 @@ mod tests {
         );
     }
 
+    struct FileDropView(Rc<RefCell<Vec<PathBuf>>>);
+
+    impl Render for FileDropView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().on_drop({
+                let observed_drops = self.0.clone();
+                move |paths: &ExternalPaths, _, _| {
+                    observed_drops
+                        .borrow_mut()
+                        .extend(paths.paths().iter().cloned())
+                }
+            })
+        }
+    }
+
     #[gpui::test]
     fn test_external_file_drop_after_key_down(cx: &mut TestAppContext) {
-        struct FileDropView(Rc<RefCell<Vec<PathBuf>>>);
-
-        impl Render for FileDropView {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().size_full().on_drop({
-                    let observed_drops = self.0.clone();
-                    move |paths: &ExternalPaths, _, _| {
-                        observed_drops
-                            .borrow_mut()
-                            .extend(paths.paths().iter().cloned())
-                    }
-                })
-            }
-        }
-
         let observed_drops = Rc::new(RefCell::new(Vec::new()));
         let window: AnyWindowHandle = cx
             .add_window({
@@ -11083,6 +11083,355 @@ mod tests {
             "failed to drop files: {update_result:?}"
         );
         assert_eq!(observed_drops.borrow().as_slice(), [dropped_path]);
+    }
+
+    #[gpui::test]
+    fn test_external_file_drag_target_closes(cx: &mut TestAppContext) {
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let target: AnyWindowHandle = cx.add_window(|_, _| crate::EmptyView).into();
+        let unrelated: AnyWindowHandle = cx.add_window(|_, _| crate::EmptyView).into();
+        let destination: AnyWindowHandle = cx
+            .add_window({
+                let observed_drops = observed_drops.clone();
+                move |_, _| FileDropView(observed_drops)
+            })
+            .into();
+        let position = point(px(30.), px(30.));
+        let old_path = PathBuf::from("/tmp/closed-target-drag");
+        let new_path = PathBuf::from("/tmp/new-target-drag");
+
+        cx.update_window(target, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths([old_path.clone()].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+
+        cx.update_window(unrelated, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(cx.update(|cx| cx.has_active_drag()));
+
+        cx.update_window(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(!cx.update(|cx| cx.has_active_drag()));
+
+        cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths([new_path.clone()].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_drops.borrow().as_slice(), [new_path]);
+    }
+
+    #[gpui::test]
+    fn test_external_file_drag_keeps_its_current_target(cx: &mut TestAppContext) {
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let previous: AnyWindowHandle = cx.add_window(|_, _| crate::EmptyView).into();
+        let current: AnyWindowHandle = cx
+            .add_window({
+                let observed_drops = observed_drops.clone();
+                move |_, _| FileDropView(observed_drops)
+            })
+            .into();
+        let position = point(px(30.), px(30.));
+        let path = PathBuf::from("/tmp/transferred-target-drag");
+
+        for target in [previous, current] {
+            cx.update_window(target, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    FileDropEvent::Entered {
+                        position,
+                        paths: ExternalPaths([path.clone()].into_iter().collect()),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
+
+        cx.update_window(previous, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            window.remove_window();
+        })
+        .unwrap();
+
+        cx.update_window(current, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_drops.borrow().as_slice(), [path]);
+    }
+
+    struct ClosingDropView<T> {
+        target: Rc<Cell<Option<AnyWindowHandle>>>,
+        observed_drops: Rc<RefCell<Vec<PathBuf>>>,
+        drag_type: std::marker::PhantomData<T>,
+    }
+
+    impl<T: 'static> Render for ClosingDropView<T> {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .drag_over::<T>({
+                    let target = self.target.clone();
+                    move |style, _, _, cx| {
+                        if let Some(target) = target.take() {
+                            cx.update_window(target, |_, window, _| window.remove_window())
+                                .unwrap();
+                        }
+                        style
+                    }
+                })
+                .on_drop({
+                    let observed_drops = self.observed_drops.clone();
+                    move |paths: &ExternalPaths, _, _| {
+                        observed_drops
+                            .borrow_mut()
+                            .extend(paths.paths().iter().cloned());
+                    }
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn test_external_file_drag_target_closes_during_styling(cx: &mut TestAppContext) {
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let target: AnyWindowHandle = cx.add_window(|_, _| crate::EmptyView).into();
+        let target_to_close = Rc::new(Cell::new(Some(target)));
+        let destination: AnyWindowHandle = cx
+            .add_window({
+                let target = target_to_close.clone();
+                let observed_drops = observed_drops.clone();
+                move |_, _| ClosingDropView {
+                    target,
+                    observed_drops,
+                    drag_type: std::marker::PhantomData::<ExternalPaths>,
+                }
+            })
+            .into();
+        let position = point(px(30.), px(30.));
+        let new_path = PathBuf::from("/tmp/drag-after-style-closes-target");
+
+        cx.update_window(target, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths(
+                        [PathBuf::from("/tmp/drag-closed-by-style")]
+                            .into_iter()
+                            .collect(),
+                    ),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+
+        cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(target_to_close.get().is_none());
+
+        cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position,
+                    paths: ExternalPaths([new_path.clone()].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_drops.borrow().as_slice(), [new_path]);
+    }
+
+    fn promote_file_drag(cx: &mut TestAppContext, path: PathBuf) -> Drag {
+        let drag = start_drag(cx, path, true);
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(-1.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        drag
+    }
+
+    fn enter_file_drag(cx: &mut TestAppContext, target: AnyWindowHandle, path: PathBuf) {
+        cx.update_window(target, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths([path].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_restored_file_drag_survives_previous_target_exit(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/tmp/restored-after-target-exit");
+        let source = promote_file_drag(cx, path.clone());
+        let target: AnyWindowHandle = cx.add_window(|_, _| crate::EmptyView).into();
+
+        enter_file_drag(cx, target, path.clone());
+        enter_file_drag(cx, source.window, path.clone());
+
+        cx.update_window(target, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.update_window(source.window, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Submit {
+                    position: point(px(30.), px(30.)),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+
+        assert_eq!(source.observed_drops.borrow().as_slice(), [path]);
+    }
+
+    #[gpui::test]
+    fn test_restored_file_drag_source_closes_during_styling(cx: &mut TestAppContext) {
+        let source_path = PathBuf::from("/tmp/restored-source-closed-by-style");
+        let source = promote_file_drag(cx, source_path.clone());
+        enter_file_drag(cx, source.window, source_path);
+
+        let target_to_close = Rc::new(Cell::new(Some(source.window)));
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let destination: AnyWindowHandle = cx
+            .add_window({
+                let target = target_to_close.clone();
+                let observed_drops = observed_drops.clone();
+                move |_, _| ClosingDropView {
+                    target,
+                    observed_drops,
+                    drag_type: std::marker::PhantomData::<PathBuf>,
+                }
+            })
+            .into();
+        let position = point(px(30.), px(30.));
+
+        cx.update_window(destination, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(target_to_close.get().is_none());
+
+        let new_path = PathBuf::from("/tmp/new-drag-after-source-closed");
+        enter_file_drag(cx, destination, new_path.clone());
+        cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_drops.borrow().as_slice(), [new_path]);
+    }
+
+    enum EndOldDrag {
+        Ended,
+        SourceClosed,
+    }
+
+    fn new_file_drag_survives_old_session(cx: &mut TestAppContext, end: EndOldDrag) {
+        let old_path = PathBuf::from("/tmp/consumed-platform-drag");
+        let source = promote_file_drag(cx, old_path.clone());
+        enter_file_drag(cx, source.window, old_path.clone());
+        let position = point(px(30.), px(30.));
+        cx.update_window(source.window, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+        assert_eq!(source.observed_drops.borrow().as_slice(), [old_path]);
+
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let destination: AnyWindowHandle = cx
+            .add_window({
+                let observed_drops = observed_drops.clone();
+                move |_, _| FileDropView(observed_drops)
+            })
+            .into();
+        let new_path = PathBuf::from("/tmp/new-external-drag");
+        enter_file_drag(cx, destination, new_path.clone());
+
+        cx.update_window(source.window, |_, window, cx| match end {
+            EndOldDrag::Ended => {
+                window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            }
+            EndOldDrag::SourceClosed => window.remove_window(),
+        })
+        .unwrap();
+        cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        })
+        .unwrap();
+
+        assert_eq!(observed_drops.borrow().as_slice(), [new_path]);
+    }
+
+    #[gpui::test]
+    fn test_new_external_file_drag_survives_old_platform_end(cx: &mut TestAppContext) {
+        new_file_drag_survives_old_session(cx, EndOldDrag::Ended);
+    }
+
+    #[gpui::test]
+    fn test_new_external_file_drag_survives_old_source_close(cx: &mut TestAppContext) {
+        new_file_drag_survives_old_session(cx, EndOldDrag::SourceClosed);
     }
 
     struct FocusForwarder {
