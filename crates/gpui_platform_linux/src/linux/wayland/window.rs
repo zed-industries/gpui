@@ -472,6 +472,14 @@ impl WaylandSurfaceState {
         }
     }
 
+    fn xdg_popup(&self) -> Option<&xdg_popup::XdgPopup> {
+        if let WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_popup, .. }) = self {
+            Some(xdg_popup)
+        } else {
+            None
+        }
+    }
+
     fn layer_surface(&self) -> Option<&zwlr_layer_surface_v1::ZwlrLayerSurfaceV1> {
         if let WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState { layer_surface, .. }) =
             self
@@ -792,6 +800,7 @@ pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
+        self.0.dismiss_child_popups();
 
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
@@ -954,6 +963,28 @@ impl WaylandWindowStatePtr {
     pub(crate) fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
+    }
+
+    /// Destroys the popup roles of this window's popups, innermost first. A popup can only be
+    /// destroyed while it's the topmost one, so its children can't wait for their windows to drop.
+    fn dismiss_child_popups(&self) {
+        let state = self.state.borrow();
+        let Some(client) = state.client.try_get_client() else {
+            return;
+        };
+        let children = state.children.keys().cloned().collect::<Vec<_>>();
+        drop(state);
+
+        for child in children {
+            let Some(window) = get_window(&mut client.borrow_mut(), &child) else {
+                continue;
+            };
+            let xdg_popup = window.state.borrow().surface_state.xdg_popup().cloned();
+            if let Some(xdg_popup) = xdg_popup {
+                window.dismiss_child_popups();
+                xdg_popup.destroy();
+            }
+        }
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
