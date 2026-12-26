@@ -523,16 +523,37 @@ impl WgpuRenderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
+            present_mode: Self::resolve_present_mode(
+                config.preferred_present_mode,
+                &surface_caps.present_modes,
+            ),
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: formats.view_formats(),
         };
 
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
+    }
+
+    /// Picks the present mode for a surface: `preferred` when the surface supports it,
+    /// otherwise `Fifo`, which every surface supports. Some drivers (for example wgpu's GL
+    /// backend on older Android phones) offer only `Fifo`, and configuring a surface with a
+    /// mode it does not support is an error.
+    fn resolve_present_mode(
+        preferred: Option<wgpu::PresentMode>,
+        supported: &[wgpu::PresentMode],
+    ) -> wgpu::PresentMode {
+        match preferred {
+            Some(mode) if supported.contains(&mode) => mode,
+            Some(mode) => {
+                log::info!(
+                    "Present mode {mode:?} is not supported by the surface (supported: \
+                     {supported:?}); falling back to Fifo"
+                );
+                wgpu::PresentMode::Fifo
+            }
+            None => wgpu::PresentMode::Fifo,
+        }
     }
 
     fn new_internal(
@@ -2231,8 +2252,20 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        // The new surface may support other present modes than the first one did (a surface
+        // that offers only Fifo rejects Mailbox), so check its capabilities. Without an adapter,
+        // the surface keeps the present mode it was last configured with.
         if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
+            let supported = self.context.as_ref().and_then(|context| {
+                context
+                    .borrow()
+                    .as_ref()
+                    .map(|context| surface.get_capabilities(&context.adapter).present_modes)
+            });
+            if let Some(supported) = supported {
+                self.surface_config.present_mode =
+                    Self::resolve_present_mode(Some(mode), &supported);
+            }
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
@@ -3315,5 +3348,41 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+
+    #[test]
+    fn resolve_present_mode_keeps_a_supported_preferred_mode() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+
+        assert_eq!(
+            WgpuRenderer::resolve_present_mode(Some(Mailbox), &[Fifo, Mailbox]),
+            Mailbox
+        );
+        assert_eq!(
+            WgpuRenderer::resolve_present_mode(Some(Fifo), &[Fifo, Mailbox]),
+            Fifo
+        );
+    }
+
+    #[test]
+    fn resolve_present_mode_falls_back_to_fifo_when_unsupported() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+
+        // A surface that offers only Fifo, as some GL drivers on Android do.
+        assert_eq!(
+            WgpuRenderer::resolve_present_mode(Some(Mailbox), &[Fifo]),
+            Fifo
+        );
+    }
+
+    #[test]
+    fn resolve_present_mode_is_fifo_without_a_preference() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+
+        assert_eq!(
+            WgpuRenderer::resolve_present_mode(None, &[Fifo, Mailbox]),
+            Fifo
+        );
+        assert_eq!(WgpuRenderer::resolve_present_mode(None, &[]), Fifo);
     }
 }
