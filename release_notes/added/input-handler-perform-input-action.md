@@ -1,0 +1,1 @@
+gpui: Add `InputHandler::perform_input_action` (and `EntityInputHandler::perform_input_action`), called when the software keyboard's confirm key is pressed, with the `TextInputAction` the focused region advertised. The default inserts a line break, as before. The iOS backend calls it; other platforms still deliver the key as a line break.
