@@ -243,6 +243,25 @@ fn images_sample_only_inside_their_tile() -> Result<()> {
     Ok(())
 }
 
+/// Filtering weights each texel by its own alpha before blending over black.
+#[test]
+fn enlarged_images_filter_colors_in_proportion_to_alpha() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let transparent_blue = [0, 0, 255, 0];
+    let quarter_blue = [0, 0, 255, 64];
+    let bytes = [RED, transparent_blue, RED, quarter_blue]
+        .map(bgra)
+        .concat();
+    let tile = insert_image(&*atlas, 1, device_size(2, 2), &bytes)?;
+
+    // An odd width puts the center pixel halfway between the two columns.
+    let image = renderer.render_scene_to_image(&sprite_scene(tile, 65.), device_size(65, 65))?;
+    assert_pixel(&image, 32, 4, [128, 0, 0, 255]);
+    assert_pixel(&image, 32, 60, [128, 0, 32, 255]);
+    Ok(())
+}
+
 #[test]
 fn svg_dimensions_follow_the_atlas_tile() -> Result<()> {
     let renderer = headless_renderer()?;

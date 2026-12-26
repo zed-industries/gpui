@@ -1007,6 +1007,10 @@ impl WgpuRendererCore {
             None
         };
 
+        let poly_sprite_target = wgpu::ColorTargetState {
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ..color_target
+        };
         let poly_sprites = create_pipeline(
             "poly_sprites",
             "vs_poly_sprite",
@@ -1015,7 +1019,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            &[Some(poly_sprite_target)],
             false,
             &shader_module,
         );

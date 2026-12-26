@@ -1526,7 +1526,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+        return color * input.opacity;
     }
 
     if (input.grayscale != 0u) {
@@ -1534,7 +1534,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     }
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
         vec4_to_corners(input.corner_radii));
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return color * (input.opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces --- //

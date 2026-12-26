@@ -759,7 +759,7 @@ fragment float4 polychrome_sprite_fragment(
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return float4(color.rgb, color.a * input.opacity);
+    return color * input.opacity;
   }
 
   PolychromeSprite sprite = sprites[input.sprite_id];
@@ -771,8 +771,7 @@ fragment float4 polychrome_sprite_fragment(
   }
   float distance =
       quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-  color.a *= input.opacity * saturate(0.5 - distance);
-  return color;
+  return color * (input.opacity * saturate(0.5 - distance));
 }
 
 struct PathTileFragmentInput {
