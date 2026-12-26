@@ -7924,7 +7924,12 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                // The bounds are the node's visible part, so the click lands on the node. A node
+                // with no visible part is not clicked: the click would go to whatever is drawn
+                // on the edge it lies beyond.
+                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied()
+                    && !bounds.is_empty()
+                {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,

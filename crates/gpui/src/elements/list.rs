@@ -2046,8 +2046,9 @@ mod test {
             assert_eq!(update.focus, children[2]);
 
             // The new viewport starts 10 px into item 0. Both AccessKit and
-            // GPUI's action dispatch must use the post-scroll positions.
-            for (id, top) in children.iter().zip([-10., 10., 30., 50.]) {
+            // GPUI's action dispatch must use the post-scroll positions. Item 0 is cut
+            // at the list's top edge, so its node starts there.
+            for (id, top) in children.iter().zip([0., 10., 30., 50.]) {
                 let item = nodes[id];
                 assert_eq!(item.role(), Role::ListItem);
                 assert_eq!(window.a11y.node_bounds[id].top(), px(top));
