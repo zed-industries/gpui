@@ -1326,19 +1326,27 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                // SAFETY: `GetActiveWindow` queries the calling thread's active window with no pointers.
+                if !this.is_registered() || this.hwnd == unsafe { GetActiveWindow() } {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
                 };
-                unsafe { FlashWindowEx(&info).ok().log_err() };
+                // SAFETY: `this` is registered on this UI thread and `info` lives for the call.
+                let _ = unsafe { FlashWindowEx(&info) };
             })
             .detach();
     }
@@ -1397,12 +1405,19 @@ impl PlatformWindow for WindowsWindow {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
-                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                if !this.is_registered() {
+                    return;
+                }
+                // SAFETY: `this` is registered on this UI thread and the command takes no pointers.
+                unsafe { ShowWindowAsync(this.hwnd, SW_MINIMIZE).ok().log_err() };
             })
             .detach();
     }
