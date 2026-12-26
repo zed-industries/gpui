@@ -100,6 +100,15 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn compose_above_child_windows(&mut self) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.compose_above_child_windows(),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("native views need a renderer"),
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         _scene: &Scene,
