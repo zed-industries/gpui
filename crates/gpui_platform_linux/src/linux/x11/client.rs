@@ -2251,7 +2251,7 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
 }
 
 /// XI2 reports pointer coordinates in FP16.16 fixed point: whole pixels in the
-/// high 16 bits and 65536ths of a pixel in the low 16.
+/// high 16 bits and the fraction in the low 16, so one pixel is 65536 units.
 fn xi2_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
     let logical = |value: xinput::Fp1616| px(value as f32 / 65536.0 / scale_factor);
     point(logical(x), logical(y))
