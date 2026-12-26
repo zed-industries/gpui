@@ -103,7 +103,7 @@ struct Queue {
 impl Queue {
     fn pop(&mut self, kind: TurnKind) -> Option<QueuedTask> {
         let index = match kind {
-            TurnKind::Any => 0,
+            TurnKind::Any => return self.messages.pop_front(),
             TurnKind::Normal => self.messages.iter().position(|queued| match queued.lane {
                 Lane::Normal => true,
                 Lane::Idle { deadline: _ } => false,
@@ -186,11 +186,12 @@ impl Inbox {
         self.enqueue(queued, dispatch, VecDeque::push_front);
     }
 
+    #[inline]
     fn enqueue(
         &self,
         queued: QueuedTask,
         notify_dispatch: LocalDispatch,
-        insert: fn(&mut VecDeque<QueuedTask>, QueuedTask),
+        insert: impl Fn(&mut VecDeque<QueuedTask>, QueuedTask),
     ) {
         let action = {
             let mut queue = self.queue.lock();

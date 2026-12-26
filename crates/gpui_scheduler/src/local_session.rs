@@ -267,6 +267,7 @@ impl LocalSession {
     }
 
     /// Takes a turn of any kind, which polls at most one task.
+    #[inline]
     pub fn turn(&self) {
         if let Some(turn) = self.next_turn(TurnKind::Any) {
             turn.run();
@@ -279,6 +280,7 @@ impl LocalSession {
     /// Threads with idle time request [`TurnKind::Normal`] and
     /// [`TurnKind::Idle`] to match the policy of each notification. Others
     /// request [`TurnKind::Any`].
+    #[inline]
     pub fn next_turn(&self, kind: TurnKind) -> Option<Turn<'_>> {
         match self.0.inbox.next(kind) {
             Next::Task(queued) => return Some(Turn::new(&self.0, queued)),
@@ -316,6 +318,7 @@ pub struct Turn<'a> {
 type PendingWork = (Rc<SessionState>, QueuedTask);
 
 impl<'a> Turn<'a> {
+    #[inline]
     fn new(session: &'a Rc<SessionState>, queued: QueuedTask) -> Self {
         Self {
             session,
@@ -332,6 +335,7 @@ impl<'a> Turn<'a> {
     }
 
     /// Polls the task, or drops it if it was cancelled or can't be woken anymore.
+    #[inline]
     pub fn run(self) {
         let Self { session, work } = self;
         let (state, queued) = DropGuard::dismiss(work);
@@ -460,6 +464,7 @@ impl SessionState {
         Rc::strong_count(self) == 1 && self.tasks.get().is_empty() && self.inbox.is_unused()
     }
 
+    #[inline]
     fn end_turn(self: &Rc<Self>) {
         match self.lifetime {
             Lifetime::Owner => {}

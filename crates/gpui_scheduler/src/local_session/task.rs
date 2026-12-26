@@ -432,7 +432,31 @@ unsafe fn release_finished_ref(raw: NonNull<TaskHeader>) {
 /// - The caller must transfer ownership of 1 `REF_ONE` token to this call.
 /// - If `CLOSING_STAGE | FUTURE_GONE` is set and this is the final lifetime token,
 ///   `Stage` must already be `Stage::Empty` and `awaiter` must be `None`.
+#[inline]
 unsafe fn release_ref(raw: NonNull<TaskHeader>) {
+    // SAFETY: Caller owns 1 `REF_ONE` on `raw`, keeping `TaskHeader` alive until the CAS below succeeds.
+    let header = unsafe { raw.as_ref() };
+    let current = header.state.load(Relaxed);
+    // Another reference outlives this one, so nothing needs cleaning up.
+    if (current & REF_MASK) >= 2 * REF_ONE
+        && header
+            .state
+            .compare_exchange_weak(current, current - REF_ONE, Release, Relaxed)
+            .is_ok()
+    {
+        return;
+    }
+    // SAFETY: The fast path failed without consuming the caller's `REF_ONE`, which transfers here.
+    unsafe { release_ref_slow(raw) }
+}
+
+/// The part of [`release_ref`] that can cancel or deallocate the task.
+///
+/// # Safety
+///
+/// Same as [`release_ref`].
+#[inline(never)]
+unsafe fn release_ref_slow(raw: NonNull<TaskHeader>) {
     // SAFETY: Caller owns 1 `REF_ONE` on `raw`, keeping `TaskHeader` alive until the CAS below succeeds.
     let header = unsafe { raw.as_ref() };
     let vtable = header.vtable;

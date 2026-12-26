@@ -10,8 +10,12 @@ use std::{
     future,
     hint::black_box,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Poll, Waker},
+    thread,
     time::Duration,
 };
 
@@ -152,10 +156,12 @@ fn bench_wake_and_poll(c: &mut Criterion<BenchMeasurement>) {
         drop(waker_rx);
 
         let report = MetricReport::new();
+        let ran = Cell::new(false);
         group.bench_with_input(
             BenchmarkId::new("wake_by_ref", live_tasks),
             &live_tasks,
             |b, _| {
+                ran.set(true);
                 report.iter(b, || {
                     let before = polls.get();
                     waker.wake_by_ref();
@@ -164,7 +170,8 @@ fn bench_wake_and_poll(c: &mut Criterion<BenchMeasurement>) {
                 });
             },
         );
-        assert!(polls.get() > 1);
+        // A Criterion filter can skip the routine.
+        assert!(!ran.get() || polls.get() > 1);
         println!("wake_and_poll/wake_by_ref/{live_tasks}:");
         report.print("  ");
         drop((_active, waker));
@@ -182,10 +189,12 @@ fn bench_wake_and_poll(c: &mut Criterion<BenchMeasurement>) {
         session.turn();
 
         let report = MetricReport::new();
+        let ran = Cell::new(false);
         group.bench_with_input(
             BenchmarkId::new("rearm_and_wake", live_tasks),
             &live_tasks,
             |b, _| {
+                ran.set(true);
                 report.iter(b, || {
                     let before = polls.get();
                     slot.take()
@@ -196,10 +205,126 @@ fn bench_wake_and_poll(c: &mut Criterion<BenchMeasurement>) {
                 });
             },
         );
-        assert!(polls.get() > 1);
+        // A Criterion filter can skip the routine.
+        assert!(!ran.get() || polls.get() > 1);
         println!("wake_and_poll/rearm_and_wake/{live_tasks}:");
         report.print("  ");
         drop((_rearm, slot, parked));
+    }
+
+    group.finish();
+}
+
+/// A task that wakes itself while it is being polled, as a yield does, so
+/// every turn finds it queued again.
+fn bench_self_wake(c: &mut Criterion<BenchMeasurement>) {
+    let mut group = c.benchmark_group("wake_and_poll");
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+
+    let session = LocalSession::new(BenchScheduler::new(), |_| {});
+    let executor = session.executor();
+    let polls = Rc::new(Cell::new(0u64));
+    let polls_for_task = polls.clone();
+    let _task = executor.spawn(future::poll_fn(move |cx| {
+        polls_for_task.set(polls_for_task.get() + 1);
+        cx.waker().wake_by_ref();
+        Poll::<()>::Pending
+    }));
+    session.turn();
+    assert_eq!(polls.get(), 1);
+
+    let report = MetricReport::new();
+    group.bench_function("self_wake", |b| {
+        report.iter(b, || {
+            let before = polls.get();
+            session.turn();
+            assert_eq!(polls.get(), before + 1);
+        });
+    });
+    println!("wake_and_poll/self_wake:");
+    report.print("  ");
+
+    group.finish();
+}
+
+/// Wakes that arrive from other threads while the session takes turns. Each
+/// waker thread wakes its own task in a loop, and an iteration ends once the
+/// session has polled a task one of them woke.
+///
+/// The waker threads spin, so only wall time and the foreground metrics mean
+/// anything here. The process-wide ones count the spinning.
+fn bench_cross_thread_wake(c: &mut Criterion<BenchMeasurement>) {
+    let mut group = c.benchmark_group("cross_thread_wake");
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+
+    for waker_threads in [1usize, 4] {
+        let session = LocalSession::new(BenchScheduler::new(), |_| {});
+        let executor = session.executor();
+
+        let polls = Rc::new(Cell::new(0u64));
+        let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+        let tasks = (0..waker_threads)
+            .map(|_| {
+                let polls = polls.clone();
+                let mut waker_tx = Some(waker_tx.clone());
+                let task = executor.spawn(future::poll_fn(move |cx| {
+                    polls.set(polls.get() + 1);
+                    if let Some(tx) = waker_tx.take() {
+                        tx.send(cx.waker().clone()).unwrap();
+                    }
+                    Poll::<()>::Pending
+                }));
+                session.turn();
+                task
+            })
+            .collect::<Vec<_>>();
+        drop(waker_tx);
+        let wakers = waker_rx.try_iter().collect::<Vec<Waker>>();
+        assert_eq!(wakers.len(), waker_threads);
+
+        let report = MetricReport::new();
+        group.bench_with_input(
+            BenchmarkId::new("wake_by_ref", waker_threads),
+            &waker_threads,
+            |b, _| {
+                // Started here so that a filtered-out routine spins nothing.
+                let stop = Arc::new(AtomicBool::new(false));
+                let started = Arc::new(Barrier::new(waker_threads + 1));
+                let threads = wakers
+                    .iter()
+                    .cloned()
+                    .map(|waker| {
+                        let stop = stop.clone();
+                        let started = started.clone();
+                        thread::spawn(move || {
+                            started.wait();
+                            while !stop.load(Relaxed) {
+                                waker.wake_by_ref();
+                                std::hint::spin_loop();
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                started.wait();
+
+                report.iter(b, || {
+                    let before = polls.get();
+                    while polls.get() == before {
+                        session.turn();
+                    }
+                });
+
+                stop.store(true, Relaxed);
+                for thread in threads {
+                    thread.join().unwrap();
+                }
+            },
+        );
+        println!("cross_thread_wake/wake_by_ref/{waker_threads}:");
+        report.print("  ");
+        drop((tasks, wakers));
     }
 
     group.finish();
@@ -209,6 +334,9 @@ criterion_group! {
     name = benches;
     config = Criterion::default()
         .with_measurement(BenchMeasurement::from_env_or_exit());
-    targets = bench_spawn_and_finish, bench_wake_and_poll
+    targets = bench_spawn_and_finish,
+        bench_wake_and_poll,
+        bench_self_wake,
+        bench_cross_thread_wake
 }
 criterion_main!(benches);
