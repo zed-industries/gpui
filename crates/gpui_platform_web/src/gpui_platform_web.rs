@@ -56,3 +56,36 @@ pub use logging::init_logging;
 pub use platform::{WebPlatform, WebWindowError};
 #[cfg(target_family = "wasm")]
 pub use window::WebWindow;
+
+/// Embeds a detached HTML element beneath the GPUI canvas.
+///
+/// Size the element to fill its host with CSS (`width:100%; height:100%`).
+/// The browser targets it directly, including its descendants. Use `occlude()`
+/// on GPUI overlays to intercept input. Only reserved key bindings run before
+/// the browser handles keyboard input.
+///
+/// Give text over the element an opaque GPUI background or use grayscale
+/// antialiasing. See [`gpui::NativeView::new`] for details.
+///
+/// # Errors
+///
+/// Fails if the window isn't a web window, the element already has a parent,
+/// or the browser cannot mount it.
+#[cfg(target_family = "wasm")]
+pub fn native_view(
+    element: web_sys::HtmlElement,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> anyhow::Result<gpui::NativeView> {
+    anyhow::ensure!(
+        window.is_platform_window::<WebWindow>(),
+        "expected a web window"
+    );
+    anyhow::ensure!(
+        element.parent_node().is_none(),
+        "HTML element already has a parent"
+    );
+    // SAFETY: We checked the backend and the detached element lives through
+    // the synchronous call. WebWindow clones the handle, not the pointer.
+    unsafe { gpui::NativeView::new(std::ptr::NonNull::from(&element).cast(), window, cx) }
+}

@@ -11,6 +11,14 @@ name = "hello-web"
 path = "main.rs"
 
 [[bin]]
+name = "html-video"
+path = "html_video.rs"
+
+[[bin]]
+name = "html-input"
+path = "html_input.rs"
+
+[[bin]]
 name = "hello-world"
 path = "../../../gpui/examples/hello_world.rs"
 
@@ -29,6 +37,10 @@ path = "../../../gpui/examples/text_wrapper.rs"
 [[bin]]
 name = "input"
 path = "../../../gpui/examples/input.rs"
+
+[[bin]]
+name = "native-view-test"
+path = "native_view_test.rs"
 
 [[bin]]
 name = "font-fallback-test"
@@ -63,6 +75,6 @@ unicode-segmentation = "1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937", features = ["es_modules"] }
-web-sys = { version = "0.3", features = ["console", "Location", "Window"] }
+web-sys = { version = "0.3", features = ["console", "Location", "Window", "HtmlVideoElement"] }
 web-time = "1"
 

@@ -293,10 +293,10 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewHitbox,
+    NativeViewId, PaddedBool32, PaintNativeView, PaintSurface, PaintedPath, PathPaint,
+    PolychromeSprite, Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId,
+    SubpixelSprite, Underline, quad_depth, quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;

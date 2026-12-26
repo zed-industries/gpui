@@ -17,8 +17,13 @@ use gpui::{
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
+mod native_views;
+
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
+    pub(crate) native_focus: Option<Box<dyn FnMut(gpui::NativeViewId)>>,
+    pub(crate) native_blur: Option<Box<dyn FnMut()>>,
+    pub(crate) native_key: Option<Box<dyn FnMut(gpui::KeyDownEvent) -> bool>>,
     pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     pub(crate) active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -51,6 +56,7 @@ pub(crate) struct WebWindowMutableState {
 pub(crate) struct WebWindowInner {
     pub(crate) browser_window: web_sys::Window,
     pub(crate) canvas: web_sys::HtmlCanvasElement,
+    pub(crate) native_views: native_views::NativeViews,
     pub(crate) ime_mirror: ImeMirror,
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
@@ -203,6 +209,7 @@ impl WebWindow {
 
         let inner = Rc::new(WebWindowInner {
             browser_window,
+            native_views: native_views::NativeViews::new(&document, &canvas)?,
             canvas,
             ime_mirror,
             viewport: RefCell::new(viewport),
@@ -340,6 +347,11 @@ impl WebWindow {
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
             let clamped_width = physical_width.min(max_texture_dimension);
             let clamped_height = physical_height.min(max_texture_dimension);
+            let css = entry.content_rect();
+            inner.native_views.set_canvas_scale(
+                css.width() as f32 / clamped_width as f32,
+                css.height() as f32 / clamped_height as f32,
+            );
 
             // Recompute the logical size from the clamped physical size so
             // that scale_factor still maps GPUI's logical bounds exactly onto
@@ -626,8 +638,7 @@ impl Drop for WebWindow {
         // out so the inner can actually be freed.
         self.inner.mql_handle.borrow_mut().take();
 
-        let canvas: &web_sys::Element = self.inner.canvas.as_ref();
-        canvas.remove();
+        self.inner.native_views.container.remove();
         self.inner.ime_mirror.remove();
         self.active_window.borrow_mut().take();
         self.lifecycle.set(WebWindowLifecycle::Closed);
@@ -807,6 +818,7 @@ impl PlatformWindow for WebWindow {
             move || {
                 if let Some(inner) = inner.upgrade()
                     && !inner.ime_mirror.virtual_keyboard_enabled()
+                    && inner.native_views.focused().is_none()
                     && inner.state.borrow().is_active
                 {
                     inner.suppress_focus_status_events.set(true);
@@ -913,11 +925,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
-        let mut state = self.inner.state.borrow_mut();
-        state.background_appearance = background;
-        state
-            .renderer
-            .update_transparency(background != WindowBackgroundAppearance::Opaque);
+        self.inner.state.borrow_mut().background_appearance = background;
     }
 
     fn minimize(&self) {
@@ -938,8 +946,7 @@ impl PlatformWindow for WebWindow {
         if document.fullscreen_element().is_some() {
             document.exit_fullscreen();
         } else {
-            let canvas: &web_sys::Element = self.inner.canvas.as_ref();
-            canvas.request_fullscreen().ok();
+            self.inner.native_views.container.request_fullscreen().ok();
         }
     }
 
@@ -1003,6 +1010,52 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    unsafe fn attach_native_view(
+        &self,
+        id: gpui::NativeViewId,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: The caller supplies a live HtmlElement for this call.
+        let element = unsafe { view.cast::<web_sys::HtmlElement>().as_ref() };
+        self.inner
+            .native_views
+            .attach(id, element.clone())
+            .map_err(|error| {
+                log::error!("Failed to attach HTML element: {error:#}");
+            })
+            .ok()
+    }
+
+    fn needs_native_view_hitboxes(&self) -> bool {
+        true
+    }
+
+    fn native_view_hitbox_behavior(&self) -> gpui::HitboxBehavior {
+        // The browser handles scrolling over exposed elements. Wheel events
+        // that reach GPUI through an overlay can scroll its ancestors.
+        gpui::HitboxBehavior::BlockMouseExceptScroll
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
+        self.inner.callbacks.borrow_mut().native_focus = Some(callback);
+    }
+
+    fn on_native_view_blurred(&self, callback: Box<dyn FnMut()>) {
+        self.inner.callbacks.borrow_mut().native_blur = Some(callback);
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(gpui::KeyDownEvent) -> bool>) {
+        self.inner.callbacks.borrow_mut().native_key = Some(callback);
+    }
+
+    fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
+        if let Some(id) = id {
+            self.inner.native_views.focus(id);
+        } else if self.inner.native_views.focused().is_some() {
+            self.inner.ime_mirror.focus();
+        }
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
@@ -1018,7 +1071,15 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
+        self.inner.native_views.place(&scene.native_views);
+        self.inner
+            .native_views
+            .update_pointer_layer(&scene.native_view_hitboxes, &self.inner.canvas);
+        let mut state = self.inner.state.borrow_mut();
+        let transparent = state.background_appearance != WindowBackgroundAppearance::Opaque
+            || !scene.native_views.is_empty();
+        state.renderer.update_transparency(transparent);
+        state.renderer.draw(scene);
         gpui::DrawOutcome::Presented
     }
 

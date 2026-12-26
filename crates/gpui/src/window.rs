@@ -2443,6 +2443,22 @@ impl Window {
                     .log_err();
             })
         });
+        platform_window.on_native_view_blurred({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        if window
+                            .focus
+                            .and_then(|id| window.native_view_for_focus(id))
+                            .is_some()
+                        {
+                            window.blur(cx);
+                        }
+                    })
+                    .log_err();
+            })
+        });
         #[cfg(target_os = "macos")]
         Self::register_tab_callbacks(platform_window.as_ref(), handle, cx);
 
@@ -2757,6 +2773,11 @@ impl Window {
         self.root
             .as_ref()
             .map(|view| view.clone().downcast::<E>().ok())
+    }
+
+    /// Checks the backend before passing a platform-specific native view pointer.
+    pub fn is_platform_window<W: PlatformWindow>(&self) -> bool {
+        self.platform_window.as_ref().type_id() == TypeId::of::<W>()
     }
 
     /// Obtain a handle to the window that belongs to this context.
@@ -4043,12 +4064,14 @@ impl Window {
             .iter()
             .map(|p| p.hitbox_id)
             .collect();
-        if self
-            .rendered_frame
-            .records
-            .reconcile_native_view_hitboxes(&kept)
-        {
+        if self.rendered_frame.records.reconcile_native_view_hitboxes(
+            &kept,
+            self.platform_window.native_view_hitbox_behavior(),
+        ) {
             self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        }
+        if !kept.is_empty() && self.platform_window.needs_native_view_hitboxes() {
+            self.collect_native_view_hitboxes();
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4287,7 +4310,9 @@ impl Window {
         }
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
-        self.rendered_frame.records.prepare_native_view_hitboxes();
+        self.rendered_frame
+            .records
+            .prepare_native_view_hitboxes(self.platform_window.native_view_hitbox_behavior());
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
 
         // Now actually paint the elements.
@@ -8310,7 +8335,9 @@ impl Window {
         element.layout_as_root(space, self, cx);
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
-        self.rendered_frame.records.prepare_native_view_hitboxes();
+        self.rendered_frame
+            .records
+            .prepare_native_view_hitboxes(self.platform_window.native_view_hitbox_behavior());
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
 
         self.invalidator.set_phase(DrawPhase::Paint);

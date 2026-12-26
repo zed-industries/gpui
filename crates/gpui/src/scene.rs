@@ -76,6 +76,15 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// Front-to-back geometry for platforms that precompute native view hit testing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NativeViewHitbox {
+    /// A clipped native view that may receive input.
+    View(Bounds<ScaledPixels>),
+    /// A GPUI overlay that intercepts input over subsequent views.
+    Blocker(Bounds<ScaledPixels>),
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -96,6 +105,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub native_view_hitboxes: Vec<NativeViewHitbox>,
     animations: Vec<SpriteAnimation>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
@@ -118,6 +128,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.native_view_hitboxes.clear();
         self.animations.clear();
     }
 

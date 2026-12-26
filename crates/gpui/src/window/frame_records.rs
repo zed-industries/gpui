@@ -1191,9 +1191,8 @@ impl FrameRecords {
         found
     }
 
-    /// Marks the first visible occurrence of each native view in prepaint order as
-    /// `BlockMouse` and duplicates as `Normal`.
-    pub(crate) fn prepare_native_view_hitboxes(&mut self) {
+    /// Only the first visible occurrence of each native view blocks input.
+    pub(crate) fn prepare_native_view_hitboxes(&mut self, behavior: crate::HitboxBehavior) {
         if self.native_view_hitboxes.is_empty() {
             return;
         }
@@ -1214,7 +1213,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 hitbox.behavior = if seen.insert(native_id) {
-                    crate::HitboxBehavior::BlockMouse
+                    behavior
                 } else {
                     crate::HitboxBehavior::Normal
                 };
@@ -1224,7 +1223,11 @@ impl FrameRecords {
 
     /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
     /// Returns whether any hitbox behavior changed.
-    pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &FxHashSet<HitboxId>) -> bool {
+    pub(crate) fn reconcile_native_view_hitboxes(
+        &mut self,
+        kept: &FxHashSet<HitboxId>,
+        native_behavior: crate::HitboxBehavior,
+    ) -> bool {
         if self.native_view_hitboxes.is_empty() {
             return false;
         }
@@ -1243,7 +1246,7 @@ impl FrameRecords {
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
                 let behavior = if kept.contains(&hitbox.id) {
-                    crate::HitboxBehavior::BlockMouse
+                    native_behavior
                 } else {
                     crate::HitboxBehavior::Normal
                 };
