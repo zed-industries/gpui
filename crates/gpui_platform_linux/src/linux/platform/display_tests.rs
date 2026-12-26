@@ -54,22 +54,73 @@ async fn exercise_display(cx: &mut AsyncApp) {
     let mixed = ClipboardItem {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
     };
+    let html = "<b>世界</b>";
+    let rtf = r"{\rtf1 hello}";
+    let custom = "application/x-gpui-test";
+    let rich = ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::Html(html.into()),
+            gpui::ClipboardEntry::Rtf(rtf.into()),
+            gpui::ClipboardEntry::Custom {
+                format: custom.into(),
+                data: vec![0, 255, 0],
+            },
+            TEXT.to_owned().into(),
+        ],
+    };
     let text_target = ("UTF8_STRING", TEXT.as_bytes());
     let image_target = ("image/png", PNG);
     for (item, targets) in [
         (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
         (ClipboardItem::new_image(&image), &[image_target][..]),
         (mixed, &[image_target, text_target][..]),
+        (
+            rich.clone(),
+            &[
+                ("text/html", html.as_bytes()),
+                ("text/rtf", rtf.as_bytes()),
+                (custom, &[0, 255, 0][..]),
+                text_target,
+            ][..],
+        ),
     ] {
         handle
-            .update(cx, |probe, _, _| probe.copy = Some(item))
+            .update(cx, |probe, _, _| {
+                probe.copy = Some((ClipboardKind::Standard, item))
+            })
             .unwrap();
         press_keys(handle, &["F8"], cx).await;
         assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
         assert_eq!(received.next().await, Some(Event::Up("f8".into())));
         for &(target, expected) in targets {
-            assert_eq!(paste(compositor, target).await, expected);
+            assert_eq!(
+                paste(compositor, ClipboardKind::Standard, target).await,
+                expected
+            );
         }
+    }
+    // The primary selection offers only the text of a rich item.
+    handle
+        .update(cx, |probe, _, _| {
+            probe.copy = Some((ClipboardKind::Primary, rich));
+        })
+        .unwrap();
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
+    let (target, expected) = text_target;
+    assert_eq!(
+        paste(compositor, ClipboardKind::Primary, target).await,
+        expected
+    );
+    for (kind, expected) in [
+        (ClipboardKind::Standard, Some(vec![0, 255, 0])),
+        (ClipboardKind::Primary, None),
+    ] {
+        assert_eq!(
+            cx.update(|cx| cx.read_custom_clipboard_format(kind, custom)),
+            expected
+        );
     }
     if compositor == "X11" {
         check_selection(cx);
@@ -129,15 +180,24 @@ const TEXT: &str = "GPUI\n世界 🦀";
 const PNG: &[u8] = include_bytes!("../../../../gpui/examples/image/app-icon.png");
 
 // Ask a second client for the bytes, not GPUI's cached selection.
-async fn paste(compositor: &str, target: &str) -> Vec<u8> {
+async fn paste(compositor: &str, kind: ClipboardKind, target: &str) -> Vec<u8> {
     let output = if compositor == "Wayland" {
+        let selection: &[&str] = match kind {
+            ClipboardKind::Standard => &[],
+            ClipboardKind::Primary => &["--primary"],
+        };
         Command::new("wl-paste")
+            .args(selection)
             .args(["--no-newline", "--type", target])
             .output()
             .await
     } else {
+        let selection = match kind {
+            ClipboardKind::Standard => "clipboard",
+            ClipboardKind::Primary => "primary",
+        };
         Command::new("xclip")
-            .args(["-selection", "clipboard", "-out", "-target", target])
+            .args(["-selection", selection, "-out", "-target", target])
             .output()
             .await
     }
@@ -169,7 +229,7 @@ fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
 struct Probe {
     focus: FocusHandle,
     events: mpsc::UnboundedSender<Event>,
-    copy: Option<ClipboardItem>,
+    copy: Option<(ClipboardKind, ClipboardItem)>,
 }
 
 impl Render for Probe {
@@ -179,8 +239,8 @@ impl Render for Probe {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Wayland needs a selection serial from a real input event.
-                if let Some(item) = this.copy.take() {
-                    cx.write_clipboard(ClipboardKind::Standard, item);
+                if let Some((kind, item)) = this.copy.take() {
+                    cx.write_clipboard(kind, item);
                 }
                 let _ = this
                     .events

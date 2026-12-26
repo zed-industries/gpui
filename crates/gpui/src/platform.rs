@@ -645,6 +645,17 @@ pub trait Platform: 'static {
     /// Replaces the contents of the given clipboard.
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem);
 
+    /// Reads a custom format from the given clipboard by its native name.
+    /// Platforms that keep the entire item in memory can look it up directly.
+    fn read_custom_clipboard_format(&self, kind: ClipboardKind, format: &str) -> Option<Vec<u8>> {
+        self.read_clipboard(kind)?.into_entries().find_map(|entry| {
+            let ClipboardEntry::Custom { format: name, data } = entry else {
+                return None;
+            };
+            (name == format).then_some(data)
+        })
+    }
+
     /// Sets the order for choosing between representations of one clipboard image.
     fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
 
@@ -3592,7 +3603,17 @@ pub enum ClipboardKind {
     Find,
 }
 
-/// A clipboard item that should be copied to the clipboard
+/// Data to copy or paste. Offer rich text and a plain-text fallback together
+/// so the receiving application can choose the representation it understands.
+///
+/// ```
+/// use gpui::{ClipboardEntry, ClipboardItem};
+///
+/// let item = ClipboardItem {
+///     entries: vec![ClipboardEntry::Html("<b>Hello</b>".into()), String::from("Hello").into()],
+/// };
+/// assert_eq!(item.text().as_deref(), Some("Hello"));
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
     /// The entries in this clipboard item.
@@ -3633,11 +3654,24 @@ impl std::fmt::Display for ClipboardReadError {
 
 impl std::error::Error for ClipboardReadError {}
 
-/// Either a ClipboardString or a ClipboardImage
+/// One representation of a clipboard item.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardEntry {
     /// A string entry
     String(ClipboardString),
+    /// An HTML fragment, without a Windows CF_HTML header.
+    Html(String),
+    /// Rich Text Format source, including its RTF header. Use RTF escapes for non-ASCII text.
+    Rtf(String),
+    /// Application-defined bytes. Use [`App::read_custom_clipboard_format`]
+    /// to request this representation on paste.
+    Custom {
+        /// A pasteboard type on Apple platforms, registered format name on
+        /// Windows, or MIME type or X11 target on Linux.
+        format: String,
+        /// The payload in the format's native encoding.
+        data: Vec<u8>,
+    },
     /// An image entry
     Image(Image),
     /// A file entry
@@ -3650,6 +3684,21 @@ impl ClipboardItem {
         Self {
             entries: vec![ClipboardEntry::String(ClipboardString::new(text))],
         }
+    }
+
+    /// Creates a clipboard item containing an HTML fragment.
+    pub fn new_html(html: String) -> Self {
+        ClipboardEntry::Html(html).into()
+    }
+
+    /// Creates a clipboard item containing RTF source.
+    pub fn new_rtf(rtf: String) -> Self {
+        ClipboardEntry::Rtf(rtf).into()
+    }
+
+    /// Creates a clipboard item in a custom native format.
+    pub fn new_custom(format: String, data: Vec<u8>) -> Self {
+        ClipboardEntry::Custom { format, data }.into()
     }
 
     /// Create a new ClipboardItem::String with the given text and associated metadata
@@ -3678,8 +3727,8 @@ impl ClipboardItem {
         }
     }
 
-    /// Concatenates together all the ClipboardString entries in the item.
-    /// Returns None if there were no ClipboardString entries.
+    /// Concatenates plain text, falling back to file paths. HTML and RTF
+    /// are separate representations and never included in this text.
     pub fn text(&self) -> Option<String> {
         let mut answer = String::new();
 

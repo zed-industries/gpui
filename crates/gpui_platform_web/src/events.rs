@@ -1,11 +1,10 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
-    Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
-    TouchEvent, TouchPhase, point, px,
+    Capslock, ClipboardEntry, ClipboardItem, DispatchEventResult, GestureTuning, Image,
+    ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    Pixels, PlatformInput, Point, ScrollEvent, ScrollSource, TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
@@ -1038,10 +1037,14 @@ impl WebWindowInner {
             let Some(clipboard_data) = event.clipboard_data() else {
                 return;
             };
-            let text = clipboard_data
-                .get_data("text/plain")
-                .ok()
-                .filter(|text| !text.is_empty());
+            let mut entries = Vec::new();
+            for mime in ["text/plain", "text/html", "text/rtf"] {
+                if let Ok(text) = clipboard_data.get_data(mime)
+                    && !text.is_empty()
+                {
+                    entries.push(crate::platform::text_entry(mime, text));
+                }
+            }
 
             // File handles must be collected synchronously: the browser
             // clears `clipboardData`'s item list once this handler returns,
@@ -1063,26 +1066,18 @@ impl WebWindowInner {
                 }
             }
 
-            if text.is_none() && image_files.is_empty() {
+            if entries.is_empty() && image_files.is_empty() {
                 return;
             }
             event.prevent_default();
 
             if image_files.is_empty() {
-                if let Some(text) = text {
-                    this.with_input_handler(|handler| {
-                        handler.paste(ClipboardItem::new_string(text));
-                    });
-                }
+                this.with_input_handler(|handler| handler.paste(ClipboardItem { entries }));
                 return;
             }
 
             let this = Rc::clone(&this);
             wasm_bindgen_futures::spawn_local(async move {
-                let mut entries = Vec::new();
-                if let Some(text) = text {
-                    entries.push(ClipboardEntry::String(ClipboardString::new(text)));
-                }
                 for (format, file) in image_files {
                     match crate::platform::read_blob_bytes(&file).await {
                         Ok(bytes) => {

@@ -1134,6 +1134,12 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().write_clipboard(kind, item)
     }
 
+    fn read_custom_clipboard_format(&self, kind: ClipboardKind, format: &str) -> Option<Vec<u8>> {
+        self.connection
+            .borrow()
+            .read_custom_clipboard_format(kind, format)
+    }
+
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         self.clipboard_image_preferences.replace(preferences);
         #[cfg(feature = "wayland")]
@@ -1293,10 +1299,20 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
-pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
-    item.entries().iter().find_map(|entry| match entry {
-        gpui::ClipboardEntry::Image(image) => Some(image),
-        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+pub(super) fn clipboard_formats(item: &ClipboardItem) -> impl Iterator<Item = (&str, &[u8])> {
+    use gpui::ClipboardEntry;
+
+    item.entries().iter().filter_map(|entry| match entry {
+        ClipboardEntry::Html(html) => Some(("text/html", html.as_bytes())),
+        ClipboardEntry::Rtf(rtf) => Some(("text/rtf", rtf.as_bytes())),
+        ClipboardEntry::Custom { format, data } if !format.is_empty() && !format.contains('\0') => {
+            Some((format.as_str(), data.as_slice()))
+        }
+        ClipboardEntry::Image(image) => Some((image.format.mime_type(), image.bytes())),
+        // Plain text and paths are combined by ClipboardItem::text.
+        ClipboardEntry::String(_)
+        | ClipboardEntry::ExternalPaths(_)
+        | ClipboardEntry::Custom { .. } => None,
     })
 }
 

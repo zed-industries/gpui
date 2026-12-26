@@ -1294,6 +1294,15 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn read_custom_clipboard_format(&self, kind: ClipboardKind, format: &str) -> Option<Vec<u8>> {
+        let state = self.0.lock();
+        let pasteboard = match kind {
+            ClipboardKind::Standard => &state.general_pasteboard,
+            ClipboardKind::Find => &state.find_pasteboard,
+        };
+        pasteboard.as_ref()?.read_custom_format(format)
+    }
+
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let state = self.0.lock();
         let pasteboard = match kind {

@@ -2009,6 +2009,18 @@ impl App {
         self.platform.read_clipboard_async(kind)
     }
 
+    /// Requests one custom format from the given clipboard by its native name,
+    /// without fetching unrelated formats. Returns `None` if unavailable or
+    /// unsupported. On Windows, the allocation may include trailing padding.
+    /// Use a self-delimiting format when the exact payload length matters.
+    pub fn read_custom_clipboard_format(
+        &self,
+        kind: ClipboardKind,
+        format: &str,
+    ) -> Option<Vec<u8>> {
+        self.platform.read_custom_clipboard_format(kind, format)
+    }
+
     /// Writes data to the given clipboard.
     pub fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         self.platform.write_clipboard(kind, item)
@@ -4367,7 +4379,14 @@ mod test {
             #[cfg(target_os = "macos")]
             ClipboardKind::Find,
         ];
-        let item = |kind: ClipboardKind| ClipboardItem::new_string(format!("{kind:?}"));
+        let format = "application/x-gpui-test";
+        let custom = |kind: ClipboardKind| format!("{kind:?}").into_bytes();
+        let item = |kind: ClipboardKind| {
+            let mut item = ClipboardItem::new_string(format!("{kind:?}"));
+            item.entries
+                .extend(ClipboardItem::new_custom(format.into(), custom(kind)).entries);
+            item
+        };
 
         for kind in kinds {
             assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), None);
@@ -4377,6 +4396,10 @@ mod test {
             assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), Some(item(kind)));
             let read = cx.update(|cx| cx.read_clipboard_async(kind));
             assert_eq!(read.await, Ok(Some(item(kind))));
+            assert_eq!(
+                cx.update(|cx| cx.read_custom_clipboard_format(kind, format)),
+                Some(custom(kind))
+            );
         }
     }
 

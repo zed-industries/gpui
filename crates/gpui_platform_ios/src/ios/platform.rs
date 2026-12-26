@@ -17,7 +17,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardEntry, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,
@@ -26,9 +26,14 @@ use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
     process_info::{self, ProcessInfoObserver},
 };
-use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    MainThreadOnly,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_foundation::{
-    NSBundle, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString, NSURL,
+    NSArray, NSBundle, NSData, NSDictionary, NSMutableDictionary, NSNotification,
+    NSNotificationCenter, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_ui_kit::{
     UIApplication, UIPasteboard, UIScreenModeDidChangeNotification, UITraitEnvironment,
@@ -393,18 +398,63 @@ impl Platform for IosPlatform {
 
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let ClipboardKind::Standard = kind;
-        let pasteboard = UIPasteboard::generalPasteboard();
+        let data = NSMutableDictionary::<NSString, AnyObject>::new();
         if let Some(text) = item.text() {
-            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
+            data.insert(
+                &*NSString::from_str("public.utf8-plain-text"),
+                &NSString::from_str(&text),
+            );
+        }
+        for entry in item.entries() {
+            let (format, bytes) = match entry {
+                ClipboardEntry::Html(html) => ("public.html", html.as_bytes()),
+                ClipboardEntry::Rtf(rtf) => ("public.rtf", rtf.as_bytes()),
+                ClipboardEntry::Custom { format, data } => {
+                    if format.is_empty() || format.contains('\0') {
+                        continue;
+                    }
+                    (format.as_str(), data.as_slice())
+                }
+                ClipboardEntry::String(_)
+                | ClipboardEntry::ExternalPaths(_)
+                | ClipboardEntry::Image(_) => continue,
+            };
+            data.insert(&*NSString::from_str(format), &NSData::with_bytes(bytes));
+        }
+        if !data.is_empty() {
+            let items = NSArray::<NSDictionary<NSString, AnyObject>>::from_slice(&[&data]);
+            // SAFETY: Each key is a pasteboard type and each value is NSString or NSData.
+            unsafe { UIPasteboard::generalPasteboard().setItems(&items) };
         }
     }
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let ClipboardKind::Standard = kind;
         let pasteboard = UIPasteboard::generalPasteboard();
-        Some(ClipboardItem::new_string(
-            unsafe { pasteboard.string() }?.to_string(),
-        ))
+        let mut entries = Vec::new();
+        // SAFETY: UIKit returns an optional NSString for the first item.
+        if let Some(text) = unsafe { pasteboard.string() } {
+            entries.push(text.to_string().into());
+        }
+        // SAFETY: UIKit returns an array of NSString pasteboard type identifiers.
+        let types = unsafe { pasteboard.pasteboardTypes() };
+        let read = |format| {
+            let kind = NSString::from_str(format);
+            if !types.containsObject(&kind) {
+                return None;
+            }
+            String::from_utf8(pasteboard.dataForPasteboardType(&kind)?.to_vec()).ok()
+        };
+        entries.extend(read("public.html").map(ClipboardEntry::Html));
+        entries.extend(read("public.rtf").map(ClipboardEntry::Rtf));
+        (!entries.is_empty()).then_some(ClipboardItem { entries })
+    }
+
+    fn read_custom_clipboard_format(&self, kind: ClipboardKind, format: &str) -> Option<Vec<u8>> {
+        let ClipboardKind::Standard = kind;
+        UIPasteboard::generalPasteboard()
+            .dataForPasteboardType(&NSString::from_str(format))
+            .map(|data| data.to_vec())
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

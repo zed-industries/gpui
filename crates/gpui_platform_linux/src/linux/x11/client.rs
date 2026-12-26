@@ -1900,6 +1900,14 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    pub(crate) fn read_custom_clipboard_format(
+        &self,
+        kind: ClipboardKind,
+        format: &str,
+    ) -> Option<Vec<u8>> {
+        self.0.borrow().clipboard.read_custom_format(kind, format)
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         let state = self.0.borrow();
         state.keyboard_focused_window.and_then(|focused_window| {

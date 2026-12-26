@@ -1545,6 +1545,18 @@ impl WaylandConnection {
         }
     }
 
+    pub(crate) fn read_custom_clipboard_format(
+        &self,
+        kind: gpui::ClipboardKind,
+        format: &str,
+    ) -> Option<Vec<u8>> {
+        let clipboard = &self.0.borrow().clipboard;
+        match kind {
+            gpui::ClipboardKind::Standard => clipboard.read_custom_format(format),
+            gpui::ClipboardKind::Primary => clipboard.read_primary_custom_format(format),
+        }
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()

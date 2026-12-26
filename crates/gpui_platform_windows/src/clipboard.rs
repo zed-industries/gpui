@@ -1,3 +1,5 @@
+mod html;
+
 use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
 
 use anyhow::Result;
@@ -10,7 +12,7 @@ use windows::Win32::{
             GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, OpenClipboard,
             RegisterClipboardFormatW, SetClipboardData,
         },
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+        Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::{DROPFILES, DragQueryFileW, HDROP},
@@ -28,6 +30,10 @@ static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
 static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
+static CLIPBOARD_HTML_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("HTML Format")));
+static CLIPBOARD_RTF_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("Rich Text Format")));
 static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
 
@@ -41,14 +47,26 @@ fn image_format_id(format: &ImageFormat) -> Result<u32> {
         "image/png" => Ok(*CLIPBOARD_PNG_FORMAT),
         "image/gif" => Ok(*CLIPBOARD_GIF_FORMAT),
         "image/jpeg" => Ok(*CLIPBOARD_JPEG_FORMAT),
-        mime => {
-            let name = windows::core::HSTRING::from(mime);
-            // SAFETY: `name` owns the null-terminated UTF-16 string for the call.
-            let id = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
-            anyhow::ensure!(id != 0, "could not register clipboard format {mime}");
-            Ok(id)
-        }
+        mime => custom_format_id(mime),
     }
+}
+
+fn custom_format_id(format: &str) -> Result<u32> {
+    anyhow::ensure!(
+        !format.is_empty() && !format.contains('\0'),
+        "invalid clipboard format"
+    );
+    let name = windows::core::HSTRING::from(format);
+    // SAFETY: The name owns the null-terminated UTF-16 string for the call.
+    let id = unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) };
+    anyhow::ensure!(id != 0, "could not register clipboard format {format}");
+    Ok(id)
+}
+
+pub(crate) fn read_custom_format(format: &str) -> Option<Vec<u8>> {
+    let id = custom_format_id(format).ok()?;
+    let _clip = ClipboardGuard::open(None)?;
+    Some(get_clipboard_data(id)?.as_bytes().to_vec())
 }
 
 fn image_format(id: u32) -> Option<ImageFormat> {
@@ -168,6 +186,21 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     for entry in item.entries() {
         match entry {
             ClipboardEntry::String(string) => prepare_string(string, &mut formats)?,
+            ClipboardEntry::Html(fragment) => {
+                formats.push((
+                    *CLIPBOARD_HTML_FORMAT,
+                    global_bytes(html::encode(fragment).as_bytes())?,
+                ));
+            }
+            ClipboardEntry::Rtf(rtf) => {
+                formats.push((
+                    *CLIPBOARD_RTF_FORMAT,
+                    global_bytes(format!("{rtf}\0").as_bytes())?,
+                ));
+            }
+            ClipboardEntry::Custom { format, data } => {
+                formats.push((custom_format_id(format)?, global_bytes(data)?));
+            }
             ClipboardEntry::Image(image) => {
                 formats.push((
                     image_format_id(&image.format)?,
@@ -216,6 +249,19 @@ pub(crate) fn read_from_clipboard(
             if let Some(entry) = read_string() {
                 entries.push(entry);
                 have_text = true;
+            }
+        } else if format == *CLIPBOARD_HTML_FORMAT {
+            if let Some(data) = get_clipboard_data(format)
+                && let Some(fragment) = html::decode(data.as_bytes())
+            {
+                entries.push(ClipboardEntry::Html(fragment));
+            }
+        } else if format == *CLIPBOARD_RTF_FORMAT {
+            if let Some(data) = get_clipboard_data(format)
+                && let Some(bytes) = data.as_bytes().split(|byte| *byte == 0).next()
+                && let Ok(rtf) = std::str::from_utf8(bytes)
+            {
+                entries.push(ClipboardEntry::Rtf(rtf.to_owned()));
             }
         } else if !have_files && format == CF_HDROP.0 as u32 {
             if let Some(entry) = read_files() {
@@ -331,7 +377,12 @@ impl DropFiles {
 fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
     // SAFETY: The locked allocation has room for the entire slice and does not overlap it.
     unsafe {
-        let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data))?);
+        // A zero-sized moveable allocation is discarded and cannot be locked.
+        // Keep even an empty custom format publishable and zero any padding.
+        let global = Owned::new(GlobalAlloc(
+            GMEM_MOVEABLE | GMEM_ZEROINIT,
+            std::mem::size_of_val(data).max(1),
+        )?);
         let ptr = GlobalLock(*global);
         anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as _, data.len());
@@ -534,6 +585,40 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_prepares_rich_text_and_binary_data_alongside_text() {
+        let mut item = ClipboardItem::new_html("<b>雪</b>".into());
+        let name = "GPUI clipboard test";
+        item.entries.extend([
+            ClipboardEntry::Rtf(r"{\rtf1 test}".into()),
+            ClipboardEntry::Custom {
+                format: name.into(),
+                data: vec![0, 255, 0],
+            },
+            String::from("雪").into(),
+        ]);
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(
+            formats.iter().map(|(id, _)| *id).collect_vec(),
+            [
+                *CLIPBOARD_HTML_FORMAT,
+                *CLIPBOARD_RTF_FORMAT,
+                custom_format_id(name).unwrap(),
+                CF_UNICODETEXT.0 as u32
+            ]
+        );
+        let data = |index: usize| LockedGlobal::lock(*formats[index].1).unwrap();
+        assert_eq!(
+            html::decode(data(0).as_bytes()).as_deref(),
+            Some("<b>雪</b>")
+        );
+        assert!(data(1).as_bytes().starts_with(b"{\\rtf1 test}\0"));
+        assert!(data(2).as_bytes().starts_with(&[0, 255, 0]));
+        assert!(custom_format_id("bad\0name").is_err());
+        let empty = ClipboardItem::new_custom(name.into(), Vec::new());
+        assert_eq!(prepare_formats(&empty).unwrap().len(), 1);
+    }
+
+    #[test]
     fn clipboard_prepares_one_file_list_alongside_text_and_images() {
         let mut item = ClipboardItem::new_string_with_json_metadata("copy".into(), vec![5]);
         item.entries.extend([
@@ -671,6 +756,24 @@ mod tests {
             write_to_clipboard(item.clone());
             assert_eq!(read_from_clipboard(None), Some(item));
         }
+        let mut rich = ClipboardItem::new_html("<b>世界</b>".into());
+        rich.entries
+            .push(ClipboardEntry::Rtf(r"{\rtf1 hello}".into()));
+        rich.entries.push(String::from("世界").into());
+        let mut offered = rich.clone();
+        let format = "GPUI clipboard test";
+        offered.entries.push(ClipboardEntry::Custom {
+            format: format.into(),
+            data: vec![0, 255, 0],
+        });
+        write_to_clipboard(offered);
+        assert_eq!(read_from_clipboard(None), Some(rich));
+        assert!(
+            read_custom_format(format)
+                .unwrap()
+                .starts_with(&[0, 255, 0])
+        );
+
         let image = Image::from_bytes(
             ImageFormat::PNG,
             include_bytes!("../../gpui/examples/image/app-icon.png").to_vec(),

@@ -9,16 +9,13 @@ use filedescriptor::Pipe;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_formats, read_fd_with_timeout};
+use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
-
-/// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
@@ -97,12 +94,10 @@ impl<T: ReceiveData> DataOffer<T> {
         }
     }
 
-    fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+    fn read_text(&self, connection: &Connection) -> Option<ClipboardEntry> {
+        let mime_type = TEXT_MIME_TYPES
+            .into_iter()
+            .find(|mime| self.has_mime_type(mime))?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -116,14 +111,37 @@ impl<T: ReceiveData> DataOffer<T> {
         // copying from eg: firefox inserts a lot of blank
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+        Some(result.into())
+    }
+
+    fn read_item(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let mut entries = Vec::new();
+        let text = self.read_text(connection);
+        let include_image = text.is_none();
+        entries.extend(text);
+        let read = |mime| {
+            if !self.has_mime_type(mime) {
+                return None;
+            }
+            String::from_utf8(self.read_bytes(connection, mime)?).ok()
+        };
+        entries.extend(read("text/html").map(ClipboardEntry::Html));
+        entries.extend(read("text/rtf").map(ClipboardEntry::Rtf));
+        if include_image {
+            entries.extend(self.read_image(connection, preferences));
+        }
+        (!entries.is_empty()).then_some(ClipboardItem { entries })
     }
 
     fn read_image(
         &self,
         connection: &Connection,
         preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
+    ) -> Option<ClipboardEntry> {
         let mut candidates = self
             .mime_types
             .iter()
@@ -184,12 +202,10 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    /// The mime types to offer for `item`: its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
-        let mut types = Vec::new();
-        if let Some(image) = clipboard_image(item) {
-            types.push(image.format.mime_type().to_string());
-        }
+        let mut types = clipboard_formats(item)
+            .map(|(mime, _)| mime.to_owned())
+            .collect::<Vec<_>>();
         if item.text().is_some() {
             types.extend(TEXT_MIME_TYPES.map(str::to_owned));
         }
@@ -200,10 +216,8 @@ impl Clipboard {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
-        if let Some(image) = clipboard_image(contents)
-            && image.format.mime_type() == mime_type
-        {
-            self.send_bytes(fd, image.bytes.clone());
+        if let Some((_, bytes)) = clipboard_formats(contents).find(|(mime, _)| *mime == mime_type) {
+            self.send_bytes(fd, bytes.to_vec());
         } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
             && let Some(text) = contents.text()
         {
@@ -239,12 +253,32 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+        let item = offer.read_item(&self.connection, preferences)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    pub(super) fn read_custom_format(&self, format: &str) -> Option<Vec<u8>> {
+        let offer = self.current_offer.as_ref()?;
+        if !offer.has_mime_type(format) {
+            return None;
+        }
+        if offer.has_mime_type(&self.self_mime) {
+            return clipboard_formats(self.contents.as_ref()?)
+                .find(|(mime, _)| *mime == format)
+                .map(|(_, bytes)| bytes.to_vec());
+        }
+        offer.read_bytes(&self.connection, format)
+    }
+
+    pub(super) fn read_primary_custom_format(&self, format: &str) -> Option<Vec<u8>> {
+        let offer = self.current_primary_offer.as_ref()?;
+        // Our own primary selection offers only text, like `send_primary`.
+        if !offer.has_mime_type(format) || offer.has_mime_type(&self.self_mime) {
+            return None;
+        }
+        offer.read_bytes(&self.connection, format)
     }
 
     pub(super) fn read_primary(
@@ -262,7 +296,8 @@ impl Clipboard {
 
         let item = offer
             .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+            .or_else(|| offer.read_image(&self.connection, preferences))
+            .map(ClipboardItem::from)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
@@ -310,6 +345,83 @@ mod tests {
         assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
         let text = ClipboardItem::new_string("hello".into());
         assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn rich_text_is_offered_with_plain_text_and_custom_bytes_are_opt_in() {
+        struct Source(ClipboardItem);
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+                let bytes = match mime.as_str() {
+                    "text/plain;charset=utf-8" => b"hello".as_slice(),
+                    "text/html" | "text/rtf" => {
+                        clipboard_formats(&self.0)
+                            .find(|(name, _)| *name == mime)
+                            .unwrap()
+                            .1
+                    }
+                    _ => panic!("unexpected request for {mime}"),
+                };
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(bytes)
+                    .unwrap();
+            }
+        }
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut item = ClipboardItem::new_string("hello".into());
+        item.entries
+            .push(ClipboardEntry::Html("<b>hello</b>".into()));
+        item.entries
+            .push(ClipboardEntry::Rtf(r"{\rtf1 hello}".into()));
+        let mut source = item.clone();
+        source.entries.push(ClipboardEntry::Custom {
+            format: "application/x-test".into(),
+            data: vec![0, 255],
+        });
+        let mut offer = DataOffer::new(Source(source));
+        for mime in Clipboard::mime_types(&offer.inner.0) {
+            offer.add_mime_type(mime);
+        }
+        assert!(offer.has_mime_type("application/x-test"));
+        assert_eq!(
+            offer.read_item(&connection, &ClipboardImagePreferences::default()),
+            Some(item)
+        );
+    }
+
+    #[test]
+    fn copied_image_keeps_html_and_png() {
+        const HTML: &str = "<img src='example.png'>";
+        struct Source;
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+                let bytes = match mime.as_str() {
+                    "text/html" => HTML.as_bytes(),
+                    "image/png" => b"png",
+                    _ => panic!("unexpected request for {mime}"),
+                };
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(bytes)
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source);
+        offer.add_mime_type("image/png".into());
+        offer.add_mime_type("text/html".into());
+        let item = offer
+            .read_item(&connection, &ClipboardImagePreferences::default())
+            .unwrap();
+        assert_eq!(
+            item.entries,
+            [
+                ClipboardEntry::Html(HTML.into()),
+                ClipboardEntry::Image(Image::from_bytes(ImageFormat::PNG, b"png".to_vec())),
+            ]
+        );
     }
 
     #[test]

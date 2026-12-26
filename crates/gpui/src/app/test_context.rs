@@ -768,8 +768,8 @@ impl WindowContext for VisualTestContext {
 mod tests {
     use crate::TestBackgroundExecutorExt as _;
     use crate::{
-        App, AppContext as _, EventEmitter, PathPromptOptions, SystemNotification,
-        SystemNotificationAction, SystemNotificationResponse, TestAppContext,
+        App, AppContext as _, ClipboardItem, ClipboardKind, EventEmitter, PathPromptOptions,
+        SystemNotification, SystemNotificationAction, SystemNotificationResponse, TestAppContext,
     };
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
@@ -935,6 +935,41 @@ mod tests {
             })
             .unwrap();
         assert!(built);
+    }
+
+    #[gpui::test]
+    fn clipboard_preserves_alternative_representations(cx: &mut TestAppContext) {
+        let mut item = ClipboardItem::new_html("<b>hello é</b>".into());
+        assert_eq!(item.text(), None);
+        item.entries
+            .extend(ClipboardItem::new_rtf(r"{\rtf1 hello \'e9}".into()).entries);
+        let format = "application/x-gpui-test";
+        let bytes = vec![0, 255, 1, 0];
+        item.entries
+            .extend(ClipboardItem::new_custom(format.into(), bytes.clone()).entries);
+        item.entries.push(String::from("hello é").into());
+        cx.update(|cx| {
+            cx.write_clipboard(ClipboardKind::Standard, item.clone());
+            let pasted = cx.read_clipboard(ClipboardKind::Standard).unwrap();
+            assert_eq!(pasted, item);
+            assert_eq!(pasted.text().as_deref(), Some("hello é"));
+            assert_eq!(
+                cx.read_custom_clipboard_format(ClipboardKind::Standard, format),
+                Some(bytes)
+            );
+            assert_eq!(
+                cx.read_custom_clipboard_format(ClipboardKind::Standard, "other"),
+                None
+            );
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string("replacement".into()),
+            );
+            assert_eq!(
+                cx.read_custom_clipboard_format(ClipboardKind::Standard, format),
+                None
+            );
+        });
     }
 
     #[gpui::test]

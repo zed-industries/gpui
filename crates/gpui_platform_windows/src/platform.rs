@@ -1031,6 +1031,12 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn read_custom_clipboard_format(&self, kind: ClipboardKind, format: &str) -> Option<Vec<u8>> {
+        match kind {
+            ClipboardKind::Standard => crate::clipboard::read_custom_format(format),
+        }
+    }
+
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         self.inner
             .clipboard_image_preferences

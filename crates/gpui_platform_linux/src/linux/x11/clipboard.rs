@@ -46,8 +46,10 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::clipboard_image;
-use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
+use crate::linux::platform::clipboard_formats;
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -77,7 +79,8 @@ x11rb::atom_manager! {
         TEXT,
         TEXT_MIME_UNKNOWN: b"text/plain",
 
-        // HTML: b"text/html",
+        HTML: b"text/html",
+        RTF: b"text/rtf",
         // URI_LIST: b"text/uri-list",
 
         // This is just some random name for the property on our window, into which
@@ -282,7 +285,7 @@ impl Inner {
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
         text_formats: &[Atom],
-    ) -> Result<ReadData> {
+    ) -> Result<ClipboardItem> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
             let ClipboardData { bytes, format } = data
@@ -291,14 +294,14 @@ impl Inner {
                 .cloned()
                 .ok_or(Error::ContentNotAvailable)?;
             if text_formats.contains(&format) {
-                return Ok(ReadData::Text(ClipboardData { bytes, format }));
+                return self.text_item(ClipboardData { bytes, format });
             }
             if bytes.is_empty() {
                 return Err(Error::ContentNotAvailable);
             }
             let format = ImageFormat::from_mime_type(&self.query_atom_name(format)?)
                 .ok_or(Error::ConversionFailure)?;
-            return Ok(ReadData::Image(Image::from_bytes(format, bytes)));
+            return Ok(Image::from_bytes(format, bytes).into());
         }
         let reader = XContext::new(&self.display)?;
 
@@ -357,6 +360,8 @@ impl Inner {
                     self.atoms.TARGETS,
                     self.atoms.ATOM,
                     self.atoms.INCR,
+                    self.atoms.HTML,
+                    self.atoms.RTF,
                     self.atoms.ARBOARD_CLIPBOARD,
                 ],
                 preferences,
@@ -371,13 +376,50 @@ impl Inner {
             }
         };
 
-        read_representations(
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        let mut entries = match read_representations(
             &images,
             text_formats,
             targets.as_deref(),
-            Instant::now() + LONG_TIMEOUT_DUR,
+            deadline,
             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
-        )
+        ) {
+            Ok(ReadData::Image(image)) => vec![image.into()],
+            Ok(ReadData::Text(data)) => self.text_item(data)?.entries,
+            Err(Error::ContentNotAvailable) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+
+        if matches!(selection, ClipboardKind::Standard)
+            && let Some(targets) = targets
+        {
+            let read = |atom| {
+                if !targets.contains(&atom) || Instant::now() >= deadline {
+                    return None;
+                }
+                let data = self.read_single(&reader, selection, atom, deadline).ok()?;
+                if data.format != atom {
+                    return None;
+                }
+                String::from_utf8(data.bytes).ok()
+            };
+            entries.extend(read(self.atoms.HTML).map(ClipboardEntry::Html));
+            entries.extend(read(self.atoms.RTF).map(ClipboardEntry::Rtf));
+        }
+        if entries.is_empty() {
+            return Err(Error::ContentNotAvailable);
+        }
+        Ok(ClipboardItem { entries })
+    }
+
+    fn text_item(&self, result: ClipboardData) -> Result<ClipboardItem> {
+        let text = if result.format == self.atoms.STRING {
+            // STRING contains ISO Latin-1.
+            result.bytes.into_iter().map(char::from).collect()
+        } else {
+            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
+        };
+        Ok(ClipboardItem::new_string(text))
     }
 
     fn parse_formats(bytes: &[u8]) -> Vec<Atom> {
@@ -1105,22 +1147,22 @@ impl Clipboard {
         wait: WaitConfig,
     ) -> Result<()> {
         let mut data = Vec::new();
-        if let ClipboardKind::Standard = selection
-            && let Some(image) = clipboard_image(item)
-        {
-            let format = self
-                .inner
-                .server
-                .conn
-                .intern_atom(false, image.format.mime_type().as_bytes())
-                .map_err(into_unknown)?
-                .reply()
-                .map_err(into_unknown)?
-                .atom;
-            data.push(ClipboardData {
-                bytes: image.bytes.clone(),
-                format,
-            });
+        if let ClipboardKind::Standard = selection {
+            for (name, bytes) in clipboard_formats(item) {
+                let format = self
+                    .inner
+                    .server
+                    .conn
+                    .intern_atom(false, name.as_bytes())
+                    .map_err(into_unknown)?
+                    .reply()
+                    .map_err(into_unknown)?
+                    .atom;
+                data.push(ClipboardData {
+                    bytes: bytes.to_vec(),
+                    format,
+                });
+            }
         }
         let text = item.text();
         if text.is_some() || data.is_empty() {
@@ -1146,19 +1188,43 @@ impl Clipboard {
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
 
-        let result = match self.inner.read(selection, preferences, text_format_atoms)? {
-            ReadData::Image(image) => return Ok(image.into()),
-            ReadData::Text(data) => data,
-        };
+        self.inner.read(selection, preferences, text_format_atoms)
+    }
 
-        let text = if result.format == self.inner.atoms.STRING {
-            // ISO Latin-1
-            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
-        } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
-        Ok(ClipboardItem::new_string(text))
+    pub(crate) fn read_custom_format(
+        &self,
+        selection: ClipboardKind,
+        format: &str,
+    ) -> Option<Vec<u8>> {
+        if format.is_empty() || format.contains('\0') {
+            return None;
+        }
+        let atom = self
+            .inner
+            .server
+            .conn
+            .intern_atom(true, format.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == NONE {
+            return None;
+        }
+        if self.is_owner(selection) {
+            let data = self.inner.selection_of(selection).data.read();
+            return data
+                .as_ref()?
+                .iter()
+                .find(|entry| entry.format == atom)
+                .map(|entry| entry.bytes.clone());
+        }
+        let reader = XContext::new(&self.inner.display).ok()?;
+        let data = self
+            .inner
+            .read_single(&reader, selection, atom, Instant::now() + LONG_TIMEOUT_DUR)
+            .ok()?;
+        (data.format == atom).then_some(data.bytes)
     }
 
     pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
