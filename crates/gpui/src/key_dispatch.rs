@@ -752,12 +752,17 @@ impl DispatchTree {
             .get(&view_id)
             .into_iter()
             .flat_map(|nodes| nodes.iter().copied())
-            .flat_map(move |node_id| {
-                std::iter::successors(Some(self.node(node_id)), |node| {
-                    Some(self.node(node.parent?))
-                })
-                .filter_map(|node| node.view_id)
-            })
+            .flat_map(move |node_id| self.view_path_from_node(node_id))
+    }
+
+    pub(crate) fn view_path_from_node(
+        &self,
+        node_id: DispatchNodeId,
+    ) -> impl Iterator<Item = EntityId> + '_ {
+        std::iter::successors(Some(self.node(node_id)), |node| {
+            Some(self.node(node.parent?))
+        })
+        .filter_map(|node| node.view_id)
     }
 
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {

@@ -2773,6 +2773,10 @@ impl Window {
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
         self.refreshing = true;
+        self.request_redraw();
+    }
+
+    fn request_redraw(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -3942,6 +3946,7 @@ impl Window {
                 .restore_input_handler(input_handler);
         }
 
+        let focus_generation_before_draw = self.focus_generation;
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         self.rendered_frame.focus = None;
@@ -4058,6 +4063,7 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        let focus_changed_during_draw = self.focus_generation != focus_generation_before_draw;
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
@@ -4066,12 +4072,10 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
-        // Focus listeners may move focus (e.g. a dock forwarding focus to its active
-        // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
-        // schedule another frame here to render the new focus state and dispatch the
-        // resulting focus events.
-        if self.focus != focus_before_listeners {
-            self.refresh();
+        // Prepaint or a focus listener may have moved focus after a cached view
+        // rendered. Check its reads against the newly committed dispatch tree.
+        if focus_changed_during_draw || self.focus != focus_before_listeners {
+            self.invalidate_focus_change();
         }
         self.needs_present.set(true);
 
@@ -7338,7 +7342,10 @@ impl Window {
     pub fn pending_input(&self) -> Option<PendingInputStatus<'_>> {
         self.pending_input
             .as_ref()
-            .filter(|pending_input| pending_input.focus == self.focus)
+            .filter(|pending_input| {
+                self.record_focus_read(focus::FocusRead::Current);
+                pending_input.focus == self.focus
+            })
             .map(|pending_input| PendingInputStatus {
                 keystrokes: pending_input.keystrokes.as_slice(),
                 timeout: pending_input
@@ -7607,6 +7614,7 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        self.record_focus_read(focus::FocusRead::Current);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -7618,6 +7626,7 @@ impl Window {
 
     /// Returns all available actions for the focused element.
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
+        self.record_focus_read(focus::FocusRead::Current);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
         cx.include_global_actions(&mut actions);
@@ -8315,7 +8324,10 @@ impl Window {
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
-        let (request_layout_state, prepaint_state) = element.paint(self, cx);
+        // Standalone elements also need an owner for their pointer listeners.
+        let root = self.root.as_ref().unwrap().entity_id();
+        let (request_layout_state, prepaint_state) =
+            self.with_rendered_view(root, |window| element.paint(window, cx));
         self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);
         self.rendered_frame
             .records
@@ -12728,6 +12740,361 @@ mod tests {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()
+    }
+
+    fn with_cached_sibling(
+        cx: &mut TestAppContext,
+        build: impl FnOnce(&mut Window, &mut Context<FnView>) -> FnView,
+    ) -> (crate::VisualTestContext, Rc<Cell<usize>>) {
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |window, cx| {
+                let target = cx.new(|cx| build(window, cx));
+                let unrelated = cx.focus_handle();
+                let sibling = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div().track_focus(&unrelated).into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .child(cached_box(&target, 80.))
+                        .child(
+                            crate::AnyView::from(sibling.clone())
+                                .cached(crate::StyleRefinement::default().size(px(20.))),
+                        )
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.run_until_parked_with_frame();
+        (cx, renders)
+    }
+
+    #[gpui::test]
+    fn cached_focus_paths_and_independent_readers(cx: &mut TestAppContext) {
+        let (parent, child, other) =
+            cx.update(|cx| (cx.focus_handle(), cx.focus_handle(), cx.focus_handle()));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (ref mut cx, renders) = with_cached_sibling(cx, |window, cx| {
+            let gained = events.clone();
+            let lost = events.clone();
+            cx.on_focus(&child, window, move |_, _, _| {
+                gained.borrow_mut().push(true)
+            })
+            .detach();
+            cx.on_blur(&child, window, move |_, _, _| lost.borrow_mut().push(false))
+                .detach();
+            let leaf = fn_view(cx, {
+                let child = child.clone();
+                move |_, _| {
+                    div()
+                        .size_full()
+                        .track_focus(&child)
+                        .in_focus(|s| s.bg(crate::green()))
+                        .focus(|s| s.bg(crate::blue()))
+                        .into_any_element()
+                }
+            });
+            let panel_focus = parent.clone();
+            let panel = fn_view(cx, move |window, cx| {
+                div()
+                    .size_full()
+                    .track_focus(&panel_focus)
+                    .when(panel_focus.contains_focused(window, cx), |el| {
+                        el.bg(crate::red())
+                    })
+                    .child(crate::deferred(cached_box(&leaf, 10.)))
+                    .into_any_element()
+            });
+            let reader = fn_view(cx, {
+                let other = other.clone();
+                move |window, _| {
+                    div()
+                        .size_full()
+                        .when(other.is_focused(window), |el| el.bg(crate::green()))
+                        .into_any_element()
+                }
+            });
+            FnView(Box::new(move |_, _| {
+                div()
+                    .child(cached_box(&panel, 40.))
+                    .child(cached_box(&reader, 20.))
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked_with_frame();
+        let before = renders.get();
+        for (focus, colors) in [
+            (Some(&parent), vec![crate::red(), crate::green()]),
+            (Some(&child), vec![crate::red(), crate::blue()]),
+            (Some(&other), vec![crate::green()]),
+            (None, vec![]),
+        ] {
+            cx.update(|window, cx| match focus {
+                Some(handle) => window.focus(handle, cx),
+                None => window.blur(cx),
+            });
+            cx.run_until_parked_with_frame();
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), colors.len());
+                for (quad, color) in quads.iter().zip(colors) {
+                    assert_eq!(quad.background, color.into());
+                }
+            });
+        }
+        assert_eq!(*events.borrow(), [true, false]);
+        assert_eq!(renders.get(), before);
+    }
+
+    #[gpui::test]
+    fn cached_focus_read_during_measurement(cx: &mut TestAppContext) {
+        let handle = cx.update(|cx| cx.focus_handle());
+        let (ref mut cx, _) = with_cached_sibling(cx, |_, cx| {
+            // Only measured, so this view never gets its own dispatch node.
+            let measure = fn_view(cx, |window, cx| {
+                let width = if window.focused(cx).is_some() {
+                    20.
+                } else {
+                    10.
+                };
+                div().size(px(width)).into_any_element()
+            });
+            FnView(Box::new(move |window, cx| {
+                let size = measure.clone().into_any_element().layout_as_root(
+                    crate::AvailableSpace::min_size(),
+                    window,
+                    cx,
+                );
+                div().size(size.width).bg(crate::red()).into_any_element()
+            }))
+        });
+        cx.update(|window, cx| window.focus(&handle, cx));
+        cx.run_until_parked_with_frame();
+        cx.update(|window, _| {
+            assert_eq!(
+                window.rendered_frame.scene.quads[0].bounds.size.width.0,
+                20. * window.scale_factor()
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn standalone_element_can_register_click_listeners(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                div().id("standalone").size_full().on_click(|_, _, _| {})
+            });
+    }
+
+    #[gpui::test]
+    fn cached_focus_transfer_during_prepaint(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let (ref mut cx, renders) = with_cached_sibling(cx, |_, cx| {
+            let target = fn_view(cx, {
+                let focus = focus.clone();
+                move |window, cx| {
+                    div()
+                        .size_full()
+                        .track_focus(&focus)
+                        .when(window.focused(cx).is_some(), |el| el.bg(crate::red()))
+                        .into_any_element()
+                }
+            });
+            FnView(Box::new(move |_, _| {
+                let focus = focus.clone();
+                div()
+                    .child(cached_box(&target, 10.))
+                    .on_children_prepainted(move |_, window, cx| window.focus(&focus, cx))
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, _| assert_eq!(window.rendered_frame.scene.quads.len(), 1));
+        assert_eq!(renders.get(), 1);
+    }
+
+    #[gpui::test]
+    fn cached_focus_round_trip_during_prepaint(cx: &mut TestAppContext) {
+        let (ref mut cx, sibling_renders) = with_cached_sibling(cx, |window, cx| {
+            let a = cx.focus_handle();
+            let b = cx.focus_handle();
+            window.focus(&a, cx);
+            let mut first = true;
+            FnView(Box::new(move |window, cx| {
+                if std::mem::take(&mut first) {
+                    window.focus(&b, cx);
+                }
+                let focused = a.is_focused(window);
+                window.focus(&a, cx);
+                div()
+                    .size_full()
+                    .when(focused, |el| el.bg(crate::red()))
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, _| assert_eq!(window.rendered_frame.scene.quads.len(), 1));
+        assert_eq!(sibling_renders.get(), 1);
+    }
+
+    #[gpui::test]
+    fn cached_focus_reads_survive_only_committed_prepaint(cx: &mut TestAppContext) {
+        let (kept, discarded) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        let renders = Rc::new(Cell::new(0));
+        let (ref mut cx, _) = with_cached_sibling(cx, |_, _| {
+            let (kept, discarded, renders) = (kept.clone(), discarded.clone(), renders.clone());
+            FnView(Box::new(move |window, _| {
+                renders.set(renders.get() + 1);
+                let focused = kept.is_focused(window);
+                let _: Result<(), ()> = window.transact(|window| {
+                    discarded.is_focused(window);
+                    Err(())
+                });
+                div()
+                    .size_full()
+                    .when(focused, |el| el.bg(crate::red()))
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, cx| window.focus(&discarded, cx));
+        cx.run_until_parked_with_frame();
+        assert_eq!(renders.get(), 1);
+        cx.update(|window, cx| window.focus(&kept, cx));
+        cx.run_until_parked_with_frame();
+        assert_eq!(renders.get(), 2);
+    }
+
+    #[gpui::test]
+    fn cached_blur_without_focus_clears_input_without_redrawing(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            window.pending_input = Some(super::PendingInput::default());
+            let updates = window.invalidator.update_count();
+            window.blur(cx);
+            assert!(window.pending_input_is_none());
+            assert_eq!(window.invalidator.update_count(), updates);
+        });
+    }
+
+    #[gpui::test]
+    fn cached_click_and_group_active_across_views(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let (ref mut cx, renders) = with_cached_sibling(cx, |_, cx| {
+            let button = fn_view(cx, {
+                let clicks = clicks.clone();
+                move |_, _| {
+                    let clicks = clicks.clone();
+                    div()
+                        .id("button")
+                        .size_full()
+                        .active(|s| s.bg(crate::red()))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        .into_any_element()
+                }
+            });
+            let icon = fn_view(cx, |_, _| {
+                div()
+                    .id("icon")
+                    .size_full()
+                    .group_active("row", |s| s.bg(crate::blue()))
+                    .into_any_element()
+            });
+            FnView(Box::new(move |_, _| {
+                div()
+                    .size_full()
+                    .group("row")
+                    .child(cached_box(&button, 30.))
+                    .child(cached_box(&icon, 20.))
+                    .into_any_element()
+            }))
+        });
+        let inside = point(px(5.), px(5.));
+        for release in [point(px(100.), px(100.)), inside] {
+            cx.simulate_mouse_down(inside, MouseButton::Left, Default::default());
+            cx.run_frame();
+            cx.update(|window, _| assert_eq!(window.rendered_frame.scene.quads.len(), 2));
+            cx.simulate_mouse_up(release, MouseButton::Left, Default::default());
+            cx.run_frame();
+            cx.update(|window, _| assert!(window.rendered_frame.scene.quads.is_empty()));
+        }
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(renders.get(), 1);
+    }
+
+    #[gpui::test]
+    fn cached_tooltip_show_clear_and_delayed_hide(cx: &mut TestAppContext) {
+        for hoverable in [false, true] {
+            let (ref mut cx, renders) = with_cached_sibling(cx, |_, _| {
+                FnView(Box::new(move |_, _| {
+                    let tooltip = |_: &mut Window, cx: &mut crate::App| {
+                        fn_view(cx, |_, _| div().size(px(10.)).into_any_element()).into()
+                    };
+                    let target = div().id("target").size_full();
+                    if hoverable {
+                        target.hoverable_tooltip(tooltip)
+                    } else {
+                        target.tooltip(tooltip)
+                    }
+                    .into_any_element()
+                }))
+            });
+            let inside = point(px(5.), px(5.));
+            cx.simulate_mouse_move(inside, None, Default::default());
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(1));
+            cx.run_until_parked_with_frame();
+            cx.update(|window, _| assert!(window.tooltip_bounds.is_some()));
+            if hoverable {
+                cx.simulate_mouse_move(point(px(100.), px(100.)), None, Default::default());
+                cx.run_frame();
+                cx.update(|window, _| assert!(window.tooltip_bounds.is_some()));
+                cx.background_executor()
+                    .advance_clock(Duration::from_secs(1));
+                cx.run_until_parked_with_frame();
+            } else {
+                cx.simulate_mouse_down(inside, MouseButton::Left, Default::default());
+                cx.run_frame();
+            }
+            cx.update(|window, _| assert!(window.tooltip_bounds.is_none()));
+            assert_eq!(renders.get(), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn cached_tooltip_request_expires_after_pointer_exit(cx: &mut TestAppContext) {
+        let layouts = Rc::new(Cell::new(0));
+        let (ref mut cx, sibling_renders) = with_cached_sibling(cx, |_, cx| {
+            let layouts = layouts.clone();
+            let tooltip = fn_view(cx, move |_, _| {
+                layouts.set(layouts.get() + 1);
+                div().size(px(10.)).into_any_element()
+            });
+            FnView(Box::new(move |_, _| {
+                let tooltip = tooltip.clone();
+                div()
+                    .id("target")
+                    .size_full()
+                    .tooltip(move |_, _| tooltip.clone().into())
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_mouse_move(point(px(5.), px(5.)), None, Default::default());
+        cx.background_executor()
+            .advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
+        cx.update(|window, _| assert!(window.tooltip_bounds.is_some()));
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, Default::default());
+        cx.run_frame();
+        cx.update(|window, cx| {
+            assert!(window.tooltip_bounds.is_none());
+            let before = layouts.get();
+            window.draw(cx).clear(cx);
+            let records = &window.rendered_frame.records;
+            assert!(records.tooltip_presence_in_order().is_empty());
+            assert_eq!(layouts.get(), before);
+        });
+        assert_eq!(sibling_renders.get(), 1);
     }
 
     /// Mimics `List` rolling back a first prepaint pass via `Window::transact`
