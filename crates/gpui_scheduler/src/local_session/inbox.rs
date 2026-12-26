@@ -1,14 +1,14 @@
 //! The queue through which any thread reaches a session.
 
-use super::{
-    Host, SessionState,
-    task::{
-        Completer, LocalFuture, PanicTarget, QueueState, SessionTask, TaskHeader, TaskId, complete,
-    },
-};
 #[cfg(doc)]
 use crate::LocalSession;
-use crate::{Instant, LocalDispatch, RunnableMeta};
+use crate::{
+    Instant, LocalDispatch, RunnableMeta,
+    local_session::{
+        SessionState,
+        task::{PanicTarget, SessionTask, TaskHeader, TaskRef},
+    },
+};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -16,7 +16,10 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Release},
+        },
     },
 };
 
@@ -30,31 +33,8 @@ cfg_select! {
     }
 }
 
-type StartFuture = Box<dyn FnOnce(&Rc<SessionState>) -> LocalFuture + Send>;
-
-pub(super) enum Message {
-    /// Poll a task, or drop it if it was cancelled.
-    Poll(Arc<TaskHeader>),
-    /// Create a task's future on the session's thread, then poll it.
-    Spawn {
-        header: Arc<TaskHeader>,
-        start: StartFuture,
-    },
-    /// Drop a task that nothing can wake or await anymore.
-    Abandoned { id: TaskId, metadata: RunnableMeta },
-}
-
-impl Message {
-    pub(super) fn metadata(&self) -> &RunnableMeta {
-        match self {
-            Message::Poll(header) | Message::Spawn { header, start: _ } => &header.metadata,
-            Message::Abandoned { id: _, metadata } => metadata,
-        }
-    }
-}
-
-pub(super) struct QueuedMessage {
-    pub(super) message: Message,
+pub(super) struct QueuedTask {
+    pub(super) task: TaskRef,
     lane: Lane,
 }
 
@@ -109,20 +89,22 @@ type Notify = Arc<dyn Fn(LocalDispatch) + Send + Sync>;
 enum Phase {
     Open(Notify),
     /// The next turn cancels every task.
-    Closing(Notify),
+    CancelRequested(Notify),
+    /// `Inbox::close` is actively draining tasks and queued work.
+    Draining(Option<Notify>),
     /// The session dropped its futures and rejects messages.
     Closed,
 }
 
 struct Queue {
-    messages: VecDeque<QueuedMessage>,
+    messages: VecDeque<QueuedTask>,
     /// Live [`SessionHandle`]s, each of which can still submit work.
     handles: usize,
     phase: Phase,
 }
 
 impl Queue {
-    fn pop(&mut self, kind: TurnKind) -> Option<QueuedMessage> {
+    fn pop(&mut self, kind: TurnKind) -> Option<QueuedTask> {
         let index = match kind {
             TurnKind::Any => 0,
             TurnKind::Normal => self.messages.iter().position(|queued| match queued.lane {
@@ -146,7 +128,7 @@ impl Queue {
 
 /// What a session finds when it looks for work.
 pub(super) enum Next {
-    Message(QueuedMessage),
+    Task(QueuedTask),
     Empty,
     /// Every task must be cancelled.
     Closing,
@@ -155,11 +137,12 @@ pub(super) enum Next {
 
 /// The thread-safe side of a session.
 ///
-/// Messages can run arbitrary destructors and the notifier is foreign code, so
+/// Queued tasks can run arbitrary destructors and the notifier is foreign code, so
 /// neither is dropped or called with the queue locked.
 pub(super) struct Inbox {
     queue: Mutex<Queue>,
-    next_task_id: AtomicU64,
+    accepts_output: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Inbox {
@@ -170,46 +153,48 @@ impl Inbox {
                 handles: 0,
                 phase: Phase::Open(Arc::new(notify)),
             }),
-            next_task_id: AtomicU64::new(0),
+            accepts_output: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
         })
     }
 
-    /// Queues a message and requests a turn for it, or drops it if the session is closed.
-    pub(super) fn push(&self, message: Message, dispatch: LocalDispatch) {
+    /// Queues a task and requests a turn for it, or drops the queued token if closed.
+    pub(super) fn push(&self, task: TaskRef, dispatch: LocalDispatch) {
         let lane = Lane::from(dispatch);
-        self.enqueue(
-            QueuedMessage { message, lane },
-            dispatch,
-            VecDeque::push_back,
-        );
+        self.enqueue(QueuedTask { task, lane }, dispatch, VecDeque::push_back);
     }
 
-    /// Returns a message whose turn didn't run, ahead of the work queued after
+    /// Returns a task whose turn didn't run, ahead of the work queued after
     /// it, and requests another turn. Drops it if the session is closed.
-    pub(super) fn put_back(&self, queued: QueuedMessage) {
+    pub(super) fn put_back(&self, queued: QueuedTask) {
         let dispatch = queued.lane.dispatch();
         self.enqueue(queued, dispatch, VecDeque::push_front);
     }
 
     fn enqueue(
         &self,
-        queued: QueuedMessage,
+        queued: QueuedTask,
         dispatch: LocalDispatch,
-        insert: fn(&mut VecDeque<QueuedMessage>, QueuedMessage),
+        insert: fn(&mut VecDeque<QueuedTask>, QueuedTask),
     ) {
-        let queued = {
+        let action = {
             let mut queue = self.queue.lock();
             match &queue.phase {
-                Phase::Open(notify) | Phase::Closing(notify) => {
+                Phase::Open(notify) | Phase::CancelRequested(notify) => {
                     let notify = notify.clone();
                     insert(&mut queue.messages, queued);
-                    Ok(notify)
+                    Ok(Some(notify))
+                }
+                Phase::Draining(_) => {
+                    insert(&mut queue.messages, queued);
+                    Ok(None)
                 }
                 Phase::Closed => Err(queued),
             }
         };
-        match queued {
-            Ok(notify) => notify(dispatch),
+        match action {
+            Ok(Some(notify)) => notify(dispatch),
+            Ok(None) => {}
             Err(queued) => drop(queued),
         }
     }
@@ -217,25 +202,21 @@ impl Inbox {
     pub(super) fn next(&self, kind: TurnKind) -> Next {
         let mut queue = self.queue.lock();
         match &queue.phase {
-            Phase::Open(_) => queue.pop(kind).map_or(Next::Empty, Next::Message),
-            Phase::Closing(_) => Next::Closing,
-            Phase::Closed => Next::Closed,
+            Phase::Open(_) => queue.pop(kind).map_or(Next::Empty, Next::Task),
+            Phase::CancelRequested(_) => Next::Closing,
+            Phase::Draining(_) | Phase::Closed => Next::Closed,
         }
     }
 
     /// Whether tasks can still produce output.
+    #[inline]
     pub(super) fn accepts_output(&self) -> bool {
-        match self.queue.lock().phase {
-            Phase::Open(_) => true,
-            Phase::Closing(_) | Phase::Closed => false,
-        }
+        self.accepts_output.load(Acquire)
     }
 
+    #[inline]
     pub(super) fn is_closed(&self) -> bool {
-        match self.queue.lock().phase {
-            Phase::Open(_) | Phase::Closing(_) => false,
-            Phase::Closed => true,
-        }
+        self.closed.load(Acquire)
     }
 
     /// Whether nothing is queued and no [`SessionHandle`] can queue anything.
@@ -244,23 +225,48 @@ impl Inbox {
         queue.handles == 0 && queue.messages.is_empty()
     }
 
-    /// Returns the notifier if this call is what makes the session close.
+    /// Returns the notifier if this call is what makes the session start closing.
     fn start_closing(&self) -> Option<Notify> {
+        self.accepts_output.store(false, Release);
         let mut queue = self.queue.lock();
         match &queue.phase {
             Phase::Open(notify) => {
                 let notify = notify.clone();
-                queue.phase = Phase::Closing(notify.clone());
+                queue.phase = Phase::CancelRequested(notify.clone());
                 Some(notify)
             }
-            Phase::Closing(_) | Phase::Closed => None,
+            Phase::CancelRequested(_) | Phase::Draining(_) | Phase::Closed => None,
         }
     }
 
     /// Drops everything the session owns, including what those destructors
     /// submit, then rejects further messages and drops the notifier.
     pub(super) fn close(&self, mut drop_tasks: impl FnMut() -> DroppedTasks) {
-        self.start_closing();
+        self.accepts_output.store(false, Release);
+        {
+            let mut queue = self.queue.lock();
+            match mem::replace(&mut queue.phase, Phase::Closed) {
+                Phase::Open(notify) | Phase::CancelRequested(notify) => {
+                    queue.phase = Phase::Draining(Some(notify));
+                }
+                Phase::Draining(notify) => {
+                    queue.phase = Phase::Draining(notify);
+                    return;
+                }
+                Phase::Closed => return,
+            }
+        }
+
+        let restore_on_unwind = mem::DropGuard::new(self, |inbox| {
+            let mut queue = inbox.queue.lock();
+            if let Phase::Draining(notify) = mem::replace(&mut queue.phase, Phase::Closed) {
+                match notify {
+                    Some(notify) => queue.phase = Phase::CancelRequested(notify),
+                    None => inbox.closed.store(true, Release),
+                }
+            }
+        });
+
         loop {
             let dropped = drop_tasks();
             let messages = {
@@ -268,8 +274,10 @@ impl Inbox {
                 let messages = mem::take(&mut queue.messages);
                 match dropped {
                     DroppedTasks::None if messages.is_empty() => {
+                        self.closed.store(true, Release);
                         let closing = mem::replace(&mut queue.phase, Phase::Closed);
                         drop(queue);
+                        mem::DropGuard::dismiss(restore_on_unwind);
                         drop(closing);
                         return;
                     }
@@ -278,10 +286,6 @@ impl Inbox {
             };
             drop(messages);
         }
-    }
-
-    pub(super) fn next_task_id(&self) -> TaskId {
-        TaskId(self.next_task_id.fetch_add(1, SeqCst))
     }
 }
 
@@ -301,8 +305,8 @@ impl SessionHandle {
     }
 
     /// Creates a task whose future is built by `start` on the session's thread,
-    /// and never leaves it. A panic in `start` goes to the session, and `start`
-    /// is called even if the task was cancelled, so only create the future there.
+    /// and never leaves it. If the task is cancelled before its first turn,
+    /// `start` is dropped without being called.
     #[track_caller]
     pub(crate) fn spawn<F>(
         &self,
@@ -313,23 +317,7 @@ impl SessionHandle {
         F: Future + 'static,
         F::Output: Send + 'static,
     {
-        let header = TaskHeader::new(&self.0, QueueState::Queued, LocalDispatch::Normal);
-        let (completer, task) = Completer::new(&header);
-        let work = (start, completer);
-        let spawn = Message::Spawn {
-            header,
-            start: Box::new(move |state| {
-                let (start, completer) = work;
-                let panic_target = match state.host {
-                    Host::Thread => panic_target,
-                    #[cfg(any(test, feature = "test-support"))]
-                    Host::Test(_) => PanicTarget::Session,
-                };
-                complete((start(state), completer), panic_target)
-            }),
-        };
-        self.0.push(spawn, LocalDispatch::Normal);
-        task
+        TaskHeader::spawn_remote(&self.0, panic_target, start)
     }
 
     /// Cancels every task. Their futures are dropped in the session's next turn.
@@ -351,15 +339,22 @@ impl Drop for SessionHandle {
         let notify = {
             let mut queue = self.0.queue.lock();
             queue.handles -= 1;
-            // Queued messages and closing sessions already requested a turn.
             let may_be_finished = queue.handles == 0 && queue.messages.is_empty();
             match &queue.phase {
                 Phase::Open(notify) if may_be_finished => Some(notify.clone()),
-                Phase::Open(_) | Phase::Closing(_) | Phase::Closed => None,
+                Phase::Open(_) | Phase::CancelRequested(_) | Phase::Draining(_) | Phase::Closed => {
+                    None
+                }
             }
         };
         if let Some(notify) = notify {
             notify(LocalDispatch::Normal);
         }
+    }
+}
+
+impl QueuedTask {
+    pub(super) fn metadata(&self) -> &RunnableMeta {
+        self.task.metadata()
     }
 }

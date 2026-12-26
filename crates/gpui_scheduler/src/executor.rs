@@ -297,13 +297,11 @@ impl DedicatedBuilder {
             self.scheduler.clone().start_dedicated_session(self.options);
         // The task outlives this handle, so dropping it must not cancel the session.
         let session = DropGuard::dismiss(session);
-        Task(TaskState::Session(session.spawn(
-            PanicTarget::Awaiter,
-            |state| {
-                let local = LocalExecutor::new(state.clone());
-                async move { f(local).await }
-            },
-        )))
+        Task(TaskState::Session(
+            session.spawn(PanicTarget::Awaiter, move |state| {
+                f(LocalExecutor::new(state.clone()))
+            }),
+        ))
     }
 }
 

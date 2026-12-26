@@ -50,4 +50,10 @@ spin.workspace = true
 blocking = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+bench_metrics.workspace = true
 blocking.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "local_session"
+harness = false

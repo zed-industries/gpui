@@ -13,18 +13,14 @@ pub(crate) use task::{PanicTarget, SessionTask};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::TestDriver;
-use crate::{LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId};
-use inbox::{DroppedTasks, Inbox, Message, Next, QueuedMessage};
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    future::Future,
-    mem::{self, DropGuard},
-    rc::Rc,
-    sync::{Arc, atomic::Ordering::SeqCst},
-    task::{Context, Poll, Waker},
+use crate::{
+    LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
+    local_session::{
+        inbox::{DroppedTasks, Inbox, Next, QueuedTask},
+        task::{TaskHeader, increment_raw_ref},
+    },
 };
-use task::{Completer, LocalFuture, QueueState, TaskHeader, TaskId, complete};
+use std::{cell::Cell, future::Future, mem::DropGuard, ptr::NonNull, rc::Rc, sync::Arc};
 
 /// A session that hasn't reached its thread yet.
 ///
@@ -70,13 +66,16 @@ impl SessionSeed {
         host: Host,
         lifetime: Lifetime,
     ) -> LocalSession {
+        let inbox = DropGuard::dismiss(self.inbox);
+        let closed = inbox.is_closed();
         LocalSession(Rc::new(SessionState {
             session_id: self.session_id,
             scheduler,
             host,
             lifetime,
-            inbox: DropGuard::dismiss(self.inbox),
-            tasks: RefCell::default(),
+            inbox,
+            closed: Cell::new(closed),
+            tasks: Cell::new(TaskList::new()),
         }))
     }
 }
@@ -115,6 +114,27 @@ pub(crate) enum Host {
 /// ```
 pub struct LocalSession(Rc<SessionState>);
 
+#[derive(Clone, Copy)]
+struct TaskList {
+    head: Option<NonNull<TaskHeader>>,
+    tail: Option<NonNull<TaskHeader>>,
+    len: usize,
+}
+
+impl TaskList {
+    const fn new() -> Self {
+        Self {
+            head: None,
+            tail: None,
+            len: 0,
+        }
+    }
+
+    const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
 /// The part of a session that its executors share.
 pub(crate) struct SessionState {
     session_id: SessionId,
@@ -122,17 +142,8 @@ pub(crate) struct SessionState {
     host: Host,
     lifetime: Lifetime,
     inbox: Arc<Inbox>,
-    /// Never borrowed while a future is polled or dropped, as it may use the session.
-    tasks: RefCell<BTreeMap<TaskId, Entry>>,
-}
-
-enum Entry {
-    Idle(LocalFuture),
-    /// The future is on the stack. A poll can run nested turns, which note here
-    /// that the task needs another one.
-    Running {
-        woken: bool,
-    },
+    closed: Cell<bool>,
+    tasks: Cell<TaskList>,
 }
 
 impl LocalSession {
@@ -176,7 +187,7 @@ impl LocalSession {
     /// request [`TurnKind::Any`].
     pub fn next_turn(&self, kind: TurnKind) -> Option<Turn<'_>> {
         match self.0.inbox.next(kind) {
-            Next::Message(queued) => return Some(Turn::new(&self.0, queued)),
+            Next::Task(queued) => return Some(Turn::new(&self.0, queued)),
             Next::Empty => self.0.end_turn(),
             Next::Closing => self.close(),
             Next::Closed => {}
@@ -187,7 +198,7 @@ impl LocalSession {
     /// Whether the session is closed, or could be without cancelling anything.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_finished(&self) -> bool {
-        self.0.inbox.is_closed() || self.0.is_out_of_work()
+        self.0.is_closed() || self.0.inbox.is_closed() || self.0.is_out_of_work()
     }
 
     /// Cancels every task without polling it and rejects new ones. A task that
@@ -208,10 +219,10 @@ pub struct Turn<'a> {
     work: DropGuard<PendingWork, fn(PendingWork)>,
 }
 
-type PendingWork = (Rc<SessionState>, QueuedMessage);
+type PendingWork = (Rc<SessionState>, QueuedTask);
 
 impl<'a> Turn<'a> {
-    fn new(session: &'a Rc<SessionState>, queued: QueuedMessage) -> Self {
+    fn new(session: &'a Rc<SessionState>, queued: QueuedTask) -> Self {
         Self {
             session,
             work: DropGuard::new((session.clone(), queued), |(state, queued)| {
@@ -223,22 +234,14 @@ impl<'a> Turn<'a> {
     /// Describes the task that this turn is for.
     pub fn metadata(&self) -> &RunnableMeta {
         let (_, queued) = &*self.work;
-        queued.message.metadata()
+        queued.metadata()
     }
 
     /// Polls the task, or drops it if it was cancelled or can't be woken anymore.
     pub fn run(self) {
         let Self { session, work } = self;
         let (state, queued) = DropGuard::dismiss(work);
-        match queued.message {
-            Message::Poll(header) => state.run(header),
-            Message::Spawn { header, start } => {
-                let future = start(&state);
-                state.insert(header.id, future);
-                state.run(header);
-            }
-            Message::Abandoned { id, metadata: _ } => state.remove(id),
-        }
+        queued.task.run(&state);
         drop(state);
         session.end_turn();
     }
@@ -259,7 +262,6 @@ impl SessionState {
         &self.scheduler
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn host(&self) -> &Host {
         &self.host
     }
@@ -268,25 +270,79 @@ impl SessionState {
         SessionHandle::new(self.inbox.clone())
     }
 
+    #[inline]
+    fn inbox(&self) -> &Arc<Inbox> {
+        &self.inbox
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
     /// Spawns a future that is already on this session's thread.
     #[track_caller]
     pub(crate) fn spawn<F>(&self, future: F, dispatch: LocalDispatch) -> SessionTask<F::Output>
     where
         F: Future + 'static,
+        F::Output: 'static,
     {
-        let header = TaskHeader::new(&self.inbox, QueueState::Idle, dispatch);
-        let (completer, task) = Completer::new(&header);
-        let future = complete((future, completer), PanicTarget::Session);
-        self.insert(header.id, future);
-        header.schedule();
-        task
+        TaskHeader::spawn_local(self, future, dispatch)
+    }
+
+    fn link(&self, raw: NonNull<TaskHeader>) {
+        increment_raw_ref(raw);
+        self.link_with_existing_ref(raw);
+    }
+
+    fn link_with_existing_ref(&self, raw: NonNull<TaskHeader>) {
+        let mut list = self.tasks.get();
+        // SAFETY: `prev`, `next`, and `linked` are only accessed on this `!Send` session's thread.
+        unsafe {
+            let header = raw.as_ref();
+            debug_assert!(!*header.linked.get());
+            *header.linked.get() = true;
+            *header.prev.get() = list.tail;
+            *header.next.get() = None;
+            match list.tail {
+                Some(tail) => *tail.as_ref().next.get() = Some(raw),
+                None => list.head = Some(raw),
+            }
+        }
+        list.tail = Some(raw);
+        list.len += 1;
+        self.tasks.set(list);
+    }
+
+    fn unlink(&self, raw: NonNull<TaskHeader>) -> bool {
+        // SAFETY: `prev`, `next`, and `linked` are only accessed on this `!Send` session's thread.
+        unsafe {
+            let header = raw.as_ref();
+            if !*header.linked.get() {
+                return false;
+            }
+            *header.linked.get() = false;
+            let prev = (*header.prev.get()).take();
+            let next = (*header.next.get()).take();
+            let mut list = self.tasks.get();
+            match prev {
+                Some(prev) => *prev.as_ref().next.get() = next,
+                None => list.head = next,
+            }
+            match next {
+                Some(next) => *next.as_ref().prev.get() = prev,
+                None => list.tail = prev,
+            }
+            list.len -= 1;
+            self.tasks.set(list);
+            true
+        }
     }
 
     /// Whether nothing is left to do and nothing but the session's owner can
     /// submit more work.
     fn is_out_of_work(self: &Rc<Self>) -> bool {
-        // Besides the session itself, each executor and pending turn holds a reference.
-        Rc::strong_count(self) == 1 && self.tasks.borrow().is_empty() && self.inbox.is_unused()
+        Rc::strong_count(self) == 1 && self.tasks.get().is_empty() && self.inbox.is_unused()
     }
 
     fn end_turn(self: &Rc<Self>) {
@@ -301,89 +357,30 @@ impl SessionState {
     }
 
     fn close(&self) {
+        self.closed.set(true);
         self.inbox.close(|| {
-            let tasks = mem::take(&mut *self.tasks.borrow_mut());
-            if tasks.is_empty() {
-                DroppedTasks::None
-            } else {
-                DroppedTasks::Some
+            let mut dropped = DroppedTasks::None;
+            while let Some(head) = self.tasks.get().head {
+                let was_linked = self.unlink(head);
+                debug_assert!(was_linked);
+                dropped = DroppedTasks::Some;
+                TaskHeader::close_in_session(head);
             }
+            dropped
         });
-    }
-
-    /// Stores a new task's future, or drops it if the session is closed.
-    fn insert(&self, id: TaskId, future: LocalFuture) {
-        // Only this thread closes the session, so it can't close in between.
-        if self.inbox.is_closed() {
-            return;
-        }
-        self.tasks.borrow_mut().insert(id, Entry::Idle(future));
-    }
-
-    fn remove(&self, id: TaskId) {
-        let entry = self.tasks.borrow_mut().remove(&id);
-        drop(entry);
-    }
-
-    fn run(&self, header: Arc<TaskHeader>) {
-        let id = header.id;
-        // Cleared first, so that a cancellation or wake from here on queues another turn.
-        header.queued.store(false, SeqCst);
-        if header.cancelled.load(SeqCst) {
-            return self.remove(id);
-        }
-
-        let mut future = {
-            let mut tasks = self.tasks.borrow_mut();
-            let Some(entry) = tasks.get_mut(&id) else {
-                return;
-            };
-            match mem::replace(entry, Entry::Running { woken: false }) {
-                Entry::Idle(future) => future,
-                Entry::Running { woken: _ } => {
-                    *entry = Entry::Running { woken: true };
-                    return;
-                }
-            }
-        };
-        let remove_on_unwind = DropGuard::new(self, |state| state.remove(id));
-        let waker = Waker::from(header.clone());
-        let poll = future.as_mut().poll(&mut Context::from_waker(&waker));
-        DropGuard::dismiss(remove_on_unwind);
-
-        let mut tasks = self.tasks.borrow_mut();
-        match poll {
-            Poll::Ready(()) => {
-                tasks.remove(&id);
-            }
-            Poll::Pending => {
-                // Without an entry, the task was cancelled during the poll.
-                if let Some(entry) = tasks.get_mut(&id) {
-                    match mem::replace(entry, Entry::Idle(future)) {
-                        Entry::Running { woken: false } => {}
-                        Entry::Running { woken: true } => {
-                            drop(tasks);
-                            header.schedule();
-                        }
-                        Entry::Idle(_) => unreachable!("only this poll can restore the future"),
-                    }
-                    return;
-                }
-            }
-        }
-        drop(tasks);
-        drop(future);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DedicatedExecutor, TestRuntime, TestScheduler};
+    use crate::{DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler};
     use futures::{FutureExt, channel::oneshot};
     use static_assertions::{assert_impl_all, assert_not_impl_any};
     use std::{
+        cell::RefCell,
         panic::{self, AssertUnwindSafe},
+        task::Poll,
         time::Duration,
     };
 
@@ -393,6 +390,10 @@ mod tests {
     assert_not_impl_any!(LocalExecutor: Send, Sync);
     assert_impl_all!(SessionSeed: Send);
     assert_impl_all!(DedicatedExecutor: Send, Sync);
+    assert_impl_all!(Task<i32>: Send, Sync, Unpin);
+    assert_not_impl_any!(Task<Rc<i32>>: Send, Sync);
+    assert_impl_all!(FallibleTask<i32>: Send, Sync, Unpin);
+    assert_not_impl_any!(FallibleTask<Rc<i32>>: Send, Sync);
 
     fn scheduler() -> Arc<dyn Scheduler> {
         TestRuntime::new(Default::default()).scheduler().clone()
@@ -411,11 +412,11 @@ mod tests {
         let _parked = dedicated.spawn(std::future::pending::<()>());
         for expected in [1, 1, 2] {
             session.turn();
-            assert_eq!(session.0.tasks.borrow().len(), expected);
+            assert_eq!(session.0.tasks.get().len, expected);
         }
         drop(cancelled);
         session.turn();
-        assert_eq!(session.0.tasks.borrow().len(), 1);
+        assert_eq!(session.0.tasks.get().len, 1);
     }
 
     #[test]
@@ -516,7 +517,7 @@ mod tests {
         let session = LocalSession::new(scheduler(), |_| {});
         let task = session.executor().spawn(async { panic!("expected panic") });
         panic::catch_unwind(AssertUnwindSafe(|| session.turn())).unwrap_err();
-        assert!(session.0.tasks.borrow().is_empty());
+        assert!(session.0.tasks.get().is_empty());
         assert!(task.is_ready());
     }
 
@@ -619,7 +620,7 @@ mod tests {
         let turn = session.next_turn(TurnKind::Any).unwrap();
         session.close();
         turn.run();
-        assert!(session.0.tasks.borrow().is_empty());
+        assert!(session.0.tasks.get().is_empty());
         assert_eq!(task.fallible().now_or_never(), Some(None));
     }
 
@@ -668,5 +669,335 @@ mod tests {
             let _executor = driver.foreground();
             assert_eq!(driver.live_session_count(), 1);
         });
+    }
+
+    #[test]
+    fn cancelling_before_first_turn_skips_the_factory() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let seed = SessionSeed::new(SessionId::next(), |_| {});
+        let called_flag = called.clone();
+        let task = seed.handle().spawn(PanicTarget::Awaiter, move |_| {
+            called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { 42 }
+        });
+        let session = seed.start(scheduler());
+        drop(task);
+        session.turn();
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(session.0.tasks.get().is_empty());
+
+        let seed = SessionSeed::new(SessionId::next(), |_| {});
+        let called_flag = called.clone();
+        let mut task = seed.handle().spawn(PanicTarget::Awaiter, move |_| {
+            called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { 42 }
+        });
+        drop(seed);
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            std::future::poll_fn(|cx| task.poll_output(cx)).now_or_never(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn factory_panic_reaches_the_awaiter_without_stopping_the_session() {
+        let (notify, turns) = flume::unbounded();
+        let seed = SessionSeed::new(SessionId::next(), move |_| {
+            notify.send(()).ok();
+        });
+        let handle = seed.handle();
+        let session = seed.start(scheduler());
+
+        let mut failed = handle.spawn(PanicTarget::Awaiter, |_| -> std::future::Ready<i32> {
+            panic!("factory boom")
+        });
+        let mut succeeded = handle.spawn(PanicTarget::Awaiter, |_| async { 42 });
+        drop(handle);
+
+        for () in turns.drain() {
+            session.turn();
+        }
+        assert_eq!(
+            std::future::poll_fn(|cx| succeeded.poll_output(cx)).now_or_never(),
+            Some(Some(42))
+        );
+        let err = panic::catch_unwind(AssertUnwindSafe(|| {
+            std::future::poll_fn(|cx| failed.poll_output(cx)).now_or_never()
+        }))
+        .unwrap_err();
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"factory boom"));
+    }
+
+    #[test]
+    fn non_send_outputs_drop_on_the_session_thread_across_every_exit() {
+        struct ThreadBoundOutput {
+            owner: std::thread::ThreadId,
+            dropped_on: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
+        }
+
+        impl Drop for ThreadBoundOutput {
+            fn drop(&mut self) {
+                self.dropped_on.lock().push(std::thread::current().id());
+            }
+        }
+
+        let owner = std::thread::current().id();
+        let dropped_on = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = LocalSession::new(scheduler(), |_| {});
+        let executor = session.executor();
+
+        let make_task = || {
+            let dropped_on = dropped_on.clone();
+            let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+            let mut parked_once = false;
+            let task = executor.spawn(std::future::poll_fn(move |cx| {
+                if !parked_once {
+                    parked_once = true;
+                    waker_tx.send(cx.waker().clone()).unwrap();
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Rc::new(ThreadBoundOutput {
+                    owner,
+                    dropped_on: dropped_on.clone(),
+                }))
+            }));
+            session.turn();
+            let stale_waker = waker_rx.recv().unwrap();
+            (task, stale_waker)
+        };
+
+        // 1. Completed and awaited, then stale waker dropped on another thread.
+        let (task, stale_waker) = make_task();
+        session.turn();
+        let out = task.now_or_never().unwrap();
+        assert_eq!(out.owner, owner);
+        drop(out);
+        std::thread::spawn(move || drop(stale_waker))
+            .join()
+            .unwrap();
+
+        // 2. Completed, then Task dropped without awaiting before stale waker drops off-thread.
+        let (task, stale_waker) = make_task();
+        session.turn();
+        assert!(task.is_ready());
+        drop(task);
+        std::thread::spawn(move || drop(stale_waker))
+            .join()
+            .unwrap();
+
+        // 3. Completed, then Task detached before stale waker drops off-thread.
+        let (task, stale_waker) = make_task();
+        session.turn();
+        assert!(task.is_ready());
+        task.detach();
+        std::thread::spawn(move || drop(stale_waker))
+            .join()
+            .unwrap();
+
+        // 4. Task detached before completion, then completed, then stale waker drops off-thread.
+        let (task, stale_waker) = make_task();
+        task.detach();
+        session.turn();
+        std::thread::spawn(move || drop(stale_waker))
+            .join()
+            .unwrap();
+
+        let recorded = std::mem::take(&mut *dropped_on.lock());
+        assert_eq!(recorded, [owner, owner, owner, owner]);
+    }
+
+    #[test]
+    fn detaching_a_parked_wakerless_task_reclaims_its_future() {
+        let (notify, turns) = flume::unbounded();
+        let session = LocalSession::new(scheduler(), move |_| {
+            notify.send(()).ok();
+        });
+        let resource = Rc::new(());
+        let weak = Rc::downgrade(&resource);
+        let task = session.executor().spawn(async move {
+            let _keep = resource;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(turns.drain().count(), 1);
+        session.turn();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(session.0.tasks.get().len, 1);
+
+        task.detach();
+        assert_eq!(turns.drain().count(), 1);
+        session.turn();
+        assert!(weak.upgrade().is_none());
+        assert!(session.0.tasks.get().is_empty());
+    }
+
+    #[test]
+    fn self_cancelling_task_with_nested_turn_cleans_up_after_outer_poll() {
+        for finish_poll in [false, true] {
+            let session = Rc::new(LocalSession::new(scheduler(), |_| {}));
+            let executor = session.executor();
+            let self_handle: Rc<RefCell<Option<Task<i32>>>> = Rc::new(RefCell::new(None));
+            let dropped = Rc::new(Cell::new(false));
+            let dropped_for_guard = dropped.clone();
+            let guard = DropGuard::new((), move |()| dropped_for_guard.set(true));
+
+            let nested_session = Rc::downgrade(&session);
+            let slot = self_handle.clone();
+            let dropped_in_poll = dropped.clone();
+            let task = executor.spawn(std::future::poll_fn(move |cx| {
+                let _guard = &guard;
+                let dropped_on_stack = dropped_in_poll.clone();
+                drop(slot.borrow_mut().take().unwrap());
+                cx.waker().wake_by_ref();
+                nested_session.upgrade().unwrap().turn();
+                assert!(
+                    !dropped_on_stack.get(),
+                    "active future must not be dropped during a nested turn"
+                );
+                if finish_poll {
+                    Poll::Ready(99)
+                } else {
+                    Poll::Pending
+                }
+            }));
+            *self_handle.borrow_mut() = Some(task);
+
+            session.turn();
+            assert!(dropped.get());
+            assert!(session.0.tasks.get().is_empty());
+            session.turn();
+            assert!(session.0.tasks.get().is_empty());
+        }
+    }
+
+    #[test]
+    fn reentrant_close_and_spawn_inside_destructor_drains_cleanly() {
+        let session = Rc::new(LocalSession::new(scheduler(), |_| {}));
+        let executor = session.executor();
+        let nested_polled = Rc::new(Cell::new(false));
+        let nested_dropped = Rc::new(Cell::new(false));
+
+        let session_for_drop = Rc::downgrade(&session);
+        let executor_for_drop = executor.clone();
+        let polled_flag = nested_polled.clone();
+        let dropped_flag = nested_dropped.clone();
+        let on_drop = DropGuard::new((), move |()| {
+            if let Some(session) = session_for_drop.upgrade() {
+                session.close();
+            }
+            let guard = DropGuard::new((), move |()| dropped_flag.set(true));
+            executor_for_drop
+                .spawn(async move {
+                    let _guard = guard;
+                    polled_flag.set(true);
+                })
+                .detach();
+        });
+
+        let (_tx, rx) = oneshot::channel::<()>();
+        let task = executor.spawn(async move {
+            let _on_drop = on_drop;
+            rx.await.ok();
+        });
+        session.turn();
+        session.close();
+
+        assert!(nested_dropped.get());
+        assert!(!nested_polled.get());
+        assert_eq!(task.fallible().now_or_never(), Some(None));
+        assert!(session.0.tasks.get().is_empty());
+    }
+
+    #[test]
+    fn concurrent_off_thread_wakes_cancellations_and_spawns() {
+        let (notify, turns) = flume::unbounded();
+        let session = LocalSession::new(scheduler(), move |_| {
+            notify.send(()).ok();
+        });
+        let executor = session.executor();
+        let sender = executor.to_send();
+        let owner_thread = std::thread::current().id();
+
+        let iterations = if cfg!(miri) { 6 } else { 200 };
+        let (waker_tx, waker_rx) = flume::unbounded::<std::task::Waker>();
+        let mut local_tasks = Vec::new();
+        for ix in 0..iterations {
+            let mut waker_tx = Some(waker_tx.clone());
+            let local_only = Rc::new(ix);
+            let task = executor.spawn(std::future::poll_fn(move |cx| {
+                assert_eq!(std::thread::current().id(), owner_thread);
+                if let Some(waker_tx) = waker_tx.take() {
+                    waker_tx.send(cx.waker().clone()).unwrap();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(*local_only)
+                }
+            }));
+            local_tasks.push(task);
+        }
+        drop(waker_tx);
+
+        let worker_a = std::thread::spawn(move || {
+            for (ix, waker) in waker_rx.iter().enumerate() {
+                if ix % 3 == 0 {
+                    waker.wake_by_ref();
+                    drop(waker);
+                } else if ix % 3 == 1 {
+                    let cloned = waker.clone();
+                    waker.wake();
+                    drop(cloned);
+                } else {
+                    waker.wake();
+                }
+            }
+        });
+
+        let worker_b = std::thread::spawn(move || {
+            let mut remote = Vec::new();
+            for ix in 0..iterations {
+                let task = sender.spawn(async move { ix * 2 });
+                if ix % 2 == 0 {
+                    drop(task);
+                } else {
+                    remote.push((ix, task));
+                }
+            }
+            remote
+        });
+
+        let mut completed_local = Vec::new();
+        for (ix, task) in local_tasks.into_iter().enumerate() {
+            if ix % 4 == 0 {
+                drop(task);
+            } else {
+                completed_local.push((ix, task));
+            }
+        }
+
+        let remote_tasks = worker_b.join().unwrap();
+        // Pump until initial polls send all wakers so `worker_a` can finish.
+        while !worker_a.is_finished() {
+            if turns.try_recv().is_ok() {
+                session.turn();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        worker_a.join().unwrap();
+
+        while turns.try_recv().is_ok() {
+            session.turn();
+        }
+
+        for (ix, task) in completed_local {
+            assert_eq!(task.now_or_never(), Some(ix));
+        }
+        for (ix, task) in remote_tasks {
+            assert_eq!(task.now_or_never(), Some(ix * 2));
+        }
+        session.close();
+        assert!(session.0.tasks.get().is_empty());
     }
 }
