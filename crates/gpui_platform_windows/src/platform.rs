@@ -1647,43 +1647,33 @@ fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
 }
 
 fn open_target_in_explorer(target: &Path) -> Result<()> {
-    let dir = target.parent().context("No parent folder found")?;
     let desktop = unsafe { SHGetDesktopFolder()? };
 
-    let mut dir_item = std::ptr::null_mut();
-    unsafe {
-        desktop.ParseDisplayName(
-            HWND::default(),
-            None,
-            &HSTRING::from(dir),
-            None,
-            &mut dir_item,
-            std::ptr::null_mut(),
-        )?;
-    }
-
-    let mut file_item = std::ptr::null_mut();
+    let mut item = std::ptr::null_mut();
     unsafe {
         desktop.ParseDisplayName(
             HWND::default(),
             None,
             &HSTRING::from(target),
             None,
-            &mut file_item,
+            &mut item,
             std::ptr::null_mut(),
         )?;
     }
 
-    let highlight = [file_item as *const _];
-    unsafe { SHOpenFolderAndSelectItems(dir_item as _, Some(&highlight), 0) }.or_else(|err| {
-        if err.code().0 == ERROR_FILE_NOT_FOUND.0 as i32 {
-            // On some systems, the above call mysteriously fails with "file not
-            // found" even though the file is there.  In these cases, ShellExecute()
-            // seems to work as a fallback (although it won't select the file).
+    // Without a list of items to select, this opens the folder containing `item` and selects it.
+    // That also works for a drive, which has no parent path but is shown in "This PC".
+    let result = unsafe { SHOpenFolderAndSelectItems(item, None, 0) };
+    // SAFETY: `ParseDisplayName` allocated the list for us and nothing uses it anymore.
+    unsafe { ILFree(Some(item)) };
+    result.or_else(|err| match target.parent() {
+        // On some systems, the above call mysteriously fails with "file not
+        // found" even though the file is there.  In these cases, ShellExecute()
+        // seems to work as a fallback (although it won't select the file).
+        Some(dir) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
             open_target(dir).context("Opening target parent folder")
-        } else {
-            Err(anyhow::anyhow!("Can not open target path: {}", err))
         }
+        _ => Err(anyhow::anyhow!("Can not open target path: {}", err)),
     })
 }
 
