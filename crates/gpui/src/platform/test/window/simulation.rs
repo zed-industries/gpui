@@ -158,6 +158,46 @@ impl TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
+    /// Moves the window under a pointer that stays still on screen, so the
+    /// pointer's position in the window shifts the other way, and reports the
+    /// move without a pointer event, as the native backends do.
+    #[cfg(test)]
+    pub(crate) fn simulate_move_under_still_pointer(&self, origin: Point<Pixels>) {
+        let bounds = {
+            let mut state = self.0.lock();
+            let from = state.bounds.origin;
+            let pointer = state.mouse_position;
+            state.mouse_position = Point::new(
+                pointer.x - (origin.x - from.x),
+                pointer.y - (origin.y - from.y),
+            );
+            Bounds::new(origin, state.bounds.size)
+        };
+        self.change_bounds(bounds, None);
+    }
+
+    /// Maximizes or restores the window without changing its size and reports
+    /// it as a move, as X11 and Wayland do.
+    #[cfg(test)]
+    pub(crate) fn simulate_maximize_reported_as_move(&self, maximized: bool) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.is_maximized = maximized;
+            state.moved_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().moved_callback.get_or_insert(callback);
+        }
+    }
+
+    /// Changes the window decorations without notifying the application, as
+    /// X11 does when only the window's tiled edges change.
+    #[cfg(test)]
+    pub(crate) fn simulate_unannounced_decorations_change(&self, decorations: Decorations) {
+        self.0.lock().decorations = decorations;
+    }
+
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
     pub fn draw_count(&self) -> usize {
         self.0.lock().draw_count
