@@ -14,7 +14,12 @@ use crate::{
     size,
 };
 use refineable::Refineable as _;
-use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    rc::Rc,
+};
 use sum_tree::{Bias, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
@@ -83,6 +88,11 @@ struct ScrollAnchor {
     pending: Option<PendingScroll>,
     provisional: bool,
     pending_end: bool,
+    /// Distance left over from a scroll event that reached past the rows with
+    /// known heights, in pixels. Positive moves the viewport toward later
+    /// items. Layout measures rows in this direction until it is used up or
+    /// the list ends.
+    unfinished_scroll: Pixels,
 }
 
 #[derive(Clone, Copy)]
@@ -897,6 +907,143 @@ impl StateInner {
         scroll_top.item_ix..cursor.start().count + 1
     }
 
+    fn walk_known_scroll(
+        &self,
+        mut position: ListOffset,
+        mut remaining: Pixels,
+    ) -> (ListOffset, Pixels) {
+        let count = self.items.summary().count;
+
+        if remaining > px(0.) {
+            let mut cursor = self.items.cursor::<Count>(());
+            cursor.seek(&Count(position.item_ix.min(count)), Bias::Right);
+            while remaining > px(0.) {
+                if position.item_ix >= count {
+                    position = ListOffset {
+                        item_ix: count,
+                        offset_in_item: px(0.),
+                    };
+                    remaining = px(0.);
+                    break;
+                }
+
+                let Some(item) = cursor.item() else {
+                    position = ListOffset {
+                        item_ix: count,
+                        offset_in_item: px(0.),
+                    };
+                    remaining = px(0.);
+                    break;
+                };
+                let Some(size) = item.size_hint() else {
+                    break;
+                };
+
+                let item_height = size.height.max(px(0.));
+                let offset = position.offset_in_item.max(px(0.));
+                if offset < item_height {
+                    let available = item_height - offset;
+                    if remaining < available {
+                        position.offset_in_item = offset + remaining;
+                        remaining = px(0.);
+                    } else if remaining == available {
+                        position = ListOffset {
+                            item_ix: position.item_ix + 1,
+                            offset_in_item: px(0.),
+                        };
+                        remaining = px(0.);
+                        if position.item_ix >= count {
+                            position.item_ix = count;
+                        }
+                    } else {
+                        remaining -= available;
+                        position = ListOffset {
+                            item_ix: position.item_ix + 1,
+                            offset_in_item: px(0.),
+                        };
+                        cursor.next();
+                    }
+                } else if offset == item_height {
+                    position = ListOffset {
+                        item_ix: position.item_ix + 1,
+                        offset_in_item: px(0.),
+                    };
+                    cursor.next();
+                } else {
+                    let overflow = offset - item_height;
+                    position = ListOffset {
+                        item_ix: position.item_ix + 1,
+                        offset_in_item: overflow,
+                    };
+                    cursor.next();
+                }
+            }
+        } else if remaining < px(0.) {
+            let mut distance = -remaining;
+            if position.offset_in_item > px(0.) {
+                let offset = position.offset_in_item;
+                if distance < offset {
+                    position.offset_in_item = offset - distance;
+                    distance = px(0.);
+                } else if distance == offset {
+                    position.offset_in_item = px(0.);
+                    distance = px(0.);
+                } else {
+                    distance -= offset;
+                    position.offset_in_item = px(0.);
+                }
+            }
+
+            let mut stopped_at_unknown = false;
+            if distance > px(0.) && position.item_ix > 0 {
+                let mut cursor = self.items.cursor::<Count>(());
+                cursor.seek(&Count(position.item_ix.min(count)), Bias::Right);
+                while distance > px(0.) && position.item_ix > 0 {
+                    cursor.prev();
+                    let Some(item) = cursor.item() else {
+                        break;
+                    };
+                    let Some(size) = item.size_hint() else {
+                        stopped_at_unknown = true;
+                        break;
+                    };
+                    let prev_ix = position.item_ix - 1;
+                    let item_height = size.height.max(px(0.));
+                    if distance < item_height {
+                        position = ListOffset {
+                            item_ix: prev_ix,
+                            offset_in_item: item_height - distance,
+                        };
+                        distance = px(0.);
+                    } else if distance == item_height {
+                        position = ListOffset {
+                            item_ix: prev_ix,
+                            offset_in_item: px(0.),
+                        };
+                        distance = px(0.);
+                    } else {
+                        distance -= item_height;
+                        position = ListOffset {
+                            item_ix: prev_ix,
+                            offset_in_item: px(0.),
+                        };
+                    }
+                }
+            }
+
+            if distance > px(0.) && !stopped_at_unknown {
+                position = ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                };
+                distance = px(0.);
+            }
+            remaining = -distance;
+        }
+
+        (position, remaining)
+    }
+
     fn scroll(
         &mut self,
         scroll_top: &mut ListOffset,
@@ -915,13 +1062,36 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
-        *scroll_top = self.list_offset_at_y(new_scroll_top);
+        let existing_remainder = self
+            .scroll_anchor
+            .map_or(px(0.), |anchor| anchor.unfinished_scroll);
+        let starting_position = if existing_remainder != px(0.) {
+            self.scroll_anchor.unwrap().position
+        } else {
+            *scroll_top
+        };
+        let (mut position, mut remaining) =
+            self.walk_known_scroll(starting_position, existing_remainder - delta);
 
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        let mut clamped_to_bottom = false;
+        if !self.items.summary().has_unknown_height {
+            let new_scroll_top = self.scroll_top(&position).clamp(px(0.), scroll_max);
+            position = self.list_offset_at_y(new_scroll_top);
+            remaining = px(0.);
+            clamped_to_bottom =
+                self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max;
+        }
+        *scroll_top = position;
+
+        if remaining != px(0.) {
+            self.set_scroll_anchor(Some(position));
+            if let Some(anchor) = self.scroll_anchor.as_mut() {
+                anchor.unfinished_scroll = remaining;
+            }
+        } else if clamped_to_bottom {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(*scroll_top));
+            self.set_scroll_anchor(Some(position));
         }
 
         if delta > px(0.) {
@@ -1106,8 +1276,6 @@ impl StateInner {
             });
         }
 
-        let preserve_anchor = scroll_top.item_ix < self.items.summary().count;
-        let mut provisional = false;
         let mut rendered_focused_item = false;
 
         let available_item_space = size(
@@ -1116,6 +1284,185 @@ impl StateInner {
             }),
             AvailableSpace::MinContent,
         );
+
+        let mut rendered_layouts: BTreeMap<usize, (ItemLayout, bool)> = BTreeMap::new();
+        let mut walked_measurements: Vec<(usize, ListItem)> = Vec::new();
+        let mut walked_provisional = false;
+
+        if let Some(anchor) = scroll_anchor.as_mut()
+            && anchor.unfinished_scroll != px(0.)
+        {
+            let walk_start = scroll_top;
+            let mut measure_item = |index: usize, item: &ListItem| -> (Size<Pixels>, bool) {
+                if let ListItem::Measured { size, .. } = item {
+                    (*size, self.is_item_ready(index, cx))
+                } else {
+                    let mut element = render_item(index, window, cx);
+                    let size = element.layout_as_root(available_item_space, window, cx);
+                    let ready = self.is_item_ready(index, cx);
+                    rendered_layouts.insert(
+                        index,
+                        (
+                            ItemLayout {
+                                index,
+                                element,
+                                size,
+                            },
+                            ready,
+                        ),
+                    );
+                    (size, ready)
+                }
+            };
+            let mut remaining = anchor.unfinished_scroll;
+            if remaining > px(0.) {
+                let item_count = self.items.summary().count;
+                let mut cursor = self.items.cursor::<Count>(());
+                cursor.seek(&Count(scroll_top.item_ix.min(item_count)), Bias::Right);
+                while remaining > px(0.) {
+                    if scroll_top.item_ix >= item_count {
+                        scroll_top = ListOffset {
+                            item_ix: item_count,
+                            offset_in_item: px(0.),
+                        };
+                        remaining = px(0.);
+                        break;
+                    }
+
+                    let item_index = scroll_top.item_ix;
+                    let Some(item) = cursor.item() else {
+                        scroll_top = ListOffset {
+                            item_ix: item_count,
+                            offset_in_item: px(0.),
+                        };
+                        remaining = px(0.);
+                        break;
+                    };
+                    let (size, ready) = measure_item(item_index, item);
+                    walked_measurements.push((item_index, item.with_measurement(size, ready)));
+                    if !ready {
+                        walked_provisional = true;
+                        break;
+                    }
+
+                    let item_height = size.height.max(px(0.));
+                    let offset = scroll_top.offset_in_item.max(px(0.));
+                    if offset < item_height {
+                        let available = item_height - offset;
+                        if remaining < available {
+                            scroll_top.offset_in_item = offset + remaining;
+                            remaining = px(0.);
+                        } else if remaining == available {
+                            scroll_top = ListOffset {
+                                item_ix: item_index + 1,
+                                offset_in_item: px(0.),
+                            };
+                            remaining = px(0.);
+                            if scroll_top.item_ix >= item_count {
+                                scroll_top.item_ix = item_count;
+                            }
+                            break;
+                        } else {
+                            remaining -= available;
+                            scroll_top = ListOffset {
+                                item_ix: item_index + 1,
+                                offset_in_item: px(0.),
+                            };
+                            cursor.next();
+                        }
+                    } else if offset == item_height {
+                        scroll_top = ListOffset {
+                            item_ix: item_index + 1,
+                            offset_in_item: px(0.),
+                        };
+                        cursor.next();
+                    } else {
+                        let overflow = offset - item_height;
+                        scroll_top = ListOffset {
+                            item_ix: item_index + 1,
+                            offset_in_item: overflow,
+                        };
+                        cursor.next();
+                    }
+                }
+            } else {
+                let mut distance = -remaining;
+                let mut blocked = false;
+                if scroll_top.offset_in_item > px(0.) {
+                    let offset = scroll_top.offset_in_item;
+                    if distance < offset {
+                        scroll_top.offset_in_item = offset - distance;
+                        distance = px(0.);
+                    } else if distance == offset {
+                        scroll_top.offset_in_item = px(0.);
+                        distance = px(0.);
+                    } else {
+                        distance -= offset;
+                        scroll_top.offset_in_item = px(0.);
+                    }
+                }
+
+                if distance > px(0.) && scroll_top.item_ix > 0 {
+                    let item_count = self.items.summary().count;
+                    let mut cursor = self.items.cursor::<Count>(());
+                    cursor.seek(&Count(scroll_top.item_ix.min(item_count)), Bias::Right);
+                    while distance > px(0.) && scroll_top.item_ix > 0 {
+                        cursor.prev();
+                        let Some(item) = cursor.item() else {
+                            break;
+                        };
+                        let prev_ix = scroll_top.item_ix - 1;
+                        let (size, ready) = measure_item(prev_ix, item);
+                        walked_measurements.push((prev_ix, item.with_measurement(size, ready)));
+                        if !ready {
+                            walked_provisional = true;
+                            blocked = true;
+                            break;
+                        }
+
+                        let item_height = size.height.max(px(0.));
+                        if distance < item_height {
+                            scroll_top = ListOffset {
+                                item_ix: prev_ix,
+                                offset_in_item: item_height - distance,
+                            };
+                            distance = px(0.);
+                        } else if distance == item_height {
+                            scroll_top = ListOffset {
+                                item_ix: prev_ix,
+                                offset_in_item: px(0.),
+                            };
+                            distance = px(0.);
+                        } else {
+                            distance -= item_height;
+                            scroll_top = ListOffset {
+                                item_ix: prev_ix,
+                                offset_in_item: px(0.),
+                            };
+                        }
+                    }
+                }
+
+                if distance > px(0.) && !blocked {
+                    scroll_top = ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    };
+                    distance = px(0.);
+                }
+                remaining = if blocked { -distance } else { px(0.) };
+            }
+
+            anchor.position = scroll_top;
+            anchor.unfinished_scroll = remaining;
+            if scroll_top != walk_start {
+                anchor.pending = None;
+            }
+        }
+
+        let preserve_anchor = scroll_top.item_ix < self.items.summary().count;
+        let mut provisional = walked_provisional
+            || scroll_anchor.is_some_and(|anchor| anchor.unfinished_scroll != px(0.));
 
         let mut cursor = self.items.cursor::<Count>(());
 
@@ -1133,9 +1480,15 @@ impl StateInner {
             {
                 (size, self.is_item_ready(item_index, cx))
             } else {
-                let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
-                let ready = self.is_item_ready(item_index, cx);
+                let (element, element_size, ready) =
+                    if let Some((layout, ready)) = rendered_layouts.remove(&item_index) {
+                        (layout.element, layout.size, ready)
+                    } else {
+                        let mut element = render_item(item_index, window, cx);
+                        let element_size = element.layout_as_root(available_item_space, window, cx);
+                        let ready = self.is_item_ready(item_index, cx);
+                        (element, element_size, ready)
+                    };
                 if ix == 0
                     && ready
                     && let Some(anchor) = scroll_anchor.as_mut()
@@ -1200,9 +1553,16 @@ impl StateInner {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
                     let item_index = cursor.start().0;
-                    let mut element = render_item(item_index, window, cx);
-                    let element_size = element.layout_as_root(available_item_space, window, cx);
-                    let ready = self.is_item_ready(item_index, cx);
+                    let (element, element_size, ready) = if let Some((layout, ready)) =
+                        rendered_layouts.remove(&item_index)
+                    {
+                        (layout.element, layout.size, ready)
+                    } else {
+                        let mut element = render_item(item_index, window, cx);
+                        let element_size = element.layout_as_root(available_item_space, window, cx);
+                        let ready = self.is_item_ready(item_index, cx);
+                        (element, element_size, ready)
+                    };
                     provisional |= !ready;
                     backfill -= element_size.height;
                     measured_items.push_front(item.with_measurement(element_size, ready));
@@ -1257,15 +1617,22 @@ impl StateInner {
             while leading_overdraw < self.overdraw {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
-                    let size = if let ListItem::Measured { size, .. } = item {
-                        *size
-                    } else {
-                        let mut element = render_item(cursor.start().0, window, cx);
-                        element.layout_as_root(available_item_space, window, cx)
-                    };
+                    let item_index = cursor.start().0;
+                    let (size, ready) =
+                        if let Some((layout, ready)) = rendered_layouts.remove(&item_index) {
+                            (layout.size, ready)
+                        } else {
+                            let size = if let ListItem::Measured { size, .. } = item {
+                                *size
+                            } else {
+                                let mut element = render_item(item_index, window, cx);
+                                element.layout_as_root(available_item_space, window, cx)
+                            };
+                            let ready = self.is_item_ready(item_index, cx);
+                            (size, ready)
+                        };
 
                     leading_overdraw += size.height;
-                    let ready = self.is_item_ready(cursor.start().0, cx);
                     measured_items.push_front(item.with_measurement(size, ready));
                     if !ready {
                         break;
@@ -1280,7 +1647,17 @@ impl StateInner {
         if !preserve_anchor || (!provisional && at_bottom) {
             follow_state.start_following();
         }
-        let items = replace_item_range(&self.items, measured_range, measured_items);
+        let items = if walked_measurements.is_empty() {
+            replace_item_range(&self.items, measured_range, measured_items)
+        } else {
+            walked_measurements.sort_by_key(|(index, _)| *index);
+            let walked_start = walked_measurements[0].0;
+            let walked_end = walked_measurements.last().unwrap().0 + 1;
+            debug_assert_eq!(walked_measurements.len(), walked_end - walked_start);
+            let walked_items = walked_measurements.into_iter().map(|(_, item)| item);
+            let items = replace_item_range(&self.items, walked_start..walked_end, walked_items);
+            replace_item_range(&items, measured_range, measured_items)
+        };
 
         // If none of the visible items are focused, check if an off-screen item is focused
         // and include it to be rendered after the visible items so keyboard interaction continues
@@ -2159,6 +2536,339 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        draw_list(&state, 400., |_| div().h(px(20.)).into_any(), cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        draw_list(&state, 400., |_| div().h(px(20.)).into_any(), cx);
+        let top = state.logical_scroll_top();
+        assert_eq!(px(20.) * top.item_ix + top.offset_in_item, px(400.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_with_variable_heights(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let row = |ix: usize| div().h(px(20. + (ix % 5) as f32 * 10.)).into_any();
+        draw_list(&state, 400., row, cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            ..Default::default()
+        });
+        draw_list(&state, 400., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(25, 0.));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(800.))),
+            ..Default::default()
+        });
+        draw_list(&state, 400., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(5, 0.));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_scroll_up_into_unmeasured_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Bottom, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 100., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        draw(cx);
+        assert_eq!(painted.borrow()[0].0, 95);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(150.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(87, 10.));
+        assert_eq!(painted.borrow()[0], (87, px(-10.), px(10.)));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        assert_eq!(painted.borrow()[0], (0, px(0.), px(20.)));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top().item_ix, 100);
+        assert_eq!(painted.borrow()[0].0, 95);
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_clamps_at_end(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(50, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 400., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        draw(cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(30, 0.));
+        assert_eq!(painted.borrow()[0], (30, px(0.), px(20.)));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        assert_eq!(painted.borrow()[0], (0, px(0.), px(20.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_with_tail_following(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 400., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        state.set_follow_mode(FollowMode::Tail);
+        draw(cx);
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), list_offset(80, 0.));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(!state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), list_offset(30, 0.));
+        assert_eq!(painted.borrow()[0], (30, px(0.), px(20.)));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), list_offset(80, 0.));
+        assert_eq!(painted.borrow()[0], (80, px(0.), px(20.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_waits_for_unready_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let ready = Rc::new(Cell::new(false));
+        state.set_item_measurement_readiness({
+            let ready = ready.clone();
+            move |index, _| index != 30 || ready.get()
+        });
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            let ready = ready.clone();
+            draw_list(
+                &state,
+                400.,
+                move |ix| {
+                    let height = if ix == 30 {
+                        if ready.get() { 100. } else { 0. }
+                    } else {
+                        20.
+                    };
+                    painted_item(ix, height, &painted)
+                },
+                cx,
+            );
+        };
+        draw(cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-700.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(state.0.borrow().is_provisional());
+        assert_eq!(state.logical_scroll_top(), list_offset(30, 0.));
+        assert_eq!(painted.borrow()[0], (30, px(0.), px(0.)));
+
+        ready.set(true);
+        draw(cx);
+        assert!(!state.0.borrow().is_provisional());
+        assert_eq!(state.logical_scroll_top(), list_offset(31, 0.));
+        assert_eq!(painted.borrow()[0], (31, px(0.), px(20.)));
+    }
+
+    #[gpui::test]
+    fn test_bottom_aligned_scroll_up_waits_for_unready_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Bottom, px(0.));
+        let ready = Rc::new(Cell::new(true));
+        state.set_item_measurement_readiness({
+            let ready = ready.clone();
+            move |index, _| index != 17 || ready.get()
+        });
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 100., move |ix| painted_item(ix, 50., &painted), cx);
+        };
+        draw(cx);
+        assert_eq!(painted.borrow()[0].0, 18);
+
+        ready.set(false);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(100.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(state.0.borrow().is_provisional());
+        assert_eq!(state.logical_scroll_top(), list_offset(18, 0.));
+        assert_eq!(painted.borrow()[0].0, 18);
+
+        ready.set(true);
+        draw(cx);
+        assert!(!state.0.borrow().is_provisional());
+        assert_eq!(state.logical_scroll_top(), list_offset(16, 0.));
+        assert_eq!(painted.borrow()[0], (16, px(0.), px(50.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_past_measured_rows_accumulate_before_paint(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 400., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        draw(cx);
+
+        for _ in 0..2 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+                ..Default::default()
+            });
+        }
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(60, 0.));
+        assert_eq!(painted.borrow()[0], (60, px(0.), px(20.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_preserves_pending_offset(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 400., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        draw(cx);
+        state.scroll_to(list_offset(5, 40.));
+        draw(cx);
+        state.remeasure_items(5..6);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1005.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(57, 5.));
+        assert_eq!(painted.borrow()[0], (57, px(-5.), px(15.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_reverses_before_paint(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(&state, 400., move |ix| painted_item(ix, 20., &painted), cx);
+        };
+        draw(cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-700.))),
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(300.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+        assert_eq!(painted.borrow()[0], (20, px(0.), px(20.)));
+    }
+
+    #[gpui::test]
+    fn test_scroll_past_measured_rows_with_zero_height_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(100.));
+        let row = |ix: usize| {
+            let height = if (10..20).contains(&ix) { 0. } else { 20. };
+            div().h(px(height)).into_any()
+        };
+        draw_list(&state, 100., row, cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-500.))),
+            ..Default::default()
+        });
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top().item_ix, 25);
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(220.))),
+            ..Default::default()
+        });
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top().item_ix, 4);
     }
 
     #[gpui::test]
