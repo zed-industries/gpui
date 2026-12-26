@@ -515,6 +515,8 @@ mod tests {
                 tabbing_identifier: None,
                 #[cfg(target_os = "macos")]
                 use_display_p3: false,
+                #[cfg(target_os = "windows")]
+                draw_above_child_windows: false,
             },
             WindowAppearance::Light,
         )

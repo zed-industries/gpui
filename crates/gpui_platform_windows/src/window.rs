@@ -235,6 +235,7 @@ impl WindowsWindowState {
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
+        draw_above_child_windows: bool,
         border_offset: WindowBorderOffset,
     ) -> Result<Self> {
         let scale_factor = {
@@ -242,7 +243,7 @@ impl WindowsWindowState {
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd)?;
+        let renderer = graphics.create_renderer(hwnd, draw_above_child_windows)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -569,6 +570,7 @@ impl WindowsWindowInner {
             context.display,
             context.min_size,
             context.appearance,
+            context.draw_above_child_windows,
             context.border_offset.clone(),
         )?;
 
@@ -828,6 +830,7 @@ struct WindowCreateContext {
     appearance: WindowAppearance,
     graphics: WindowGraphics,
     modal_owner: Option<HWND>,
+    draw_above_child_windows: bool,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
 }
@@ -1000,6 +1003,7 @@ impl WindowResources {
             min_size: params.window_min_size,
             resources: self.clone(),
             appearance,
+            draw_above_child_windows: params.draw_above_child_windows,
             graphics,
             modal_owner,
             border_offset,
@@ -3534,6 +3538,7 @@ mod tests {
                     display_id: None,
                     app_id: None,
                     window_min_size: None,
+                    draw_above_child_windows: false,
                 };
                 let window = resources.create_window(
                     first_window.handle,

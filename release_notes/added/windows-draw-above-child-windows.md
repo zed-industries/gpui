@@ -1,0 +1,1 @@
+gpui_platform_windows: Add `WindowOptions::draw_above_child_windows` to draw GPUI content above native child windows, which then show only where GPUI content is transparent. Other platforms ignore it.
