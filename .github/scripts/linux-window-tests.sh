@@ -54,6 +54,7 @@ if [[ "$1" == x11 ]]; then
     setxkbmap -layout us -variant intl
     # Keep exercising unmanaged X11 before testing EWMH requests.
     unset GPUI_TEST_WINDOW_MANAGER
+    cargo test "${backend[@]}" consecutive_releases_reach_the_window -- --ignored
     run_tests
     # Openbox runs its startup command after it takes over the display.
     openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
