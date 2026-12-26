@@ -181,6 +181,7 @@ pub(super) struct A11yCheckpoint {
     node_count: usize,
     parent_child_count: usize,
     stack_depth: usize,
+    subtree_visible_stack: SmallVec<[bool; 16]>,
     focus: Option<NodeId>,
     active_descendant: Option<NodeId>,
     undo_len: usize,
@@ -251,8 +252,9 @@ impl A11y {
         id: NodeId,
         node: accesskit::Node,
         bounds: Bounds<Pixels>,
+        is_visible: bool,
     ) -> bool {
-        if !self.nodes.push(id, node) {
+        if !self.nodes.push_with_visibility(id, node, is_visible) {
             return false;
         }
         // Only a new node can add bounds. A rejected duplicate must never
@@ -294,6 +296,7 @@ impl A11y {
                 .last()
                 .map_or(0, |node| node.children().len()),
             stack_depth: self.nodes.ids_stack.len(),
+            subtree_visible_stack: self.nodes.subtree_visible_stack.clone(),
             focus: self.nodes.focus,
             active_descendant: self.nodes.active_descendant,
             undo_len: self.undo_log.len(),
@@ -305,6 +308,11 @@ impl A11y {
         // synthetic children, have been completed by the time prepaint returns.
         let nodes = &mut self.nodes;
         debug_assert_eq!(nodes.ids_stack.len(), checkpoint.stack_depth);
+        debug_assert_eq!(
+            nodes.subtree_visible_stack.len(),
+            checkpoint.subtree_visible_stack.len()
+        );
+        nodes.subtree_visible_stack = checkpoint.subtree_visible_stack;
         for (id, _) in nodes.all_nodes.drain(checkpoint.node_count..) {
             nodes.seen_ids.remove(&id);
             self.node_bounds.remove(&id);
@@ -508,6 +516,14 @@ impl<'a> A11ySubtreeBuilder<'a> {
 pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
+    /// For each open node, whether the node itself or any of its descendants
+    /// intersects the active content mask.
+    ///
+    /// A node whose own bounds are clipped is marked hidden when it is popped,
+    /// but only if no descendant is visible: a node's layout bounds do not
+    /// necessarily contain all of its children (for example, an absolutely
+    /// positioned child can paint outside its parent's bounds).
+    subtree_visible_stack: SmallVec<[bool; 16]>,
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
@@ -529,6 +545,7 @@ impl A11yNodeBuilder {
         Self {
             ids_stack: SmallVec::new(),
             nodes_stack: SmallVec::new(),
+            subtree_visible_stack: SmallVec::new(),
             all_nodes: Vec::new(),
             seen_ids: FxHashSet::default(),
             focus: None,
@@ -559,11 +576,29 @@ impl A11yNodeBuilder {
         true
     }
 
+    /// Push a new visible node onto the stack. It becomes a child of the
+    /// current top-of-stack node.
+    ///
+    /// Returns `true` if the node was successfully pushed.
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+        self.push_with_visibility(id, node, true)
+    }
+
     /// Push a new node onto the stack. It becomes a child of the current
     /// top-of-stack node.
     ///
+    /// `is_visible` indicates whether the node's own bounds intersect the
+    /// active content mask. If they do not, the node is marked hidden when
+    /// popped unless a descendant is visible.
+    ///
     /// Returns `true` if the node was successfully pushed.
-    pub(crate) fn push(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+    pub(crate) fn push_with_visibility(
+        &mut self,
+        id: NodeId,
+        node: accesskit::Node,
+        is_visible: bool,
+    ) -> bool {
         if !self.can_push(id) {
             return false;
         }
@@ -573,6 +608,7 @@ impl A11yNodeBuilder {
         }
         self.ids_stack.push(id);
         self.nodes_stack.push(node);
+        self.subtree_visible_stack.push(is_visible);
         true
     }
 
@@ -599,10 +635,26 @@ impl A11yNodeBuilder {
 
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
+    ///
+    /// A node that was pushed as not visible is marked hidden only when its
+    /// whole subtree is not visible.
     pub(crate) fn pop(&mut self) {
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
-        if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+        if let (Some(id), Some(mut node), Some(subtree_visible)) = (
+            self.ids_stack.pop(),
+            self.nodes_stack.pop(),
+            self.subtree_visible_stack.pop(),
+        ) {
+            if subtree_visible {
+                if let Some(parent_visible) = self.subtree_visible_stack.last_mut() {
+                    *parent_visible = true;
+                }
+            } else {
+                // AccessKit keeps focused nodes in the tree, so marking a
+                // clipped node hidden does not make it unreachable by keyboard.
+                node.set_hidden();
+            }
             self.all_nodes.push((id, node));
         }
     }
@@ -612,6 +664,7 @@ impl A11yNodeBuilder {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
+        self.subtree_visible_stack.clear();
         self.seen_ids.clear();
         #[cfg(debug_assertions)]
         self.node_info.clear();
@@ -623,6 +676,7 @@ impl A11yNodeBuilder {
 
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
+        self.subtree_visible_stack.push(true);
         self.focus = None;
         self.active_descendant = None;
     }
@@ -695,6 +749,7 @@ impl A11yNodeBuilder {
         // Pop remaining nodes (should just be the root).
         while !self.ids_stack.is_empty() {
             if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+                self.subtree_visible_stack.pop();
                 self.all_nodes.push((id, node));
             }
         }
@@ -1101,13 +1156,13 @@ mod tests {
         let mut a11y = new_a11y();
         let id = NodeId(1);
         let original = Bounds::default();
-        assert!(a11y.push_node(id, test_node(), original));
+        assert!(a11y.push_node(id, test_node(), original, true));
         a11y.nodes.pop();
 
         let checkpoint = a11y.begin_transaction();
         let mut moved = original;
         moved.origin.y = crate::px(30.);
-        assert!(!a11y.push_node(id, test_node(), moved));
+        assert!(!a11y.push_node(id, test_node(), moved, true));
         a11y.rollback(checkpoint);
         a11y.end_transaction();
         assert_eq!(a11y.node_bounds[&id], original);
@@ -1130,7 +1185,7 @@ mod tests {
 
         let outer = a11y.begin_transaction();
         let _inner = a11y.begin_transaction();
-        assert!(a11y.push_node(item, test_node(), Bounds::default()));
+        assert!(a11y.push_node(item, test_node(), Bounds::default(), true));
         a11y.set_focusable(item, replacement);
         a11y.set_focus(item);
         a11y.nodes.pop();

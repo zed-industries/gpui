@@ -6722,6 +6722,178 @@ mod tests {
         assert_eq!(element_width.get(), px(10.));
     }
 
+    #[gpui::test]
+    fn a11y_nodes_clipped_by_a_scroll_container_are_hidden(cx: &mut TestAppContext) {
+        struct ScrollA11yView;
+
+        impl Render for ScrollA11yView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let button = |label: &'static str, height: Pixels| {
+                    div()
+                        .id(label)
+                        .w_full()
+                        .h(height)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                };
+
+                div()
+                    .id("scroller")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .child(button("visible", px(80.)))
+                    .child(button("partial", px(40.)))
+                    .child(button("clipped", px(40.)))
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| ScrollA11yView);
+        cx.simulate_accessibility_activation();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let is_hidden = |label: &str| {
+                update
+                    .nodes
+                    .iter()
+                    .find_map(|(_, node)| (node.label() == Some(label)).then(|| node.is_hidden()))
+                    .unwrap_or_else(|| panic!("no accessibility node labelled {label:?}"))
+            };
+
+            assert!(
+                !is_hidden("visible"),
+                "a node inside the viewport is visible"
+            );
+            assert!(
+                !is_hidden("partial"),
+                "a node crossing the viewport edge is visible"
+            );
+            assert!(
+                is_hidden("clipped"),
+                "a node wholly outside the viewport is hidden"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a11y_visible_child_keeps_clipped_parent_visible(cx: &mut TestAppContext) {
+        struct ClippedParentA11yView;
+
+        impl Render for ClippedParentA11yView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .id("scroller")
+                    .w(px(100.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(110.)))
+                    .child(
+                        div()
+                            .id("clipped-group")
+                            .relative()
+                            .w(px(100.))
+                            .h(px(40.))
+                            .role(accesskit::Role::Group)
+                            .aria_label("clipped group")
+                            .child(
+                                div()
+                                    .id("visible-button")
+                                    .absolute()
+                                    .top(px(-30.))
+                                    .left_0()
+                                    .w(px(100.))
+                                    .h(px(20.))
+                                    .role(accesskit::Role::Button)
+                                    .aria_label("visible button"),
+                            ),
+                    )
+                    .child(div().h(px(40.)))
+                    .child(
+                        div()
+                            .id("hidden-group")
+                            .w(px(100.))
+                            .h(px(40.))
+                            .role(accesskit::Role::Group)
+                            .aria_label("hidden group")
+                            .child(
+                                div()
+                                    .id("clipped-child")
+                                    .w(px(100.))
+                                    .h(px(20.))
+                                    .role(accesskit::Role::Button)
+                                    .aria_label("clipped child"),
+                            ),
+                    )
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| ClippedParentA11yView);
+        cx.simulate_accessibility_activation();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let nodes: gpui_util::collections::FxHashMap<_, _> =
+                update.nodes.iter().map(|(id, node)| (*id, node)).collect();
+
+            fn find_path(
+                nodes: &gpui_util::collections::FxHashMap<accesskit::NodeId, &accesskit::Node>,
+                id: accesskit::NodeId,
+                label: &str,
+            ) -> Option<Vec<accesskit::NodeId>> {
+                let node = nodes.get(&id)?;
+                if node.label() == Some(label) {
+                    return Some(vec![id]);
+                }
+                for child in node.children() {
+                    if let Some(mut path) = find_path(nodes, *child, label) {
+                        path.push(id);
+                        return Some(path);
+                    }
+                }
+                None
+            }
+
+            let root = update.tree.as_ref().expect("tree info").root;
+            let hidden_path_nodes = |label: &str| {
+                let path = find_path(&nodes, root, label)
+                    .unwrap_or_else(|| panic!("no accessibility node labelled {label:?}"));
+                path.into_iter()
+                    .filter(|id| nodes[id].is_hidden())
+                    .collect::<Vec<_>>()
+            };
+
+            assert!(
+                hidden_path_nodes("visible button").is_empty(),
+                "a visible child must not be cut off by a hidden ancestor"
+            );
+            assert!(
+                hidden_path_nodes("clipped group").is_empty(),
+                "a clipped group with a visible descendant stays visible"
+            );
+            assert!(
+                !hidden_path_nodes("hidden group").is_empty(),
+                "a group with no visible descendants is hidden"
+            );
+            assert!(
+                !hidden_path_nodes("clipped child").is_empty(),
+                "a node below the viewport is hidden"
+            );
+        });
+    }
+
     struct ContentSizedGrid;
 
     impl Render for ContentSizedGrid {
