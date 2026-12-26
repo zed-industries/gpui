@@ -1,0 +1,1 @@
+gpui: A touch no longer catches a fling whose steps move nothing. The fling ends after three steps in a row that move nothing, so a tap right after a list was flung into its end is a tap, not a catch.

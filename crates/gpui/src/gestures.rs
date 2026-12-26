@@ -419,6 +419,15 @@ const MAX_FLING_VELOCITY: f32 = 8000.;
 /// of its own.)
 const MOMENTUM_STOP_VELOCITY: f32 = 10.;
 
+/// How many steps of at least [`MOMENTUM_REAL_STEP`] pixels in a row may move
+/// nothing before a fling ends. The content under it is then at its end.
+const MOMENTUM_IDLE_STEPS: u32 = 3;
+
+/// A momentum step shorter than this, in pixels, says nothing about whether
+/// the content can move: it is the curve's tail, or an overshoot that the
+/// curve holds back until it catches up.
+const MOMENTUM_REAL_STEP: f32 = 1.;
+
 /// How far back the release-velocity estimate looks. Samples older than this
 /// reflect an earlier part of the gesture, not the speed at release.
 const VELOCITY_WINDOW: Duration = Duration::from_millis(100);
@@ -435,7 +444,7 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// [`TouchEvent`] stream for one touch at a time and resolves it into either
 /// a tap or a pan, following the competition model described in the module
 /// docs. Pans continue into post-release momentum when the touch lifts at
-/// speed; the window drives that phase through [`Self::tick_momentum`].
+/// speed; the window drives that phase through [`Self::tick_momentum_at`].
 ///
 /// Taps are currently surfaced as synthesized mouse presses rather than
 /// [`ClickEvent::Touch`](crate::ClickEvent), which keeps every existing
@@ -531,6 +540,11 @@ struct Momentum {
     duration: Duration,
     /// Distance already emitted along `direction`, in pixels.
     emitted_distance: f32,
+    /// How far the last step went, in pixels.
+    last_step: f32,
+    /// Steps in a row of at least [`MOMENTUM_REAL_STEP`] pixels that moved
+    /// nothing, as the window reports them to [`TouchGestureRecognizer::end_idle_momentum`].
+    idle_steps: u32,
 }
 
 impl TouchGestureRecognizer {
@@ -819,6 +833,8 @@ impl TouchGestureRecognizer {
                                 started_at: now,
                                 duration,
                                 emitted_distance,
+                                last_step: 0.,
+                                idle_steps: 0,
                             });
                         }
                     }
@@ -982,14 +998,10 @@ impl TouchGestureRecognizer {
         self.momentum.is_some()
     }
 
-    /// Advances post-fling momentum by one frame, returning the scroll step
-    /// to dispatch, or `None` when no momentum is in progress. The final step
+    /// Advances post-fling momentum to `now`, returning the scroll step to
+    /// dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
-    pub(crate) fn tick_momentum(&mut self) -> Option<RecognizedTouchGesture> {
-        self.tick_momentum_at(Instant::now())
-    }
-
-    fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
+    pub(crate) fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
         let elapsed = now.duration_since(momentum.started_at);
         let distance = self
@@ -1000,6 +1012,7 @@ impl TouchGestureRecognizer {
         // that position until the curve catches up instead of stepping back.
         let step = (distance - momentum.emitted_distance).max(0.);
         momentum.emitted_distance = momentum.emitted_distance.max(distance);
+        momentum.last_step = step;
         let delta = point(
             px(momentum.direction.x * step),
             px(momentum.direction.y * step),
@@ -1019,6 +1032,47 @@ impl TouchGestureRecognizer {
                 TouchPhase::Moved,
             )))
         }
+    }
+
+    /// Ends the fling once its steps stop moving content. The window calls it
+    /// after it dispatched a step from [`Self::tick_momentum_at`], with whether
+    /// that step moved anything.
+    ///
+    /// The curve runs its whole duration whether the content under it moves or
+    /// not, and a touch that lands while it runs catches it. A list flung into
+    /// its end is at rest long before the curve ends, so [`MOMENTUM_IDLE_STEPS`]
+    /// steps in a row of at least [`MOMENTUM_REAL_STEP`] pixels that moved
+    /// nothing end the fling. The zero-distance [`TouchPhase::Ended`] that closes
+    /// its scroll is returned for the window to dispatch, as a catch closes it.
+    /// A step that moved starts the count again. A shorter step neither counts
+    /// nor starts it again.
+    pub(crate) fn end_idle_momentum(&mut self, moved: bool) -> Option<RecognizedTouchGesture> {
+        let momentum = self.momentum.as_mut()?;
+        if momentum.last_step < MOMENTUM_REAL_STEP {
+            return None;
+        }
+        if moved {
+            momentum.idle_steps = 0;
+            return None;
+        }
+        momentum.idle_steps += 1;
+        if momentum.idle_steps < MOMENTUM_IDLE_STEPS {
+            return None;
+        }
+        let momentum = self.momentum.take()?;
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            momentum.position,
+            Point::default(),
+            TouchPhase::Ended,
+        )))
+    }
+
+    /// The momentum's curve, when it runs: when it started and how long it lasts.
+    #[cfg(test)]
+    pub(crate) fn momentum_curve(&self) -> Option<(Instant, Duration)> {
+        self.momentum
+            .as_ref()
+            .map(|momentum| (momentum.started_at, momentum.duration))
     }
 }
 
@@ -1865,6 +1919,87 @@ mod tests {
         }
         assert_eq!(last_phase, TouchPhase::Ended);
         assert!(recognizer.tick_momentum_at(time).is_none());
+    }
+
+    /// A recognizer that a fast flick up released at `released`, its momentum
+    /// running from there.
+    fn recognizer_flung_up(released: Instant) -> TouchGestureRecognizer {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = released - Duration::from_millis(6 * 16);
+        let touch = TouchId(1);
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 300.), now);
+        for step in 1..=5 {
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., 300. - step as f32 * 20.),
+                now + Duration::from_millis(step * 16),
+            );
+        }
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Ended, 100., 200.), released);
+        assert!(recognizer.has_momentum());
+        recognizer
+    }
+
+    #[test]
+    fn momentum_ends_after_three_idle_steps_with_the_scroll_end_of_a_catch() {
+        let released = Instant::now();
+        let mut recognizer = recognizer_flung_up(released);
+        let step = |recognizer: &mut TouchGestureRecognizer, n: u64| {
+            let at = released + Duration::from_millis(16 * n);
+            let Some(RecognizedTouchGesture::Scroll(scroll)) = recognizer.tick_momentum_at(at)
+            else {
+                panic!("expected a momentum step");
+            };
+            assert!(
+                f32::from(scroll.delta.pixel_delta(px(16.), size(px(16.), px(16.))).y).abs() >= 1.
+            );
+        };
+
+        for n in 1..=2 {
+            step(&mut recognizer, n);
+            assert!(recognizer.end_idle_momentum(false).is_none(), "step {n}");
+            assert!(recognizer.has_momentum());
+        }
+        step(&mut recognizer, 3);
+        let Some(RecognizedTouchGesture::Scroll(ended)) = recognizer.end_idle_momentum(false)
+        else {
+            panic!("the third idle step ends the momentum");
+        };
+        assert_eq!(ended.touch_phase, TouchPhase::Ended);
+        assert_eq!(ended.position, point(px(100.), px(300.)));
+        assert!(
+            ended
+                .delta
+                .pixel_delta(px(16.), size(px(16.), px(16.)))
+                .is_zero()
+        );
+        assert!(!recognizer.has_momentum());
+        assert!(recognizer.end_idle_momentum(false).is_none());
+    }
+
+    #[test]
+    fn a_step_that_moved_or_moved_under_a_pixel_does_not_end_the_momentum() {
+        let released = Instant::now();
+        let mut recognizer = recognizer_flung_up(released);
+
+        // Steps that moved something start the count again.
+        for (n, moved) in [false, false, true, false, false, true, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            let at = released + Duration::from_millis(16 * (n as u64 + 1));
+            recognizer.tick_momentum_at(at);
+            assert!(recognizer.end_idle_momentum(moved).is_none(), "step {n}");
+        }
+        assert!(recognizer.has_momentum());
+
+        // A step that is no pixel at all (the same instant again) says nothing,
+        // whether or not anything moved.
+        let at = released + Duration::from_millis(16 * 8);
+        for moved in [false, false, false] {
+            recognizer.tick_momentum_at(at);
+            assert!(recognizer.end_idle_momentum(moved).is_none());
+        }
+        assert!(recognizer.has_momentum());
     }
 
     #[test]

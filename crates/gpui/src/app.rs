@@ -1006,6 +1006,8 @@ pub struct App {
     // below is plain data, the drop order is insignificant here
     pending_notifications: FxHashSet<EntityId>,
     pending_global_notifications: TypeIdHashSet,
+    /// Every notification and effect so far, counted before any dedup, for [`App::changes_told`].
+    changes_told: u64,
     restart_path: Option<PathBuf>,
     restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
@@ -1116,6 +1118,7 @@ impl App {
                 pending_effects: VecDeque::new(),
                 pending_notifications: FxHashSet::default(),
                 pending_global_notifications: Default::default(),
+                changes_told: 0,
                 observers: SubscriberSet::new(),
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
@@ -2365,7 +2368,14 @@ impl App {
         self.svg_renderer.clone()
     }
 
+    /// How many notifications and effects the app has had so far. Two readings
+    /// that differ mean the app was told of a change between them, by anyone.
+    pub(crate) fn changes_told(&self) -> u64 {
+        self.changes_told
+    }
+
     pub(crate) fn push_effect(&mut self, effect: Effect) {
+        self.changes_told += 1;
         match &effect {
             Effect::Notify { emitter } => {
                 if !self.pending_notifications.insert(*emitter) {
@@ -3285,6 +3295,7 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
+        self.changes_told += 1;
         let window_invalidators = self
             .window_invalidators_by_entity
             .remove(&entity_id)
