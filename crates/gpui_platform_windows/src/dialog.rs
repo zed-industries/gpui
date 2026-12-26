@@ -28,8 +28,8 @@ use windows::{
             },
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-                FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
-                IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+                FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog,
+                IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::*,
         },
@@ -265,6 +265,12 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
     let folder_dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
 
+    if let Some(directory) = options.starting_directory
+        && directory.read_dir().is_ok()
+    {
+        set_dialog_folder(&folder_dialog, &directory).log_err();
+    }
+
     let mut dialog_options = FOS_FILEMUSTEXIST;
     if options.multiple {
         dialog_options |= FOS_ALLOWMULTISELECT;
@@ -310,24 +316,17 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
     Ok(Some(paths))
 }
 
-fn file_save_dialog(
-    directory: PathBuf,
-    suggested_name: Option<String>,
-    window: HWND,
-) -> Result<Option<PathBuf>> {
-    // SAFETY: show_dialog initialized the dialog thread's COM apartment.
-    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty()
+fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) -> Result<()> {
+    if !directory.as_os_str().is_empty()
         && let Some(full_path) = directory
             .canonicalize()
             .context("failed to canonicalize directory")
             .log_err()
     {
         let full_path = dunce::simplified(&full_path);
-        let full_path_string = full_path.display().to_string();
         // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
         let path_item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path_string), None)? };
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path), None)? };
         // SAFETY: Both COM objects belong to this dialog thread.
         unsafe {
             dialog
@@ -336,6 +335,17 @@ fn file_save_dialog(
                 .log_err()
         };
     }
+    Ok(())
+}
+
+fn file_save_dialog(
+    directory: PathBuf,
+    suggested_name: Option<String>,
+    window: HWND,
+) -> Result<Option<PathBuf>> {
+    // SAFETY: show_dialog initialized the dialog thread's COM apartment.
+    let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+    set_dialog_folder(&dialog, &directory)?;
 
     if let Some(suggested_name) = suggested_name {
         // SAFETY: SetFileName copies the supplied null-terminated string.

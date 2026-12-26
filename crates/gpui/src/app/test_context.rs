@@ -1446,6 +1446,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: true,
+                starting_directory: Some(PathBuf::from("/projects")),
                 prompt: None,
             })
         });
@@ -1456,6 +1457,7 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.starting_directory, Some(PathBuf::from("/projects")));
                 Some(selected)
             }
         });
@@ -1466,17 +1468,43 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_path_prompt_starting_directory(cx: &mut TestAppContext) {
+        let directory = std::env::current_dir().unwrap();
+        let file = std::env::current_exe().unwrap();
+        let mut options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            starting_directory: Some(directory.clone()),
+            prompt: None,
+        };
+        let executor = cx.background_executor();
+        assert_eq!(
+            options.resolve_starting_directory(executor).await,
+            Some(directory)
+        );
+        for path in [file.join("missing"), file] {
+            options.starting_directory = Some(path);
+            assert_eq!(options.resolve_starting_directory(executor).await, None);
+        }
+    }
+
+    #[gpui::test]
     async fn test_simulate_path_prompt_cancellation(cx: &mut TestAppContext) {
         let receiver = cx.update(|cx| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: true,
                 directories: false,
                 multiple: false,
+                starting_directory: None,
                 prompt: None,
             })
         });
 
-        cx.platform().simulate_path_prompt_response(|_options| None);
+        cx.platform().simulate_path_prompt_response(|options| {
+            assert!(options.starting_directory.is_none());
+            None
+        });
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
