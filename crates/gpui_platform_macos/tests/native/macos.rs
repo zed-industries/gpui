@@ -3,7 +3,8 @@ use crate::test;
 use block2::RcBlock;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
-use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
+use gpui::{AsyncApp, EmptyView, Window, WindowHandle, WindowId};
+use gpui::{SystemWindowTab, SystemWindowTabController};
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
 use objc2_app_kit::{NSApplication, NSCursor, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
@@ -376,4 +377,82 @@ async fn appkit_preserves_utf16_ranges_and_unmarks_without_a_commit(cx: &mut Asy
         edits.try_recv().is_err(),
         "unmark must not also commit text"
     );
+}
+
+#[test(window_manager)]
+async fn merging_all_windows_records_windows_that_had_no_tab_group(cx: &mut AsyncApp) {
+    let [first, settings, second] = open_and_merge_windows(false, cx).await;
+    assert_eq!(recorded_tabs(settings, cx), None);
+    assert_merged(first, second, cx);
+}
+
+#[test(window_manager)]
+async fn merging_all_windows_leaves_out_windows_appkit_did_not_merge(cx: &mut AsyncApp) {
+    let [first, settings, second] = open_and_merge_windows(true, cx).await;
+    assert_eq!(
+        recorded_tabs(settings, cx),
+        Some(vec![settings.window_id()])
+    );
+    assert_merged(first, second, cx);
+}
+
+/// Opens two windows that AppKit can merge around one that it can't, then merges
+/// them. `record_first` records each window on its own beforehand, as Zed does.
+async fn open_and_merge_windows(
+    record_first: bool,
+    cx: &mut AsyncApp,
+) -> [WindowHandle<EmptyView>; 3] {
+    let mut windows = Vec::new();
+    // AppKit only merges windows that share a tabbing identifier.
+    for identifier in ["projects", "settings", "projects"] {
+        let options = WindowOptions {
+            show: true,
+            tabbing_identifier: Some(identifier.into()),
+            ..crate::desktop::window_options()
+        };
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        if record_first {
+            cx.update(|cx| {
+                let tab = SystemWindowTab::new(identifier.into(), handle.into());
+                SystemWindowTabController::add_tab(cx, handle.window_id(), vec![tab]);
+            });
+        }
+        windows.push(handle);
+    }
+    let native = windows[2]
+        .update(cx, |_, window, _| native_view(window).window().unwrap())
+        .unwrap();
+    // Not inside `update`, because AppKit calls back into GPUI.
+    native.mergeAllWindows(None);
+    // GPUI records the merge in a foreground task.
+    cx.foreground_executor().spawn(async {}).await;
+    windows.try_into().unwrap()
+}
+
+fn assert_merged(
+    first: WindowHandle<EmptyView>,
+    second: WindowHandle<EmptyView>,
+    cx: &mut AsyncApp,
+) {
+    let native = first
+        .update(cx, |_, window, _| window.tabbed_windows())
+        .unwrap()
+        .expect("AppKit should have merged the windows")
+        .iter()
+        .map(|tab| tab.id)
+        .collect::<Vec<_>>();
+    assert_eq!(native.len(), 2);
+    assert_eq!(recorded_tabs(first, cx).as_ref(), Some(&native));
+    assert_eq!(recorded_tabs(second, cx).as_ref(), Some(&native));
+}
+
+fn recorded_tabs(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> Option<Vec<WindowId>> {
+    cx.update(|cx| {
+        let controller = cx.global::<SystemWindowTabController>();
+        let tabs = controller.tabs(handle.window_id())?;
+        Some(tabs.iter().map(|tab| tab.id).collect())
+    })
 }
