@@ -1,9 +1,9 @@
-//! Text layout cache hits, paragraph reflow, warm text frames and coordinate queries.
+//! Text layout cache hits, paragraph reflow, new lines, warm text frames and coordinate queries.
 use gpui::{
     BenchAppContext, Context, IntoElement, Render, SharedString, Styled, TextAlign, TextRun,
     UnderlineStyle, Window, WindowTextSystem, WrappedLine, canvas, font, point, px, rgb, size,
 };
-use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
+use std::{borrow::Cow, fmt, hint::black_box, rc::Rc, sync::Arc};
 
 #[gpui::bench(inputs = ["plain", "wrapped"], input_name = "hits", group = "LineLayout")]
 fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
@@ -91,6 +91,58 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     };
     batch();
     cx.bench_iter(|_| batch());
+}
+
+/// Lays out a screen of lines that weren't in the last frame, as when scrolling. The line cache
+/// starts empty, but the platform's text system has seen each line before, 64 screens earlier.
+#[gpui::bench(inputs = ["Lilex", "IBM Plex Sans", ".SystemUIFont"], input_name = "new-lines", group = "LineLayout")]
+fn new_lines(family: &&str, cx: &mut BenchAppContext) {
+    const LINES_PER_SCREEN: usize = 64;
+    const SCREENS: usize = 64;
+    let system = cx.read(|app| app.text_system().clone());
+    system
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+        ])
+        .unwrap();
+    let lines = (0..SCREENS * LINES_PER_SCREEN)
+        .map(|n| match n % 8 {
+            0 => {
+                format!("    let entry_{n} = self.entries.get(&{n}).copied().unwrap_or_default();")
+            }
+            1 => format!("        if index >= {n} && index != self.entries.len() - 1 {{"),
+            2 => {
+                format!("    /// Returns the layout of row {n}, or `None` if it isn't visible yet.")
+            }
+            3 => {
+                format!("fn resize_{n}(&mut self, size: Size<Pixels>) -> Result<(), Error<{n}>> {{")
+            }
+            4 => format!("{{ \"id\": {n}, \"name\": \"window-{n}\", \"visible\": true }},"),
+            5 => format!("The office on floor {n} stays open – “until five”, Tom’s fax says…"),
+            6 => format!("error[E{n:04}]: expected `usize`, found `Option<u32>` → src/main.rs:{n}"),
+            _ => format!("        }} // {n}"),
+        })
+        .collect::<Vec<_>>();
+    let mut screens = lines.chunks(LINES_PER_SCREEN).cycle();
+    cx.bench_iter(|_| {
+        let window = WindowTextSystem::new(system.clone());
+        for line in screens.next().unwrap() {
+            let run = TextRun {
+                len: line.len(),
+                font: font(*family),
+                ..Default::default()
+            };
+            let layout = window.layout_line(line, px(14.), &[run], None);
+            assert_eq!(layout.len, line.len());
+            assert!(layout.width > px(line.len() as f32));
+            black_box(layout);
+        }
+    });
 }
 
 fn shape(
@@ -352,5 +404,13 @@ fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
     }
 }
 
-gpui::bench_group!(benches, cache_hits, reflow, paint, query, glyph_bounds);
+gpui::bench_group!(
+    benches,
+    cache_hits,
+    reflow,
+    new_lines,
+    paint,
+    query,
+    glyph_bounds
+);
 gpui::bench_main!(benches);

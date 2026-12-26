@@ -15,7 +15,7 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
-    geometry::CGPoint,
+    geometry::{CGPoint, CGSize},
 };
 use core_text::{
     font::{CTFont, CTFontNameSpecifier},
@@ -25,6 +25,7 @@ use core_text::{
         kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
+    run::{CTRun, CTRunRef},
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
 };
 use font_kit::{
@@ -49,16 +50,23 @@ use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyl
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ptr::NonNull, sync::Arc};
-
-#[cfg(target_os = "macos")]
-use {
-    gpui::{Hsla, Rgba},
-    std::sync::OnceLock,
+use std::{
+    borrow::Cow,
+    char,
+    convert::TryFrom,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
 };
 
-use crate::open_type::{
-    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, serialize_face,
+#[cfg(target_os = "macos")]
+use gpui::{Hsla, Rgba};
+
+use crate::{
+    char_interactions::CharInteractions,
+    open_type::{
+        AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, serialize_face,
+    },
+    shaped_pieces::{PieceGlyph, PieceText, ShapedPieces},
 };
 
 #[allow(non_upper_case_globals)]
@@ -144,8 +152,37 @@ unsafe impl Sync for TabParagraphStyle {}
 
 struct LoadedFont {
     font: FontKitFont,
+    metrics: Metrics,
     face_info: FontFaceInfo,
+    /// Read on first use, since loading a family loads all its faces. The weights of a variable
+    /// font share it.
+    char_interactions: Arc<OnceLock<Option<CharInteractions>>>,
     weight_axis: Option<WeightAxis>,
+}
+
+impl LoadedFont {
+    fn new(font: FontKitFont, weight_axis: Option<WeightAxis>) -> Self {
+        Self {
+            metrics: font.metrics(),
+            face_info: font_face_info(&font),
+            char_interactions: Arc::default(),
+            weight_axis,
+            font,
+        }
+    }
+
+    /// Returns `None` if lines in this font can't be composed from pieces.
+    fn char_interactions(&self) -> Option<&CharInteractions> {
+        self.char_interactions
+            .get_or_init(|| {
+                let font = self.font.native_font();
+                CharInteractions::from_tables(
+                    |character| self.font.glyph_for_char(character),
+                    |tag| font.get_font_table(u32::from_be_bytes(tag)),
+                )
+            })
+            .as_ref()
+    }
 }
 
 struct AppleTextSystemState {
@@ -160,6 +197,7 @@ struct AppleTextSystemState {
     /// The source face includes its features and fallbacks. The coordinate is clamped.
     variations: FxHashMap<(FontId, u64), FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
+    shaped_pieces: ShapedPieces,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -186,6 +224,7 @@ impl AppleTextSystem {
                 font_ids_by_font_key: FxHashMap::default(),
                 variations: FxHashMap::default(),
                 tab_paragraph_styles: FxHashMap::default(),
+                shaped_pieces: ShapedPieces::default(),
                 missing_glyph_sink: None,
             }),
             sized_fonts: SizedFonts::default(),
@@ -280,7 +319,7 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        font_kit_metrics_to_metrics(self.state.read().fonts[font_id.0].font.metrics())
+        font_kit_metrics_to_metrics(self.state.read().fonts[font_id.0].metrics)
     }
 
     fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
@@ -538,11 +577,7 @@ impl AppleTextSystemState {
             };
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.fonts.push(LoadedFont {
-                face_info: font_face_info(&font),
-                font,
-                weight_axis,
-            });
+            self.fonts.push(LoadedFont::new(font, weight_axis));
         }
         Ok(font_ids)
     }
@@ -560,9 +595,12 @@ impl AppleTextSystemState {
             .or_insert_with(|| {
                 let id = FontId(self.fonts.len());
                 let source = &self.fonts[font_id.0];
+                let font = axis.apply(&source.font);
                 self.fonts.push(LoadedFont {
-                    font: axis.apply(&source.font),
+                    metrics: font.metrics(),
+                    font,
                     face_info: source.face_info.clone(),
+                    char_interactions: source.char_interactions.clone(),
                     weight_axis: Some(axis),
                 });
                 id
@@ -595,11 +633,7 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.fonts.push(LoadedFont {
-                face_info: font_face_info(&font),
-                font,
-                weight_axis: None,
-            });
+            self.fonts.push(LoadedFont::new(font, None));
             font_id
         }
     }
@@ -772,54 +806,102 @@ impl AppleTextSystemState {
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
     ) -> LineLayout {
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        for run in font_runs {
+            let font_metrics = &self.fonts[run.font_id.0].metrics;
+            let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
+            max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
+            max_descent = max_descent.max(-font_metrics.descent * font_scale);
+        }
+        let run_sizes = run_sizes(text, font_size, font_runs);
+        let (runs, width) = self
+            .compose_line(text, font_runs, &run_sizes)
+            .unwrap_or_else(|| {
+                self.shape_line(text, font_size, font_runs, &run_sizes, sized_fonts)
+            });
+        LineLayout {
+            runs,
+            font_size,
+            width,
+            ascent: max_ascent.into(),
+            descent: max_descent.into(),
+            len: text.len(),
+        }
+    }
+
+    /// Lays out a line from pieces of earlier ones, with the same result as Core Text. Returns
+    /// `None` if a piece is new, or if the text or a font isn't supported.
+    fn compose_line(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        run_sizes: &[Pixels],
+    ) -> Option<(Vec<ShapedRun>, Pixels)> {
+        let mut runs = Vec::<ShapedRun>::with_capacity(font_runs.len());
+        let mut start = 0;
+        let mut x = 0.0;
+        for (run, &size) in font_runs.iter().zip(run_sizes) {
+            if run.len == 0 {
+                continue;
+            }
+            let interactions = self.fonts[run.font_id.0].char_interactions()?;
+            let pieces = self.shaped_pieces.in_font(run.font_id, size)?;
+            if runs.last().is_none_or(|last| last.font_id != run.font_id) {
+                runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: ShapedGlyphs::with_capacity(run.len),
+                });
+            }
+            let glyphs = &mut runs.last_mut()?.glyphs;
+            for piece in interactions.pieces(&text[start..start + run.len]) {
+                for glyph in pieces.get(PieceText::new(piece.text)?)? {
+                    glyphs.push(ShapedGlyph {
+                        id: glyph.id,
+                        position: point(px(x as f32), Pixels::ZERO),
+                        index: start + usize::from(glyph.index),
+                        is_emoji: glyph.is_emoji,
+                    });
+                    x += glyph.advance;
+                }
+                start += piece.len;
+            }
+        }
+        // If the runs don't cover all the text, Core Text picks the font for the rest.
+        (start == text.len()).then(|| (runs, x.into()))
+    }
+
+    /// Lays out a line with Core Text, and keeps its pieces for composing others.
+    fn shape_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        run_sizes: &[Pixels],
+        sized_fonts: &SizedFonts,
+    ) -> (Vec<ShapedRun>, Pixels) {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
-        let mut max_ascent = 0.0f32;
-        let mut max_descent = 0.0f32;
-
         {
             string.replace_str(&utf16_cf_string(text), CFRange::init(0, 0));
             let mut text = text;
             let mut utf16_start = 0;
-            // CoreText merges adjacent runs that end up in equal fonts, including runs of
-            // different fonts that fall back to the same one, so every other run that draws
-            // text is set a hair larger to keep ligatures from forming across them. The first
-            // run keeps its exact size: SF tracks by its exact point size, and a nudged size
-            // draws wider or narrower than AppKit sets the same text.
-            let mut break_ligature = false;
-            for run in font_runs {
+            for (run, &size) in font_runs.iter().zip(run_sizes) {
                 let text_run;
                 (text_run, text) = text.split_at(run.len);
 
                 let length = text_run.encode_utf16().count() as CFIndex;
                 let cf_range = CFRange::init(utf16_start, length);
                 utf16_start += length;
-                let font = &self.fonts[run.font_id.0].font;
-
-                let font_metrics = font.metrics();
-                let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
-                max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
-                max_descent = max_descent.max(-font_metrics.descent * font_scale);
-
-                let font_size = if break_ligature {
-                    px(f32::from(font_size).next_up())
-                } else {
-                    font_size
-                };
-                let sized_font = sized_fonts.get(run.font_id, font_size, || font.native_font());
+                let sized_font = sized_fonts.get(run.font_id, size, || {
+                    self.fonts[run.font_id.0].font.native_font()
+                });
                 // SAFETY: the range covers this run in the attributed string.
                 unsafe {
                     string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
                 }
                 requested_fonts.push((utf16_start, sized_font));
-                // Files often start with a byte order mark, which draws nothing, so a run of just
-                // that mark at the start of the line doesn't take the exact size from the text
-                // after it.
-                let leading_byte_order_mark = cf_range.location == 0 && text_run == "\u{feff}";
-                if length > 0 && !leading_byte_order_mark {
-                    break_ligature = !break_ligature;
-                }
             }
         }
         if let Some(first_run) = font_runs.first() {
@@ -875,7 +957,7 @@ impl AppleTextSystemState {
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
         let mut ix_converter = StringIndexConverter::new(text);
         let mut missing_text_indices = Vec::new();
-        for run in glyph_runs.into_iter() {
+        for run in glyph_runs.iter() {
             let attributes = run.attributes().unwrap();
             let font = unsafe {
                 attributes
@@ -958,16 +1040,151 @@ impl AppleTextSystemState {
                 sink.report(missing_glyphs);
             }
         }
-        let typographic_bounds = line.get_typographic_bounds();
-        LineLayout {
-            runs,
-            font_size,
-            width: typographic_bounds.width.into(),
-            ascent: max_ascent.into(),
-            descent: max_descent.into(),
-            len: text.len(),
-        }
+        let width = self
+            .keep_pieces(text, font_runs, run_sizes, &runs, &glyph_runs)
+            .unwrap_or_else(|| line.get_typographic_bounds().width);
+        (runs, width.into())
     }
+
+    /// Keeps the pieces of a line that Core Text shaped into `runs`, for composing others.
+    ///
+    /// Returns the line's width as `compose_line` adds it up, which can differ from Core Text's in
+    /// the last digit, or `None` if the line can't be composed.
+    fn keep_pieces(
+        &mut self,
+        text: &str,
+        font_runs: &[FontRun],
+        run_sizes: &[Pixels],
+        runs: &[ShapedRun],
+        glyph_runs: &CFArray<CTRun>,
+    ) -> Option<f64> {
+        let fonts = &self.fonts;
+        let can_compose = font_runs
+            .iter()
+            .all(|run| fonts[run.font_id.0].char_interactions().is_some())
+            && text.chars().all(is_composable);
+        if !can_compose {
+            return None;
+        }
+        let mut advances = Vec::with_capacity(text.len());
+        for run in glyph_runs.iter() {
+            advances.extend(glyph_advances(&run));
+        }
+        if runs.iter().map(|run| run.glyphs.len()).sum::<usize>() != advances.len() {
+            return None;
+        }
+        let mut glyphs = runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+            .zip(advances)
+            .peekable();
+        let mut piece_glyphs = Vec::new();
+        let mut start = 0;
+        let mut x = 0.0;
+        for (run, &size) in font_runs.iter().zip(run_sizes) {
+            let interactions = fonts[run.font_id.0].char_interactions()?;
+            for piece in interactions.pieces(&text[start..start + run.len]) {
+                let end = start + piece.len;
+                // Whether the glyphs are all from the run's font and directly follow each other.
+                let mut can_reuse = true;
+                piece_glyphs.clear();
+                while let Some(((font_id, glyph), advance)) =
+                    glyphs.next_if(|((_, glyph), _)| glyph.index < end)
+                {
+                    can_reuse &= font_id == run.font_id
+                        && glyph.id != GlyphId(0)
+                        && glyph.index >= start
+                        && glyph.position == point(px(x as f32), Pixels::ZERO);
+                    piece_glyphs.push(PieceGlyph {
+                        id: glyph.id,
+                        index: glyph.index.saturating_sub(start) as u8,
+                        is_emoji: glyph.is_emoji,
+                        advance,
+                    });
+                    x += advance;
+                }
+                // Fonts can delete glyphs, and Core Text makes no run for text without any.
+                if can_reuse
+                    && !piece_glyphs.is_empty()
+                    && let Some(text) = PieceText::new(piece.text)
+                {
+                    self.shaped_pieces
+                        .insert(run.font_id, size, text, &piece_glyphs);
+                }
+                start = end;
+            }
+        }
+        glyphs.next().is_none().then_some(x)
+    }
+}
+
+/// The size to set each run in, so that Core Text doesn't merge it with its neighbors.
+fn run_sizes(text: &str, font_size: Pixels, font_runs: &[FontRun]) -> SmallVec<[Pixels; 16]> {
+    // CoreText merges adjacent runs that end up in equal fonts, including runs of
+    // different fonts that fall back to the same one, so every other run that draws
+    // text is set a hair larger to keep ligatures from forming across them. The first
+    // run keeps its exact size: SF tracks by its exact point size, and a nudged size
+    // draws wider or narrower than AppKit sets the same text.
+    let mut break_ligature = false;
+    let mut start = 0;
+    font_runs
+        .iter()
+        .map(|run| {
+            let size = if break_ligature {
+                px(f32::from(font_size).next_up())
+            } else {
+                font_size
+            };
+            // Files often start with a byte order mark, which draws nothing, so a run of just
+            // that mark at the start of the line doesn't take the exact size from the text
+            // after it.
+            let leading_byte_order_mark = start == 0 && text.get(..run.len) == Some("\u{feff}");
+            if run.len > 0 && !leading_byte_order_mark {
+                break_ligature = !break_ligature;
+            }
+            start += run.len;
+            size
+        })
+        .collect()
+}
+
+/// Whether Core Text shapes a character by its font's rules alone, which is what
+/// [`CharInteractions`] covers. Others can change the script, direction or font of the text around
+/// them, and tabs align to the start of the line.
+fn is_composable(character: char) -> bool {
+    matches!(
+        character,
+        ' '..='~'
+            // Latin letters and signs, except the soft hyphen.
+            | '\u{a0}'..='\u{ac}'
+            | '\u{ae}'..='\u{24f}'
+            | '\u{1e00}'..='\u{1eff}'
+            // Dashes, quotes, bullets and ellipses.
+            | '\u{2010}'..='\u{2027}'
+            | '\u{2030}'..='\u{205e}'
+            // Currency signs.
+            | '\u{20a0}'..='\u{20bf}'
+            // Arrows and math symbols.
+            | '\u{2190}'..='\u{22ff}'
+    )
+}
+
+/// The advance of each glyph in a run.
+fn glyph_advances(run: &CTRun) -> impl Iterator<Item = f64> {
+    unsafe extern "C" {
+        fn CTRunGetAdvances(run: CTRunRef, range: CFRange, buffer: *mut CGSize);
+    }
+    let count = run.glyph_count();
+    let mut advances = vec![CGSize::new(0., 0.); usize::try_from(count).unwrap_or(0)];
+    // SAFETY: `advances` has room for all `count` glyphs of the run.
+    unsafe {
+        CTRunGetAdvances(
+            run.as_concrete_TypeRef(),
+            CFRange::init(0, count),
+            advances.as_mut_ptr(),
+        );
+    }
+    advances.into_iter().map(|advance| advance.width)
 }
 
 /// The font Core Text falls back to once no other font covers a character. It draws a placeholder
@@ -1137,7 +1354,7 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_SIZED_FONTS;
+    use super::{MAX_SIZED_FONTS, run_sizes};
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
@@ -1145,7 +1362,186 @@ mod tests {
         DevicePixels, FontFallbacks, FontRun, FontWeight, PlatformTextSystem, RenderGlyphParams,
         font, point, px,
     };
+    use skrifa::{FontRef, MetadataProvider};
     use std::{borrow::Cow, sync::Arc};
+
+    const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+    const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
+    const IBM_PLEX: &[u8] =
+        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+
+    /// Lines with every pair of printable ASCII characters, some tricky ones, and this file's code.
+    fn sample_lines() -> Vec<String> {
+        let printable = || ' '..='~';
+        printable()
+            .map(|a| printable().flat_map(|b| [a, b]).collect())
+            .chain(
+                [
+                    "<!-- <--> <==> ===> --->> |=> ||= !== !!. ..< ... ::: :::: www wwww ### ####",
+                    "0xFF 1x2 10:30 1/2 13/16 a:b fi fj ffi ffl fl final offline of profile AVAIL To Ty. L'T",
+                    "/** ***/ //// /// \\\\ \\n {| |} [| |] <| |> <||> <|||> ~~> <~~ ~- -~ ~@ ^= ^^",
+                    "Où est le café\u{a0}? — « Ici », répondit-elle ; l’hôtel n’est pas loin… Bien !",
+                    "Die Straße führt über die Brücke – „schön“, sagte Jürgen. 25 € × 2 ≥ £20 → ok",
+                    "Tiếng Việt: Đường phố Hà Nội. Zażółć gęślą jaźń. Şişli’de İstanbul. ÁVÀ Tö",
+                    // In one font below, Core Text's own width for this differs in the last digit.
+                    ",O",
+                    // Some text systems turn the digits around a fraction slash into a fraction.
+                    "12⁄34 1⁄2 123⁄4567 1/2",
+                    // These need fallback fonts, or more than a font's rules.
+                    "x ∈ S ⊂ T ⇒ ∃y ⊕ z",
+                    "end\0\0",
+                    "\ta\tb",
+                    "\taa\tb",
+                    "cafe\u{301} नमस्ते 日本 👍🏽 שלום a b",
+                ]
+                .map(String::from),
+            )
+            .chain(include_str!("text_system.rs").lines().map(String::from))
+            .collect()
+    }
+
+    /// Composes each line from pieces of the ones before it, checks the result against Core Text's
+    /// layout of the whole line, and returns how many lines could be composed.
+    fn check_composed_lines(
+        fonts: &AppleTextSystem,
+        size: f32,
+        lines: &[String],
+        font_runs: impl Fn(&str) -> Vec<FontRun>,
+    ) -> usize {
+        let state = &mut fonts.state.write();
+        let size = px(size);
+        lines
+            .iter()
+            .filter(|line| {
+                let runs = font_runs(line);
+                let run_sizes = run_sizes(line, size, &runs);
+                let composed = state.compose_line(line, &runs, &run_sizes);
+                let whole = state.shape_line(line, size, &runs, &run_sizes, &fonts.sized_fonts);
+                if let Some(composed) = &composed {
+                    assert_eq!(format!("{composed:?}"), format!("{whole:?}"), "{line:?}");
+                }
+                composed.is_some()
+            })
+            .count()
+    }
+
+    #[test]
+    fn test_composed_lines_match_core_text() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts([LILEX, IBM_PLEX].map(Cow::Borrowed).into())
+            .unwrap();
+        let lines = sample_lines();
+        for family in [
+            "Lilex",
+            "IBM Plex Sans",
+            ".SystemUIFont",
+            "Arial",
+            "Times New Roman",
+            // Kerns the `o` in "of" but not in "profile", where a ligature follows.
+            "PT Sans",
+        ] {
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            for size in [13., 15.4] {
+                let font_runs = |line: &str| {
+                    vec![FontRun {
+                        font_id,
+                        len: line.len(),
+                    }]
+                };
+                check_composed_lines(&fonts, size, &lines, font_runs);
+                // By now, nearly every line consists of known pieces.
+                let composed = check_composed_lines(&fonts, size, &lines, font_runs);
+                assert!(
+                    composed > lines.len() * 9 / 10,
+                    "{family} at {size} px: composed {composed} of {} lines",
+                    lines.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_composed_lines_keep_font_runs_apart() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts([LILEX, LILEX_BOLD, IBM_PLEX].map(Cow::Borrowed).into())
+            .unwrap();
+        let mut bold = font("Lilex");
+        bold.weight = FontWeight::BOLD;
+        let font_ids =
+            [font("Lilex"), bold, font("IBM Plex Sans")].map(|font| fonts.font_id(&font).unwrap());
+        let lines = sample_lines();
+        // Runs end inside ligatures and kerned pairs, and neighbors can have the same font.
+        for run_len in 1..8 {
+            let font_runs = |line: &str| {
+                let characters = line.chars().collect::<Vec<_>>();
+                let runs = characters.chunks(run_len).enumerate();
+                runs.map(|(ix, run)| FontRun {
+                    font_id: font_ids[ix / 2 % font_ids.len()],
+                    len: run.iter().map(|character| character.len_utf8()).sum(),
+                })
+                .collect()
+            };
+            check_composed_lines(&fonts, 14., &lines, font_runs);
+            let composed = check_composed_lines(&fonts, 14., &lines, font_runs);
+            assert!(composed > lines.len() * 9 / 10, "{composed}");
+        }
+    }
+
+    /// IBM Plex Sans with its substitution rules replaced by one that deletes each `e`.
+    fn font_that_deletes_e() -> Vec<u8> {
+        let e = FontRef::new(IBM_PLEX).unwrap().charmap().map('e').unwrap();
+        let [df, lt, cc, mp] = [*b"DF", *b"LT", *b"cc", *b"mp"].map(u16::from_be_bytes);
+        let table = [
+            // Version 1.0, then where the lists of scripts, features and lookups start.
+            &[1, 0, 10, 30, 44][..],
+            // One script with the feature.
+            &[1, df, lt, 8, 4, 0, 0, u16::MAX, 1, 0],
+            // One feature with the lookup.
+            &[1, cc, mp, 8, 0, 1, 0],
+            // One lookup that replaces `e` with no glyphs.
+            &[1, 4, 2, 0, 1, 8, 1, 8, 1, 14, 1, 1, e.to_u32() as u16, 0],
+        ]
+        .concat();
+
+        let mut font = IBM_PLEX.to_vec();
+        font.resize(font.len().next_multiple_of(4), 0);
+        let start = font.len() as u32;
+        font.extend(table.iter().flat_map(|word| word.to_be_bytes()));
+        let len = font.len() as u32 - start;
+        let record = font.windows(4).position(|tag| tag == b"GSUB").unwrap();
+        font[record + 8..record + 12].copy_from_slice(&start.to_be_bytes());
+        font[record + 12..record + 16].copy_from_slice(&len.to_be_bytes());
+        font
+    }
+
+    #[test]
+    fn test_composed_lines_match_in_a_font_that_deletes_characters() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Owned(font_that_deletes_e())])
+            .unwrap();
+        let font_id = fonts.font_id(&font("IBM Plex Sans")).unwrap();
+        // The first two have no glyphs. The next two kern `T` with what follows the deleted `e`s.
+        let lines = ["e", "ee", "Tee.", "Teo", "To", "of ears"].map(String::from);
+        let in_runs = |max_len: usize| {
+            move |line: &str| {
+                (0..line.len())
+                    .step_by(max_len)
+                    .map(|start| FontRun {
+                        font_id,
+                        len: max_len.min(line.len() - start),
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        check_composed_lines(&fonts, 14., &lines, in_runs(16));
+        assert_eq!(check_composed_lines(&fonts, 14., &lines, in_runs(16)), 4);
+        // With one run per character, only "To" has glyphs in every run.
+        check_composed_lines(&fonts, 14., &lines, in_runs(1));
+        assert_eq!(check_composed_lines(&fonts, 14., &lines, in_runs(1)), 1);
+    }
 
     #[test]
     fn test_font_data_reopens_the_selected_face() {
