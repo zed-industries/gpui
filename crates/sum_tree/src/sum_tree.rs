@@ -1164,6 +1164,11 @@ impl<T: KeyedItem> SumTree<T> {
         removed
     }
 
+    /// Applies `edits` as one batch and returns the items they removed or replaced.
+    ///
+    /// Removals only affect items that were in the tree before the call, so a key that is both
+    /// inserted and removed ends up inserted, whatever the order. If a key is inserted more than
+    /// once, the last item wins.
     pub fn edit(
         &mut self,
         mut edits: Vec<Edit<T>>,
@@ -1174,7 +1179,18 @@ impl<T: KeyedItem> SumTree<T> {
         }
 
         let mut removed = Vec::new();
-        edits.sort_unstable_by_key(|item| item.key());
+        // The sort must be stable so that the last insert of a key can win.
+        edits.sort_by_key(|item| item.key());
+        edits.dedup_by(|later, kept| {
+            if later.key() != kept.key() {
+                return false;
+            }
+            match later {
+                Edit::Insert(_) => mem::swap(later, kept),
+                Edit::Remove(_) => {}
+            }
+            true
+        });
 
         if self.is_empty() {
             *self = Self::from_iter(
@@ -1187,11 +1203,7 @@ impl<T: KeyedItem> SumTree<T> {
             return Vec::new();
         }
 
-        // A repeated key can replace items in more than one leaf, which only the slicing below
-        // handles.
-        if edits.iter().all(|edit| matches!(edit, Edit::Insert(_)))
-            && edits.is_sorted_by(|left, right| left.key() < right.key())
-        {
+        if edits.iter().all(|edit| matches!(edit, Edit::Insert(_))) {
             let items = edits.into_iter().filter_map(|edit| match edit {
                 Edit::Insert(item) => Some(item),
                 Edit::Remove(_) => None,
@@ -1975,11 +1987,25 @@ mod tests {
         let packed = SumTree::<u8>::from_iter(0..5, ());
         assert_eq!(tree.0.child_summaries(), packed.0.child_summaries());
 
-        // Each insert of a repeated key replaces one item, here in two different leaves.
-        let mut tree = SumTree::from_iter([1u8, 2, 3, 5, 5, 6, 7, 8], ());
-        let removed = tree.edit(vec![Edit::Insert(5), Edit::Insert(5)], ());
-        assert_eq!(removed, vec![5, 5]);
-        assert_eq!(tree.items(()), vec![1, 2, 3, 5, 5, 6, 7, 8]);
+        // Within a batch, an insert takes precedence over removals of its key in either order.
+        for items in [vec![], vec![1u8, 9], vec![1, 5, 9]] {
+            for edits in [
+                vec![Edit::Insert(5), Edit::Insert(5)],
+                vec![Edit::Insert(5), Edit::Remove(5)],
+                vec![Edit::Remove(5), Edit::Insert(5)],
+                vec![Edit::Remove(5), Edit::Insert(5), Edit::Remove(5)],
+            ] {
+                let mut tree = SumTree::from_iter(items.iter().copied(), ());
+                let removed = tree.edit(edits, ());
+                let mut expected = items.clone();
+                expected.retain(|item| *item != 5);
+                expected.push(5);
+                expected.sort();
+                assert_eq!(tree.items(()), expected);
+                assert_eq!(removed.contains(&5), items.contains(&5));
+                assert!(removed.len() <= 1);
+            }
+        }
     }
 
     #[test]

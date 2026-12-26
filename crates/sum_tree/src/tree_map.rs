@@ -363,6 +363,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn test_basic() {
@@ -472,6 +473,27 @@ mod tests {
         assert_eq!(map.get(&"b"), Some(&2));
         assert_eq!(map.get(&"c"), Some(&3));
         assert_eq!(map.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn test_extend_with_repeated_keys() {
+        // Enough entries that an unstable sort would reorder those with equal keys.
+        let entries = (0..100).map(|index| (index % 7, index));
+        for existing in [None, Some((3, 1000)), Some((50, 1000))] {
+            let mut map = TreeMap::default();
+            map.extend(existing);
+            map.extend(entries.clone());
+            let expected = existing
+                .into_iter()
+                .chain(entries.clone())
+                .collect::<BTreeMap<_, _>>();
+            assert!(map.iter().eq(&expected));
+        }
+
+        let mut set = TreeSet::default();
+        set.extend([1, 1]);
+        assert!(set.remove(&1));
+        assert!(!set.contains(&1));
     }
 
     #[test]
