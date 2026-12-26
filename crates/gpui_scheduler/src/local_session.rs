@@ -10,7 +10,7 @@ mod task;
 mod tests;
 
 pub(crate) use inbox::SessionHandle;
-pub use inbox::TurnKind;
+pub use inbox::{NextIdleTurn, TurnKind, WakeStatus};
 pub(crate) use task::{PanicTarget, SessionTask};
 
 #[cfg(not(target_family = "wasm"))]
@@ -18,39 +18,88 @@ use crate::Instant;
 use crate::{
     LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
     local_session::{
-        inbox::{DroppedTasks, Inbox, Next, QueuedTask},
+        inbox::{DroppedTasks, Inbox, Next, QueuedTask, RearmWake},
         task::TaskHeader,
     },
 };
-use std::{cell::Cell, future::Future, mem::DropGuard, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell, future::Future, marker::PhantomData, mem::DropGuard, ptr::NonNull, rc::Rc,
+    sync::Arc,
+};
 #[cfg(not(target_family = "wasm"))]
 use std::{pin::Pin, task::Context, time::Duration};
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Marker trait for a [`LocalSession`]'s wake notification mode.
+pub trait NotifyMode: sealed::Sealed + 'static {}
+
+/// Notification mode that calls `notify(LocalDispatch)` once for every queued turn.
+pub struct PerTurn(());
+
+impl sealed::Sealed for PerTurn {}
+impl NotifyMode for PerTurn {}
+
+/// Notification mode that calls `wake()` once on the idle-to-busy edge until
+/// [`LocalSession::rearm_wake`] re-arms it.
+pub struct Coalesced(());
+
+impl sealed::Sealed for Coalesced {}
+impl NotifyMode for Coalesced {}
+
 /// A dedicated session that hasn't reached its thread yet, created alongside a
 /// [`DedicatedExecutor`](crate::DedicatedExecutor) by
-/// [`DedicatedExecutor::with_notify`](crate::DedicatedExecutor::with_notify).
+/// [`DedicatedExecutor::with_notify`](crate::DedicatedExecutor::with_notify) or
+/// [`DedicatedExecutor::with_wake`](crate::DedicatedExecutor::with_wake).
 ///
 /// It already accepts work, which waits for [`Self::start`]. Dropping the seed
 /// cancels that work.
 #[must_use = "dropping the seed cancels the session's work"]
-pub struct SessionSeed {
+pub struct SessionSeed<M: NotifyMode = PerTurn> {
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
     inbox: DropGuard<Arc<Inbox>, fn(Arc<Inbox>)>,
+    _mode: PhantomData<fn() -> M>,
 }
 
-impl SessionSeed {
+impl SessionSeed<PerTurn> {
     pub(crate) fn new(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> (SessionHandle, Self) {
-        let inbox = Inbox::new(scheduler.clock(), notify);
+        Self::from_inbox(session_id, Inbox::new(scheduler.clock(), notify), scheduler)
+    }
+}
+
+impl SessionSeed<Coalesced> {
+    pub(crate) fn with_wake(
+        session_id: SessionId,
+        scheduler: Arc<dyn Scheduler>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (SessionHandle, Self) {
+        Self::from_inbox(
+            session_id,
+            Inbox::with_wake(scheduler.clock(), wake),
+            scheduler,
+        )
+    }
+}
+
+impl<M: NotifyMode> SessionSeed<M> {
+    fn from_inbox(
+        session_id: SessionId,
+        inbox: Arc<Inbox>,
+        scheduler: Arc<dyn Scheduler>,
+    ) -> (SessionHandle, Self) {
         let handle = inbox.handle();
         let seed = Self {
             session_id,
             scheduler,
             inbox: DropGuard::new(inbox, |inbox| inbox.close(|| DroppedTasks::None)),
+            _mode: PhantomData,
         };
         (handle, seed)
     }
@@ -64,11 +113,11 @@ impl SessionSeed {
     ///
     /// The session closes at the end of the turn that leaves it without tasks,
     /// executors and other ways to submit work.
-    pub fn start(self) -> LocalSession {
+    pub fn start(self) -> LocalSession<M> {
         self.start_with_host(Box::new(ThreadHost))
     }
 
-    pub(crate) fn start_with_host(self, host: Box<dyn SessionHost>) -> LocalSession {
+    pub(crate) fn start_with_host(self, host: Box<dyn SessionHost>) -> LocalSession<M> {
         let inbox = DropGuard::dismiss(self.inbox);
         LocalSession::from_inbox(self.session_id, self.scheduler, host, Lifetime::Work, inbox)
     }
@@ -89,11 +138,13 @@ pub(crate) trait SessionHost {
     /// [`LocalSession::turn`] instead of propagating to the task's awaiter.
     fn unwinds_panics(&self) -> bool;
 
-    /// Blocks `session_id` until `future` completes or `timeout` elapses.
+    /// Blocks `session_id` (or all sessions if `None`) until `future` completes
+    /// or `timeout` elapses.
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
-        session_id: SessionId,
+        scheduler: &dyn Scheduler,
+        session_id: Option<SessionId>,
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     );
@@ -110,7 +161,8 @@ impl SessionHost for ThreadHost {
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
-        _session_id: SessionId,
+        scheduler: &dyn Scheduler,
+        _session_id: Option<SessionId>,
         mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
@@ -140,6 +192,7 @@ impl SessionHost for ThreadHost {
         });
         let waker = Waker::from(unpark.clone());
         let mut cx = Context::from_waker(&waker);
+        let mut timed_park_guard = None;
         while future.as_mut().poll(&mut cx).is_pending() {
             loop {
                 // Checked even after a wake, as a busy future may never stop waking itself.
@@ -152,7 +205,11 @@ impl SessionHost for ThreadHost {
                     break;
                 }
                 match remaining {
-                    Some(remaining) => thread::park_timeout(remaining),
+                    Some(remaining) => {
+                        let _guard =
+                            timed_park_guard.get_or_insert_with(|| scheduler.prepare_timed_park());
+                        thread::park_timeout(remaining);
+                    }
                     None => thread::park(),
                 }
             }
@@ -174,7 +231,7 @@ impl SessionHost for ThreadHost {
 ///     session.turn();
 /// }
 /// ```
-pub struct LocalSession(Rc<SessionState>);
+pub struct LocalSession<M: NotifyMode = PerTurn>(Rc<SessionState>, PhantomData<fn() -> M>);
 
 #[derive(Clone, Copy)]
 struct TaskList {
@@ -208,7 +265,7 @@ pub(crate) struct SessionState {
     tasks: Cell<TaskList>,
 }
 
-impl LocalSession {
+impl LocalSession<PerTurn> {
     /// Creates a session on the current thread, which must belong to `scheduler`.
     ///
     /// `notify` is called once for each turn the session needs, with the policy
@@ -240,7 +297,53 @@ impl LocalSession {
         let inbox = Inbox::new(scheduler.clock(), notify);
         Self::from_inbox(session_id, scheduler, host, lifetime, inbox)
     }
+}
 
+impl LocalSession<Coalesced> {
+    /// Creates a session on the current thread that coalesces wake notifications.
+    ///
+    /// `wake` is called only when work arrives while no wake is in flight. After
+    /// draining turns, call [`Self::rearm_wake`] to re-arm `wake` atomically if
+    /// the inbox is empty. `wake` may be called from any thread, including while
+    /// a task is being polled, and must not block on the session.
+    pub fn with_wake(
+        scheduler: Arc<dyn Scheduler>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let inbox = Inbox::with_wake(scheduler.clock(), wake);
+        Self::from_inbox(
+            SessionId::next(),
+            scheduler,
+            Box::new(ThreadHost),
+            Lifetime::Owner,
+            inbox,
+        )
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued.
+    pub fn rearm_wake(&self) -> WakeStatus {
+        let close_when_unused = match self.0.lifetime {
+            Lifetime::Owner => false,
+            Lifetime::Work => Rc::strong_count(&self.0) == 1 && self.0.tasks.get().is_empty(),
+        };
+        match self.0.inbox.rearm_wake(close_when_unused) {
+            RearmWake::Rearmed => WakeStatus::Rearmed,
+            RearmWake::MoreWork => WakeStatus::MoreWork,
+            RearmWake::Unused => {
+                self.close();
+                WakeStatus::Rearmed
+            }
+        }
+    }
+
+    /// Clears the coalesced wake-in-flight state even when work remains queued,
+    /// so a subsequent enqueue calls `wake` again after a failed wake delivery.
+    pub fn reset_wake(&self) {
+        self.0.inbox.reset_wake();
+    }
+}
+
+impl<M: NotifyMode> LocalSession<M> {
     fn from_inbox(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
@@ -249,15 +352,18 @@ impl LocalSession {
         inbox: Arc<Inbox>,
     ) -> Self {
         let closed = inbox.is_closed();
-        Self(Rc::new(SessionState {
-            session_id,
-            scheduler,
-            host,
-            lifetime,
-            inbox,
-            closed: Cell::new(closed),
-            tasks: Cell::new(TaskList::new()),
-        }))
+        Self(
+            Rc::new(SessionState {
+                session_id,
+                scheduler,
+                host,
+                lifetime,
+                inbox,
+                closed: Cell::new(closed),
+                tasks: Cell::new(TaskList::new()),
+            }),
+            PhantomData,
+        )
     }
 
     /// Creates an executor that spawns onto this session. If the session is
@@ -289,6 +395,28 @@ impl LocalSession {
             Next::Closed => {}
         }
         None
+    }
+
+    /// Returns the number of turns currently queued in this session's inbox.
+    pub fn pending_turns(&self) -> usize {
+        self.0.inbox.len()
+    }
+
+    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
+    /// in this session's inbox.
+    pub fn pending_idle_turns(&self) -> usize {
+        self.0.inbox.pending_idle_turns()
+    }
+
+    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
+    /// session's inbox on the scheduler's [`Clock`].
+    pub fn next_idle_turn(&self) -> NextIdleTurn {
+        self.0.inbox.next_idle_turn()
+    }
+
+    /// Returns whether the session has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed() || self.0.inbox.is_closed()
     }
 
     /// Whether the session is closed, or could be without cancelling anything.
@@ -345,7 +473,7 @@ impl<'a> Turn<'a> {
     }
 }
 
-impl Drop for LocalSession {
+impl<M: NotifyMode> Drop for LocalSession<M> {
     fn drop(&mut self) {
         self.close();
     }
@@ -370,7 +498,17 @@ impl SessionState {
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
-        self.host.block(self.session_id, future, timeout);
+        self.host.block(
+            self.scheduler.as_ref(),
+            Some(self.session_id),
+            future,
+            timeout,
+        );
+    }
+
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub(crate) fn block_all(&self, future: Pin<&mut dyn Future<Output = ()>>) {
+        self.host.block(self.scheduler.as_ref(), None, future, None);
     }
 
     pub(crate) fn handle(&self) -> SessionHandle {

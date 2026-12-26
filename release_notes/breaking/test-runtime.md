@@ -19,7 +19,7 @@ with a runtime that lives until the end of the test:
 
 ```rust
 let runtime = TestRuntime::new(config);
-let scheduler = runtime.scheduler().clone();
+let driver = runtime.driver().clone();
 // ...
 runtime.finish();
 ```
@@ -30,12 +30,12 @@ clock, but tasks spawned on them are cancelled without running. Don't await a
 task that another thread spawned through a `SendLocalExecutor` or on a dedicated
 session after that, because it never finishes. Replace
 `scheduler.drain_tasks()` with dropping the runtime. Don't drop the runtime
-early, as in `TestRuntime::new(config).scheduler().foreground()`.
+early, as in `TestRuntime::new(config).driver().foreground()`.
 
 A context from `TestAppContext::single()` or `TestAppContext::builder()` owns
 its scheduler together with its clones and `new_app()` peers. Keep one of them
 while the test needs tasks to run. An `ApplicationHandle`, executor or task
-isn't enough. A context built using `with_scheduler` doesn't own the scheduler,
+isn't enough. A context built using `with_driver` doesn't own the scheduler,
 so keep the original owner alive. `VisualTestAppContext` and its clones also own
 their scheduler.
 
@@ -45,7 +45,7 @@ runtime and must call `finish` after shutting down their apps.
 
 ```rust
 let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
-let platform = VisualTestPlatform::new(platform, runtime.scheduler().foreground().into());
+let platform = VisualTestPlatform::new(platform, runtime.driver().foreground().into());
 ```
 
 Running a scheduler or creating a local executor for it, such as with

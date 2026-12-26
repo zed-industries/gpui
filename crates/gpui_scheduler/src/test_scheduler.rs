@@ -368,7 +368,8 @@ impl SessionHost for WeakDriver {
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
-        session_id: SessionId,
+        _scheduler: &dyn Scheduler,
+        session_id: Option<SessionId>,
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
@@ -379,7 +380,7 @@ impl SessionHost for WeakDriver {
                 sessions: RefCell::default(),
             })),
         };
-        driver.block(Some(session_id), future, timeout);
+        driver.block(session_id, future, timeout);
     }
 }
 

@@ -1880,7 +1880,7 @@ mod tests {
     /// dispatchers call around a poll that blocks the foreground.
     fn simulate_blocked_foreground_poll(clock: &TestClock, duration: Duration) {
         let location = std::panic::Location::caller();
-        crate::profiler::update_running_task_at(SpawnTime(clock.now()), location, clock.now());
+        crate::profiler::update_running_task_at(SpawnTime::new(clock.now()), location, clock.now());
         clock.advance(duration);
         crate::profiler::save_task_timing_at(clock.now());
     }
@@ -1891,7 +1891,7 @@ mod tests {
     ) -> ForegroundEvent {
         ForegroundEvent::TaskPoll(TaskTiming {
             location: std::panic::Location::caller(),
-            spawned: SpawnTime(start),
+            spawned: SpawnTime::new(start),
             start,
             end: YieldTime(end),
         })

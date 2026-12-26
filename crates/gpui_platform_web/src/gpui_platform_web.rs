@@ -43,7 +43,7 @@ mod viewport;
 mod window;
 
 #[cfg(target_family = "wasm")]
-pub use dispatcher::WebDispatcher;
+pub use dispatcher::{WebDispatcher, WebForegroundSession};
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
 #[cfg(target_family = "wasm")]

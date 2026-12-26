@@ -134,7 +134,7 @@ impl TestHarness {
         let cx = format_ident!("cx_{ix}");
         self.setup.extend(quote! {
             let mut #cx = ::gpui::TestAppContext::for_test(
-                runtime.scheduler(),
+                runtime.driver(),
                 stringify!(#test_name),
             );
             let _entity_refcounts = #cx.read(::gpui::App::ref_counts_drop_handle);
@@ -177,7 +177,7 @@ impl TestHarness {
         let needs_executor = needs_executor || asyncness.is_some();
         let executor = needs_executor.then(|| {
             quote! {
-                let foreground_executor = ::gpui::ForegroundExecutor::from(runtime.scheduler().foreground());
+                let foreground_executor = ::gpui::ForegroundExecutor::from(runtime.driver().foreground());
             }
         });
         let call = match asyncness {

@@ -94,12 +94,12 @@ fn build_entity_accepts_an_application_handle(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scheduler_can_drive_an_independent_client_session(cx: &TestAppContext) {
-    let scheduler: Arc<gpui_scheduler::TestScheduler> = cx.scheduler().clone();
-    let client = scheduler.foreground();
+    let driver = cx.driver().clone();
+    let client = driver.foreground();
     let peer = TestAppContext::builder()
-        .with_scheduler(scheduler.clone())
+        .with_driver(driver.clone())
         .build();
-    assert!(Arc::ptr_eq(&scheduler, peer.scheduler()));
+    assert!(Arc::ptr_eq(driver.scheduler(), peer.scheduler()));
     assert_ne!(
         client.session_id(),
         peer.foreground_executor().as_ref().session_id()
@@ -175,7 +175,7 @@ fn last_standalone_context_cancels_pending_tasks() {
 fn context_on_a_supplied_scheduler_does_not_own_it() {
     let runtime = TestRuntime::new(Default::default());
     let cx = TestAppContext::builder()
-        .with_scheduler(runtime.scheduler().clone())
+        .with_driver(runtime.driver().clone())
         .build();
     let (task, _wake) = park_task(&cx);
     drop(cx);

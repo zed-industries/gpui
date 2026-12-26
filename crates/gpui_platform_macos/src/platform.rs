@@ -1,5 +1,5 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
+    AppleActivity, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
     events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
     renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
@@ -228,6 +228,7 @@ impl MenuActions {
 }
 
 pub(crate) struct MacPlatformState {
+    _foreground_session: gpui_platform_apple::AppleForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
@@ -287,7 +288,8 @@ impl MacPlatform {
 
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
-        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let foreground_session = gpui_platform_apple::AppleForegroundSession::new();
+        let foreground_executor = foreground_session.executor().clone();
 
         #[cfg(feature = "font-kit")]
         let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
@@ -307,6 +309,7 @@ impl MacPlatform {
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
+            _foreground_session: foreground_session,
             foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),

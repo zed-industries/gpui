@@ -121,6 +121,23 @@ impl LocalExecutor {
         }
     }
 
+    /// Blocks until `future` completes while allowing tasks spawned on this
+    /// executor's own session to run under [`TestScheduler`](crate::TestScheduler).
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+    pub fn block_test<Fut: Future>(&self, future: Fut) -> Fut::Output {
+        use std::cell::Cell;
+
+        let output = Cell::new(None);
+        let future = async {
+            output.set(Some(future.await));
+        };
+        let mut future = std::pin::pin!(future);
+
+        self.session.block_all(future.as_mut());
+
+        output.take().expect("block_test future did not complete")
+    }
+
     /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
@@ -433,6 +450,22 @@ impl DedicatedExecutor {
         Self::with_session_id(SessionId::next(), scheduler, notify)
     }
 
+    /// Creates a dedicated session that coalesces wake notifications.
+    ///
+    /// Send the [`SessionSeed`] to its thread, call [`SessionSeed::start`], and
+    /// drain turns until [`LocalSession::rearm_wake`] returns `true` before
+    /// parking. See [`LocalSession::with_wake`](crate::LocalSession::with_wake).
+    pub fn with_wake(
+        scheduler: Arc<dyn Scheduler>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, SessionSeed<crate::Coalesced>) {
+        let (handle, seed) = SessionSeed::with_wake(SessionId::next(), scheduler, wake);
+        let executor = Self {
+            session: DropGuard::new(handle, SessionHandle::cancel_all),
+        };
+        (executor, seed)
+    }
+
     pub(crate) fn with_session_id(
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
@@ -454,14 +487,16 @@ impl DedicatedExecutor {
         options: DedicatedOptions,
         spawn_thread: impl FnOnce(String, ThreadPriority, Box<dyn FnOnce() + Send>),
     ) -> Self {
-        use futures::{StreamExt, channel::mpsc, executor::block_on};
+        use std::sync::OnceLock;
         let DedicatedOptions { name, priority } = options;
-        // One message for each turn. The session holds the work, and drops the
-        // sender when it closes.
-        let (sender, mut turns) = mpsc::unbounded::<()>();
-        let (executor, seed) = Self::with_notify(scheduler, move |_| {
-            // Fails if the thread is gone, which closed the session.
-            sender.unbounded_send(()).ok();
+        let worker = Arc::new(OnceLock::<std::thread::Thread>::new());
+        let (executor, seed) = Self::with_wake(scheduler, {
+            let worker = worker.clone();
+            move || {
+                if let Some(thread) = worker.get() {
+                    thread.unpark();
+                }
+            }
         });
         let name =
             name.unwrap_or_else(|| format!("spawn_dedicated session {:?}", seed.session_id()));
@@ -469,9 +504,16 @@ impl DedicatedExecutor {
             name,
             priority,
             Box::new(move || {
+                let _ = worker.set(std::thread::current());
                 let session = seed.start();
-                while let Some(()) = block_on(turns.next()) {
-                    session.turn();
+                while !session.is_closed() {
+                    while let Some(turn) = session.next_turn(crate::TurnKind::Any) {
+                        turn.run();
+                    }
+                    match session.rearm_wake() {
+                        crate::WakeStatus::Rearmed if !session.is_closed() => std::thread::park(),
+                        crate::WakeStatus::Rearmed | crate::WakeStatus::MoreWork => {}
+                    }
                 }
             }),
         );

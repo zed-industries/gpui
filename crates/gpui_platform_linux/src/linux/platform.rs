@@ -18,21 +18,19 @@ use ashpd::desktop::{
     Request,
     inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
-use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel::Sender};
 use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
-use crate::linux::{
-    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
-};
+use crate::linux::{Backend, DisplayConnection, LinuxDispatcher, select_backend};
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingModes, WindowingRequest,
+    Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession, GraphicalEnvironment,
+    HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, WakeStatus, WindowAppearance,
+    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -85,6 +83,8 @@ pub(crate) type LinuxTextSystem = cfg_select! {
 };
 
 pub(crate) struct LinuxCommon {
+    foreground_session: Rc<ForegroundSession<Coalesced>>,
+    main_ping: calloop::ping::Ping,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -119,10 +119,11 @@ impl LinuxCommon {
         signal: LoopSignal,
     ) -> (
         Self,
-        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::ping::PingSource,
         calloop::channel::Channel<SystemPowerEvent>,
     ) {
-        let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
+        let (main_ping, main_source) =
+            calloop::ping::make_ping().expect("Failed to create a Ping.");
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
@@ -132,11 +133,18 @@ impl LinuxCommon {
 
         let callbacks = PlatformHandlers::default();
 
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
-
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let dispatcher = Arc::new(LinuxDispatcher::new());
+        let foreground_session = Rc::new(ForegroundSession::with_wake(dispatcher, {
+            let main_ping = main_ping.clone();
+            move || {
+                main_ping.ping();
+            }
+        }));
+        let foreground_executor = foreground_session.executor();
 
         let common = LinuxCommon {
+            foreground_session,
+            main_ping,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -158,7 +166,7 @@ impl LinuxCommon {
             after_runnable: None,
         };
 
-        (common, main_receiver, power_receiver)
+        (common, main_source, power_receiver)
     }
 
     pub(crate) fn start_power_listener(&mut self) {
@@ -180,33 +188,41 @@ impl LinuxCommon {
     pub(crate) fn register_sources(
         common: &Rc<RefCell<Self>>,
         loop_handle: &calloop::LoopHandle<'static, ()>,
-        main_receiver: PriorityQueueCalloopReceiver<RunnableVariant>,
+        main_source: calloop::ping::PingSource,
         power_receiver: calloop::channel::Channel<SystemPowerEvent>,
-    ) -> anyhow::Result<()> {
-        loop_handle
-            .insert_source(main_receiver, {
+    ) -> anyhow::Result<Vec<RegistrationToken>> {
+        let (session, main_ping) = {
+            let common = common.borrow();
+            (common.foreground_session.clone(), common.main_ping.clone())
+        };
+        let main_token = loop_handle
+            .insert_source(main_source, {
                 let loop_handle = loop_handle.clone();
                 let common = common.clone();
-                move |event, _, _| {
-                    if let calloop::channel::Event::Msg(runnable) = event {
-                        let common = common.clone();
-                        loop_handle.insert_idle(move |_| {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            gpui::profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            gpui::profiler::save_task_timing();
-
+                move |(), &mut (), _| {
+                    let common = common.clone();
+                    let session = session.clone();
+                    let main_ping = main_ping.clone();
+                    loop_handle.insert_idle(move |_| {
+                        let pending = session.pending_turns();
+                        for _ in 0..pending {
+                            if !session.turn() {
+                                break;
+                            }
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
                             }
-                        });
-                    }
+                        }
+                        match session.rearm_wake() {
+                            WakeStatus::Rearmed => {}
+                            WakeStatus::MoreWork => main_ping.ping(),
+                        }
+                    });
                 }
             })
             .map_err(|error| anyhow!("failed to register foreground executor: {error}"))?;
-        loop_handle
+        let power_token = loop_handle
             .insert_source(power_receiver, {
                 let common = common.clone();
                 move |event, _, _| {
@@ -216,7 +232,7 @@ impl LinuxCommon {
                 }
             })
             .map_err(|error| anyhow!("failed to register power listener: {error}"))?;
-        Ok(())
+        Ok(vec![main_token, power_token])
     }
 
     /// Runs the app's power callback, without `common` borrowed, since the callback
@@ -290,6 +306,7 @@ pub(crate) struct LinuxPlatform {
     /// The event loop, until `run` takes it.
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
+    registrations: Vec<RegistrationToken>,
     connection: RefCell<DisplayConnection>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
@@ -337,12 +354,14 @@ impl LinuxPlatform {
         let common = Rc::new(RefCell::new(common));
         let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
-        LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
-            .expect("failed to register Linux event sources");
+        let registrations =
+            LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
+                .expect("failed to register Linux event sources");
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
+            registrations,
             connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
@@ -577,6 +596,19 @@ impl Drop for LinuxPlatform {
         self.replace_connection(headless_connection(&self.common));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
+        for token in std::mem::take(&mut self.registrations) {
+            self.loop_handle.remove(token);
+        }
+        let foreground_session = {
+            let mut common = self.common.borrow_mut();
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            common.power_event_listener.take();
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            common.power_mode_listener.take();
+            common.after_runnable.take();
+            common.foreground_session.clone()
+        };
+        foreground_session.close();
     }
 }
 

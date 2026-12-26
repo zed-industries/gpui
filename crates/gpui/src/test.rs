@@ -210,20 +210,20 @@ mod tests {
 
         // The task owns an executor, so only teardown can break the cycle.
         fn park_and_fail(runtime: TestRuntime) {
-            let scheduler = runtime.scheduler();
+            let driver = runtime.driver();
             let (wake, woken) = oneshot::channel::<()>();
             let resource = Rc::new(());
             RESOURCE.set(Rc::downgrade(&resource));
             WAKE.set(Some(wake));
-            let executor = scheduler.foreground();
-            scheduler
+            let executor = driver.foreground();
+            driver
                 .foreground()
                 .spawn(async move {
                     woken.await.ok();
                     drop((resource, executor));
                 })
                 .detach();
-            scheduler.run();
+            driver.run();
             assert!(RESOURCE.with_borrow(|resource| resource.upgrade().is_some()));
             panic!("expected test failure");
         }

@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     mem,
     rc::Rc,
@@ -79,48 +79,237 @@ pub enum TurnKind {
     Idle,
 }
 
-type Notify = Arc<dyn Fn(LocalDispatch) + Send + Sync>;
+/// Earliest idle work queued in a [`LocalSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextIdleTurn {
+    /// No [`LocalDispatch::WhenIdle`] turns are queued.
+    Empty,
+    /// At least one [`LocalDispatch::WhenIdle`] turn is queued, and none have a timeout.
+    Untimed,
+    /// At least one [`LocalDispatch::WhenIdle`] turn has a timeout, and the earliest expires at this instant.
+    Deadline(Instant),
+}
 
-/// Holds the notifier, so that a closed session can't request turns and lets go
-/// of what the notifier captures.
+/// Outcome of [`LocalSession::rearm_wake`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum WakeStatus {
+    /// The inbox was empty (or closed); future submissions will call `wake` again.
+    Rearmed,
+    /// Turns remain queued, so the wake stays coalesced and the caller must keep draining or repost.
+    MoreWork,
+}
+
+type NotifyFn = Arc<dyn Fn(LocalDispatch) + Send + Sync>;
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) enum NotifyCall {
+    None,
+    PerTurn(NotifyFn, LocalDispatch),
+    Wake(WakeFn),
+}
+
+impl NotifyCall {
+    #[inline]
+    pub(super) fn fire(self) {
+        match self {
+            Self::None => {}
+            Self::PerTurn(notify, dispatch) => notify(dispatch),
+            Self::Wake(wake) => wake(),
+        }
+    }
+}
+
+pub(super) enum RearmWake {
+    Rearmed,
+    MoreWork,
+    Unused,
+}
+
+/// Flattens lifecycle state and wake coalescing into one discriminant so
+/// [`Inbox::enqueue`] dispatches in a single branch and drops the notifier on close.
 enum Phase {
-    Open(Notify),
-    /// The next turn cancels every task.
-    CancelRequested(Notify),
+    /// Fires `notify(dispatch)` for every queued turn.
+    PerTurnOpen(NotifyFn),
+    /// The next turn cancels every task; fires `notify(dispatch)` for new submissions.
+    PerTurnClosing(NotifyFn),
+    /// Fires `wake()` on the next submission and moves to [`Self::WakePending`].
+    WakeArmed(WakeFn),
+    /// A wake is already in flight; submissions only enqueue until [`Inbox::rearm_wake`].
+    WakePending(WakeFn),
+    /// The next turn cancels every task; fires `wake()` on the next submission.
+    WakeClosingArmed(WakeFn),
+    /// The next turn cancels every task; a wake is already in flight.
+    WakeClosingPending(WakeFn),
     /// `Inbox::close` is actively draining tasks and queued work.
     Draining,
     /// The session dropped its futures and rejects messages.
     Closed,
 }
 
+const _: () = {
+    assert!(mem::size_of::<Phase>() == 3 * mem::size_of::<usize>());
+};
+
+#[derive(Default)]
+struct TurnQueue {
+    normal: VecDeque<(i64, TaskRef)>,
+    idle_untimed: VecDeque<(i64, TaskRef)>,
+    idle_timed_by_deadline: BTreeMap<(Instant, i64), TaskRef>,
+    idle_timed_by_order: BTreeMap<i64, Instant>,
+    next_back: i64,
+    next_front: i64,
+}
+
+impl TurnQueue {
+    #[inline]
+    fn push_back(&mut self, queued: QueuedTask) {
+        let QueuedTask { task, lane } = queued;
+        let order = self.next_back;
+        self.next_back += 1;
+        match lane {
+            Lane::Normal => self.normal.push_back((order, task)),
+            Lane::Idle { deadline: None } => self.idle_untimed.push_back((order, task)),
+            Lane::Idle {
+                deadline: Some(deadline),
+            } => {
+                self.idle_timed_by_deadline.insert((deadline, order), task);
+                self.idle_timed_by_order.insert(order, deadline);
+            }
+        }
+    }
+
+    fn push_front(&mut self, queued: QueuedTask) {
+        let QueuedTask { task, lane } = queued;
+        self.next_front -= 1;
+        let order = self.next_front;
+        match lane {
+            Lane::Normal => self.normal.push_front((order, task)),
+            Lane::Idle { deadline: None } => self.idle_untimed.push_front((order, task)),
+            Lane::Idle {
+                deadline: Some(deadline),
+            } => {
+                self.idle_timed_by_deadline.insert((deadline, order), task);
+                self.idle_timed_by_order.insert(order, deadline);
+            }
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, kind: TurnKind) -> Option<QueuedTask> {
+        match kind {
+            TurnKind::Normal => self.normal.pop_front().map(|(_, task)| QueuedTask {
+                task,
+                lane: Lane::Normal,
+            }),
+            TurnKind::Idle => {
+                if let Some(((deadline, order), task)) = self.idle_timed_by_deadline.pop_first() {
+                    self.idle_timed_by_order.remove(&order);
+                    return Some(QueuedTask {
+                        task,
+                        lane: Lane::Idle {
+                            deadline: Some(deadline),
+                        },
+                    });
+                }
+                self.idle_untimed.pop_front().map(|(_, task)| QueuedTask {
+                    task,
+                    lane: Lane::Idle { deadline: None },
+                })
+            }
+            TurnKind::Any => {
+                if self.idle_untimed.is_empty() && self.idle_timed_by_deadline.is_empty() {
+                    return self.normal.pop_front().map(|(_, task)| QueuedTask {
+                        task,
+                        lane: Lane::Normal,
+                    });
+                }
+                self.pop_any_mixed()
+            }
+        }
+    }
+
+    #[cold]
+    fn pop_any_mixed(&mut self) -> Option<QueuedTask> {
+        #[derive(Clone, Copy)]
+        enum Winner {
+            Normal,
+            IdleUntimed,
+            IdleTimed,
+        }
+
+        let mut best: Option<(i64, Winner)> = None;
+        if let Some(&(order, _)) = self.normal.front() {
+            best = Some((order, Winner::Normal));
+        }
+        if let Some(&(order, _)) = self.idle_untimed.front()
+            && best.is_none_or(|(best_order, _)| order < best_order)
+        {
+            best = Some((order, Winner::IdleUntimed));
+        }
+        if let Some((&order, _)) = self.idle_timed_by_order.first_key_value()
+            && best.is_none_or(|(best_order, _)| order < best_order)
+        {
+            best = Some((order, Winner::IdleTimed));
+        }
+
+        let (_, winner) = best?;
+        match winner {
+            Winner::Normal => self.normal.pop_front().map(|(_, task)| QueuedTask {
+                task,
+                lane: Lane::Normal,
+            }),
+            Winner::IdleUntimed => self.idle_untimed.pop_front().map(|(_, task)| QueuedTask {
+                task,
+                lane: Lane::Idle { deadline: None },
+            }),
+            Winner::IdleTimed => {
+                let (order, deadline) = self.idle_timed_by_order.pop_first()?;
+                let task = self.idle_timed_by_deadline.remove(&(deadline, order))?;
+                Some(QueuedTask {
+                    task,
+                    lane: Lane::Idle {
+                        deadline: Some(deadline),
+                    },
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.normal.len() + self.idle_untimed.len() + self.idle_timed_by_deadline.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.normal.is_empty()
+            && self.idle_untimed.is_empty()
+            && self.idle_timed_by_deadline.is_empty()
+    }
+
+    #[inline]
+    fn pending_idle_turns(&self) -> usize {
+        self.idle_untimed.len() + self.idle_timed_by_deadline.len()
+    }
+
+    #[inline]
+    fn next_idle_turn(&self) -> NextIdleTurn {
+        if let Some(((deadline, _), _)) = self.idle_timed_by_deadline.first_key_value() {
+            NextIdleTurn::Deadline(*deadline)
+        } else if !self.idle_untimed.is_empty() {
+            NextIdleTurn::Untimed
+        } else {
+            NextIdleTurn::Empty
+        }
+    }
+}
+
 struct Queue {
-    messages: VecDeque<QueuedTask>,
+    messages: TurnQueue,
     /// Tracks whether any [`SessionHandle`] is alive to submit new work.
     handles: Weak<HandleGuard>,
     phase: Phase,
-}
-
-impl Queue {
-    fn pop(&mut self, kind: TurnKind) -> Option<QueuedTask> {
-        let index = match kind {
-            TurnKind::Any => return self.messages.pop_front(),
-            TurnKind::Normal => self.messages.iter().position(|queued| match queued.lane {
-                Lane::Normal => true,
-                Lane::Idle { deadline: _ } => false,
-            })?,
-            TurnKind::Idle => {
-                let deadlines = self.messages.iter().enumerate();
-                let (index, _) = deadlines
-                    .filter_map(|(index, queued)| match queued.lane {
-                        Lane::Normal => None,
-                        Lane::Idle { deadline } => Some((index, deadline)),
-                    })
-                    .min_by_key(|(_, deadline)| (deadline.is_none(), *deadline))?;
-                index
-            }
-        };
-        self.messages.remove(index)
-    }
 }
 
 /// What a session finds when it looks for work.
@@ -150,11 +339,24 @@ impl Inbox {
         clock: Arc<dyn Clock>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with_phase(clock, Phase::PerTurnOpen(Arc::new(notify)))
+    }
+
+    /// Creates an open inbox that calls `wake` only when transitioning from
+    /// idle to having pending work, until [`Self::rearm_wake`] re-arms it.
+    pub(super) fn with_wake(
+        clock: Arc<dyn Clock>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::with_phase(clock, Phase::WakeArmed(Arc::new(wake)))
+    }
+
+    fn with_phase(clock: Arc<dyn Clock>, phase: Phase) -> Arc<Self> {
         Arc::new(Self {
             queue: Mutex::new(Queue {
-                messages: VecDeque::new(),
+                messages: TurnQueue::default(),
                 handles: Weak::new(),
-                phase: Phase::Open(Arc::new(notify)),
+                phase,
             }),
             clock,
             accepts_output: AtomicBool::new(true),
@@ -176,14 +378,14 @@ impl Inbox {
     pub(super) fn push(&self, task: TaskRef) {
         let dispatch = task.dispatch();
         let lane = Lane::from_dispatch(dispatch, || self.clock.now());
-        self.enqueue(QueuedTask { task, lane }, dispatch, VecDeque::push_back);
+        self.enqueue(QueuedTask { task, lane }, dispatch, TurnQueue::push_back);
     }
 
     /// Returns a task whose turn didn't run, ahead of the work queued after
     /// it, and requests another turn. Drops it if the session is closed.
     pub(super) fn put_back(&self, queued: QueuedTask) {
         let dispatch = queued.lane.dispatch(|| self.clock.now());
-        self.enqueue(queued, dispatch, VecDeque::push_front);
+        self.enqueue(queued, dispatch, TurnQueue::push_front);
     }
 
     #[inline]
@@ -191,26 +393,47 @@ impl Inbox {
         &self,
         queued: QueuedTask,
         notify_dispatch: LocalDispatch,
-        insert: impl Fn(&mut VecDeque<QueuedTask>, QueuedTask),
+        insert: impl Fn(&mut TurnQueue, QueuedTask),
     ) {
         let action = {
             let mut queue = self.queue.lock();
-            match &queue.phase {
-                Phase::Open(notify) | Phase::CancelRequested(notify) => {
-                    let notify = notify.clone();
-                    insert(&mut queue.messages, queued);
-                    Ok(Some(notify))
+            let Queue {
+                messages,
+                handles: _,
+                phase,
+            } = &mut *queue;
+            match phase {
+                Phase::PerTurnOpen(notify) | Phase::PerTurnClosing(notify) => {
+                    insert(messages, queued);
+                    Ok(NotifyCall::PerTurn(notify.clone(), notify_dispatch))
                 }
-                Phase::Draining => {
-                    insert(&mut queue.messages, queued);
-                    Ok(None)
+                Phase::WakePending(_) | Phase::WakeClosingPending(_) | Phase::Draining => {
+                    insert(messages, queued);
+                    Ok(NotifyCall::None)
+                }
+                Phase::WakeArmed(_) => {
+                    let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                        unreachable!();
+                    };
+                    insert(messages, queued);
+                    let call = NotifyCall::Wake(wake.clone());
+                    *phase = Phase::WakePending(wake);
+                    Ok(call)
+                }
+                Phase::WakeClosingArmed(_) => {
+                    let Phase::WakeClosingArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                        unreachable!();
+                    };
+                    insert(messages, queued);
+                    let call = NotifyCall::Wake(wake.clone());
+                    *phase = Phase::WakeClosingPending(wake);
+                    Ok(call)
                 }
                 Phase::Closed => Err(queued),
             }
         };
         match action {
-            Ok(Some(notify)) => notify(notify_dispatch),
-            Ok(None) => {}
+            Ok(call) => call.fire(),
             Err(queued) => drop(queued),
         }
     }
@@ -218,8 +441,12 @@ impl Inbox {
     pub(super) fn next(&self, kind: TurnKind) -> Next {
         let mut queue = self.queue.lock();
         match &queue.phase {
-            Phase::Open(_) => queue.pop(kind).map_or(Next::Empty, Next::Task),
-            Phase::CancelRequested(_) => Next::Closing,
+            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                queue.messages.pop(kind).map_or(Next::Empty, Next::Task)
+            }
+            Phase::PerTurnClosing(_)
+            | Phase::WakeClosingArmed(_)
+            | Phase::WakeClosingPending(_) => Next::Closing,
             Phase::Draining | Phase::Closed => Next::Closed,
         }
     }
@@ -235,23 +462,155 @@ impl Inbox {
         self.closed.load(Acquire)
     }
 
+    /// Returns the number of turns currently queued in the inbox.
+    pub(super) fn len(&self) -> usize {
+        let queue = self.queue.lock();
+        match &queue.phase {
+            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                queue.messages.len()
+            }
+            Phase::PerTurnClosing(_)
+            | Phase::WakeClosingArmed(_)
+            | Phase::WakeClosingPending(_) => 1,
+            Phase::Draining | Phase::Closed => 0,
+        }
+    }
+
+    /// Returns the number of idle turns currently queued in the inbox.
+    pub(super) fn pending_idle_turns(&self) -> usize {
+        let queue = self.queue.lock();
+        match &queue.phase {
+            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                queue.messages.pending_idle_turns()
+            }
+            Phase::PerTurnClosing(_)
+            | Phase::WakeClosingArmed(_)
+            | Phase::WakeClosingPending(_)
+            | Phase::Draining
+            | Phase::Closed => 0,
+        }
+    }
+
+    /// Returns the earliest idle turn queued in the inbox.
+    pub(super) fn next_idle_turn(&self) -> NextIdleTurn {
+        let queue = self.queue.lock();
+        match &queue.phase {
+            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                queue.messages.next_idle_turn()
+            }
+            Phase::PerTurnClosing(_)
+            | Phase::WakeClosingArmed(_)
+            | Phase::WakeClosingPending(_)
+            | Phase::Draining
+            | Phase::Closed => NextIdleTurn::Empty,
+        }
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued.
+    pub(super) fn rearm_wake(&self, close_when_unused: bool) -> RearmWake {
+        let mut queue = self.queue.lock();
+        let Queue {
+            messages,
+            handles,
+            phase,
+        } = &mut *queue;
+        match phase {
+            Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                if !messages.is_empty() {
+                    if let Phase::WakeArmed(_) = phase {
+                        let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                            unreachable!();
+                        };
+                        *phase = Phase::WakePending(wake);
+                    }
+                    return RearmWake::MoreWork;
+                }
+                if close_when_unused && handles.strong_count() == 0 {
+                    return RearmWake::Unused;
+                }
+                if let Phase::WakePending(_) = phase {
+                    let Phase::WakePending(wake) = mem::replace(phase, Phase::Draining) else {
+                        unreachable!();
+                    };
+                    *phase = Phase::WakeArmed(wake);
+                }
+                RearmWake::Rearmed
+            }
+            Phase::WakeClosingPending(_) => RearmWake::MoreWork,
+            Phase::WakeClosingArmed(_) => {
+                let Phase::WakeClosingArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                    unreachable!();
+                };
+                *phase = Phase::WakeClosingPending(wake);
+                RearmWake::MoreWork
+            }
+            Phase::Draining | Phase::Closed => RearmWake::Rearmed,
+            Phase::PerTurnOpen(_) | Phase::PerTurnClosing(_) => {
+                unreachable!("rearm_wake is only callable on Coalesced sessions")
+            }
+        }
+    }
+
+    /// Clears the coalesced wake-in-flight flag even when work remains queued,
+    /// so a subsequent enqueue calls `wake` again after a failed wake delivery.
+    pub(super) fn reset_wake(&self) {
+        let mut queue = self.queue.lock();
+        match &queue.phase {
+            Phase::WakePending(_) => {
+                let Phase::WakePending(wake) = mem::replace(&mut queue.phase, Phase::Draining)
+                else {
+                    unreachable!();
+                };
+                queue.phase = Phase::WakeArmed(wake);
+            }
+            Phase::WakeClosingPending(_) => {
+                let Phase::WakeClosingPending(wake) =
+                    mem::replace(&mut queue.phase, Phase::Draining)
+                else {
+                    unreachable!();
+                };
+                queue.phase = Phase::WakeClosingArmed(wake);
+            }
+            Phase::WakeArmed(_) | Phase::WakeClosingArmed(_) | Phase::Draining | Phase::Closed => {}
+            Phase::PerTurnOpen(_) | Phase::PerTurnClosing(_) => {
+                unreachable!("reset_wake is only callable on Coalesced sessions")
+            }
+        }
+    }
+
     /// Whether nothing is queued and no [`SessionHandle`] can queue anything.
     pub(super) fn is_unused(&self) -> bool {
         let queue = self.queue.lock();
         queue.handles.strong_count() == 0 && queue.messages.is_empty()
     }
 
-    /// Returns the notifier if this call is what makes the session start closing.
-    fn start_closing(&self) -> Option<Notify> {
+    /// Requests a wake if this call is what makes the session start closing.
+    fn start_closing(&self) -> NotifyCall {
         self.accepts_output.store(false, Release);
         let mut queue = self.queue.lock();
-        match &queue.phase {
-            Phase::Open(notify) => {
-                let notify = notify.clone();
-                queue.phase = Phase::CancelRequested(notify.clone());
-                Some(notify)
+        match mem::replace(&mut queue.phase, Phase::Draining) {
+            Phase::PerTurnOpen(notify) => {
+                let call = NotifyCall::PerTurn(notify.clone(), LocalDispatch::Normal);
+                queue.phase = Phase::PerTurnClosing(notify);
+                call
             }
-            Phase::CancelRequested(_) | Phase::Draining | Phase::Closed => None,
+            Phase::WakeArmed(wake) => {
+                let call = NotifyCall::Wake(wake.clone());
+                queue.phase = Phase::WakeClosingPending(wake);
+                call
+            }
+            Phase::WakePending(wake) => {
+                queue.phase = Phase::WakeClosingPending(wake);
+                NotifyCall::None
+            }
+            same @ (Phase::PerTurnClosing(_)
+            | Phase::WakeClosingArmed(_)
+            | Phase::WakeClosingPending(_)
+            | Phase::Draining
+            | Phase::Closed) => {
+                queue.phase = same;
+                NotifyCall::None
+            }
         }
     }
 
@@ -259,10 +618,15 @@ impl Inbox {
     /// submit, then rejects further messages and drops the notifier.
     pub(super) fn close(&self, drop_tasks: impl FnMut() -> DroppedTasks) {
         self.accepts_output.store(false, Release);
-        let notify = {
+        let notifier = {
             let mut queue = self.queue.lock();
             match mem::replace(&mut queue.phase, Phase::Draining) {
-                Phase::Open(notify) | Phase::CancelRequested(notify) => notify,
+                notifier @ (Phase::PerTurnOpen(_)
+                | Phase::PerTurnClosing(_)
+                | Phase::WakeArmed(_)
+                | Phase::WakePending(_)
+                | Phase::WakeClosingArmed(_)
+                | Phase::WakeClosingPending(_)) => notifier,
                 Phase::Draining => return,
                 Phase::Closed => {
                     queue.phase = Phase::Closed;
@@ -272,20 +636,20 @@ impl Inbox {
         };
 
         let mut finish_on_unwind = mem::DropGuard::new(
-            (self, drop_tasks, Some(notify)),
-            |(inbox, mut drop_tasks, mut notify)| {
-                inbox.drain_until_closed(&mut drop_tasks, &mut notify);
+            (self, drop_tasks, Some(notifier)),
+            |(inbox, mut drop_tasks, mut notifier)| {
+                inbox.drain_until_closed(&mut drop_tasks, &mut notifier);
             },
         );
-        let (inbox, drop_tasks, notify) = &mut *finish_on_unwind;
-        inbox.drain_until_closed(drop_tasks, notify);
+        let (inbox, drop_tasks, notifier) = &mut *finish_on_unwind;
+        inbox.drain_until_closed(drop_tasks, notifier);
         mem::DropGuard::dismiss(finish_on_unwind);
     }
 
     fn drain_until_closed(
         &self,
         drop_tasks: &mut impl FnMut() -> DroppedTasks,
-        notify: &mut Option<Notify>,
+        notifier: &mut Option<Phase>,
     ) {
         loop {
             let dropped = drop_tasks();
@@ -296,9 +660,9 @@ impl Inbox {
                     DroppedTasks::None if messages.is_empty() => {
                         self.closed.store(true, Release);
                         queue.phase = Phase::Closed;
-                        let notify = notify.take();
+                        let notifier = notifier.take();
                         drop(queue);
-                        drop(notify);
+                        drop(notifier);
                         return;
                     }
                     DroppedTasks::None | DroppedTasks::Some => messages,
@@ -320,19 +684,36 @@ struct HandleGuard(Arc<Inbox>);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        let notify = {
-            let queue = self.0.queue.lock();
+        let call = {
+            let mut queue = self.0.queue.lock();
             let may_be_finished = queue.handles.strong_count() == 0 && queue.messages.is_empty();
-            match &queue.phase {
-                Phase::Open(notify) if may_be_finished => Some(notify.clone()),
-                Phase::Open(_) | Phase::CancelRequested(_) | Phase::Draining | Phase::Closed => {
-                    None
+            if may_be_finished {
+                match &mut queue.phase {
+                    Phase::PerTurnOpen(notify) => {
+                        NotifyCall::PerTurn(notify.clone(), LocalDispatch::Normal)
+                    }
+                    Phase::WakeArmed(_) => {
+                        let Phase::WakeArmed(wake) =
+                            mem::replace(&mut queue.phase, Phase::Draining)
+                        else {
+                            unreachable!();
+                        };
+                        let call = NotifyCall::Wake(wake.clone());
+                        queue.phase = Phase::WakePending(wake);
+                        call
+                    }
+                    Phase::WakePending(_)
+                    | Phase::PerTurnClosing(_)
+                    | Phase::WakeClosingArmed(_)
+                    | Phase::WakeClosingPending(_)
+                    | Phase::Draining
+                    | Phase::Closed => NotifyCall::None,
                 }
+            } else {
+                NotifyCall::None
             }
         };
-        if let Some(notify) = notify {
-            notify(LocalDispatch::Normal);
-        }
+        call.fire();
     }
 }
 
@@ -360,8 +741,6 @@ impl SessionHandle {
 
     /// Cancels every task. Their futures are dropped in the session's next turn.
     pub(crate) fn cancel_all(self) {
-        if let Some(notify) = self.0.0.start_closing() {
-            notify(LocalDispatch::Normal);
-        }
+        self.0.0.start_closing().fire();
     }
 }

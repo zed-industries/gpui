@@ -89,7 +89,6 @@ itertools.workspace = true
 jiff.workspace = true
 log.workspace = true
 num_cpus = "1.13"
-parking = "2.0.0"
 parking_lot.workspace = true
 postage = { workspace = true, features = ["blocking"], optional = true }
 proptest = { workspace = true, optional = true }
@@ -121,7 +120,6 @@ thiserror.workspace = true
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
 hdrhistogram = { workspace = true, optional = true }
-waker-fn = "1.2.0"
 lyon_path = "1.0.19"
 pin-project = "1.1.10"
 spin.workspace = true

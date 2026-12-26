@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler};
+use crate::{Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler};
 use futures::{FutureExt, channel::oneshot};
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use std::{
@@ -11,10 +11,12 @@ use std::{
 
 // This is what keeps local futures on their thread.
 assert_not_impl_any!(LocalSession: Send, Sync);
+assert_not_impl_any!(LocalSession<Coalesced>: Send, Sync);
 assert_not_impl_any!(SessionState: Send, Sync);
 assert_not_impl_any!(Turn<'static>: Send, Sync);
 assert_not_impl_any!(LocalExecutor: Send, Sync);
 assert_impl_all!(SessionSeed: Send);
+assert_impl_all!(SessionSeed<Coalesced>: Send);
 assert_impl_all!(DedicatedExecutor: Send, Sync);
 assert_impl_all!(Task<i32>: Send, Sync, Unpin, panic::UnwindSafe, panic::RefUnwindSafe);
 assert_not_impl_any!(Task<Rc<i32>>: Send, Sync);
@@ -2148,4 +2150,166 @@ fn idle_turn_deadlines_and_put_back_follow_scheduler_clock() {
         session.next_turn(TurnKind::Idle).unwrap().run();
         assert_eq!(woken.now_or_never(), Some("woken"));
     }
+}
+
+#[test]
+fn idle_queue_queries_track_count_and_earliest_deadline() {
+    let runtime = TestRuntime::new(Default::default());
+    let scheduler: Arc<dyn Scheduler> = runtime.scheduler().clone();
+    let clock = runtime.scheduler().clock();
+    let session = LocalSession::new(scheduler, |_| {});
+    let executor = session.executor();
+
+    assert_eq!(session.pending_idle_turns(), 0);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
+
+    executor.spawn(async {}).detach();
+    assert_eq!(session.pending_idle_turns(), 0);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
+
+    executor.spawn_when_idle(None, async {}).detach();
+    assert_eq!(session.pending_idle_turns(), 1);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Untimed);
+
+    let start = clock.now();
+    executor
+        .spawn_when_idle(Some(Duration::from_millis(50)), async {})
+        .detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_millis(10)), async {})
+        .detach();
+    assert_eq!(session.pending_idle_turns(), 3);
+    assert_eq!(
+        session.next_idle_turn(),
+        NextIdleTurn::Deadline(start + Duration::from_millis(10))
+    );
+
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert_eq!(session.pending_idle_turns(), 2);
+    assert_eq!(
+        session.next_idle_turn(),
+        NextIdleTurn::Deadline(start + Duration::from_millis(50))
+    );
+
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert_eq!(session.pending_idle_turns(), 1);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Untimed);
+
+    // Equal deadlines tie-break in FIFO order, and `TurnKind::Any` preserves submission order
+    // across normal, untimed-idle, and timed-idle buckets (with put-back turns staying ahead).
+    session.next_turn(TurnKind::Any).unwrap().run();
+    session.next_turn(TurnKind::Any).unwrap().run();
+    assert_eq!(session.pending_idle_turns(), 0);
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let push = |label: &'static str| {
+        let log = log.clone();
+        async move { log.borrow_mut().push(label) }
+    };
+    executor
+        .spawn_when_idle(Some(Duration::from_millis(20)), push("timed-1"))
+        .detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_millis(20)), push("timed-2"))
+        .detach();
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert_eq!(*log.borrow(), ["timed-1", "timed-2"]);
+    log.borrow_mut().clear();
+
+    executor
+        .spawn_when_idle(Some(Duration::from_millis(30)), push("any-timed"))
+        .detach();
+    executor.spawn(push("any-normal")).detach();
+    executor.spawn_when_idle(None, push("any-untimed")).detach();
+    drop(session.next_turn(TurnKind::Idle).unwrap());
+    while let Some(turn) = session.next_turn(TurnKind::Any) {
+        turn.run();
+    }
+    assert_eq!(*log.borrow(), ["any-timed", "any-normal", "any-untimed"]);
+
+    session.close();
+    assert_eq!(session.pending_idle_turns(), 0);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
+}
+
+#[test]
+fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let session = LocalSession::with_wake(scheduler(), {
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let executor = session.executor();
+
+    for _ in 0..4 {
+        executor.spawn(async {}).detach();
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Draining only one turn leaves three queued, so `rearm_wake` keeps the wake coalesced.
+    session.turn();
+    assert_eq!(session.rearm_wake(), WakeStatus::MoreWork);
+    executor.spawn(async {}).detach();
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // If wake delivery failed while work remains, `reset_wake` lets the next enqueue wake again.
+    session.reset_wake();
+    executor.spawn(async {}).detach();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    while let Some(turn) = session.next_turn(TurnKind::Any) {
+        turn.run();
+    }
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+
+    executor.spawn(async {}).detach();
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    session.turn();
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+
+    // verify dedicated `with_wake` closes when its last handle drops and `rearm_wake` checks unused state.
+    let dedicated_wakes = Arc::new(AtomicUsize::new(0));
+    let (dedicated, seed) = DedicatedExecutor::with_wake(scheduler(), {
+        let dedicated_wakes = dedicated_wakes.clone();
+        move || {
+            dedicated_wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let dedicated_session = seed.start();
+    let send_exec = dedicated_session.executor().to_send();
+    drop(dedicated);
+    // `DedicatedExecutor::drop` requested cancellation.
+    assert_eq!(dedicated_wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(dedicated_session.rearm_wake(), WakeStatus::MoreWork);
+    dedicated_session.turn();
+    assert!(dedicated_session.is_closed());
+    drop(send_exec);
+}
+
+#[test]
+fn rearm_wake_keeps_seeded_session_open_while_local_executor_exists() {
+    let (handle, seed) = SessionSeed::with_wake(SessionId::next(), scheduler(), || {});
+    let session = seed.start();
+    let executor = session.executor();
+    drop(handle);
+
+    session.turn();
+    assert!(!session.is_closed());
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+    assert!(!session.is_closed());
+
+    let task = executor.spawn(async { 99 });
+    session.turn();
+    assert_eq!(task.now_or_never(), Some(99));
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+    assert!(!session.is_closed());
+
+    drop(executor);
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+    assert!(session.is_closed());
 }

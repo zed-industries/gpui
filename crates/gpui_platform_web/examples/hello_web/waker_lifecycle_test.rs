@@ -4,7 +4,7 @@
 //! post foreground work through the production dispatcher.
 
 use gpui::{BackgroundExecutor, ForegroundExecutor};
-use gpui_platform_web::WebDispatcher;
+use gpui_platform_web::{WebDispatcher, WebForegroundSession};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -15,6 +15,7 @@ fn main() {}
 
 #[wasm_bindgen]
 pub struct WakerLifecycle {
+    _foreground_session: WebForegroundSession,
     foreground: ForegroundExecutor,
     background: BackgroundExecutor,
     submitted: Arc<AtomicUsize>,
@@ -33,9 +34,11 @@ impl WakerLifecycle {
     pub fn new() -> Self {
         let window = web_sys::window().expect("browser window");
         let dispatcher = Arc::new(WebDispatcher::new(window, true));
-        let foreground = ForegroundExecutor::new(dispatcher);
+        let foreground_session = dispatcher.foreground_session();
+        let foreground = foreground_session.executor().clone();
         let background = foreground.background_executor();
         Self {
+            _foreground_session: foreground_session,
             foreground,
             background,
             submitted: Arc::new(AtomicUsize::new(0)),

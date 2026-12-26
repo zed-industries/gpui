@@ -23,7 +23,7 @@ use gpui::{
     WindowParams,
 };
 use gpui_platform_apple::{
-    AppleActivity, AppleDispatcher, keychain, main_thread_marker,
+    AppleActivity, AppleForegroundSession, keychain, main_thread_marker,
     process_info::{self, ProcessInfoObserver},
 };
 use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
@@ -48,6 +48,7 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
+    _foreground_session: AppleForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
@@ -65,13 +66,15 @@ impl Default for IosPlatform {
 
 impl IosPlatform {
     pub fn new() -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let foreground_session = AppleForegroundSession::new();
+        let foreground_executor = foreground_session.executor().clone();
 
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         let state = Rc::new(IosPlatformState {
             application: IosApplicationState::default(),
+            _foreground_session: foreground_session,
             foreground_executor,
             text_system,
             thermal_observer: RefCell::new(None),

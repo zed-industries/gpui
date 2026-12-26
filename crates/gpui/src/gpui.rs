@@ -116,8 +116,9 @@ pub use gpui_macros::{
     register_action, test, visibility_style_methods,
 };
 pub use gpui_scheduler::{
-    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
-    LocalExecutor as SchedulerLocalExecutor, Priority, RunnableMeta, Task, ThreadPriority, Timer,
+    Coalesced, DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant, LocalDispatch,
+    LocalExecutor as SchedulerLocalExecutor, NextIdleTurn, NotifyMode, PerTurn, Priority,
+    RunnableMeta, Task, ThreadPriority, Timer, TurnKind, WakeStatus,
 };
 pub use gpui_shared_string::SharedString;
 pub use gpui_util::arc_cow::ArcCow;
@@ -275,6 +276,7 @@ pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
 pub use platform::{RunnableVariant, TimerResolutionGuard};
 #[cfg(any(test, feature = "test-support"))]
 pub use platform::{TestPlatform, TestWindow};
+pub use platform_scheduler::ForegroundSession;
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

@@ -42,10 +42,12 @@ last context on a standalone scheduler cancels all pending tasks without
 running them.
 
 Cloning a context keeps its app and foreground session. Use `cx.new_app()`
-for a separate app on the same scheduler. Pass `cx.scheduler().clone()` to a
-test dependency that needs to share the virtual clock and task queue.
+for a separate app on the same test driver, or pass `cx.driver().clone()` to
+`TestAppContext::builder().with_driver(...)` when joining an existing driver
+without sharing runtime ownership. Pass `cx.scheduler().clone()` to a `Send`
+test dependency that only needs the virtual clock and background task queue.
 `TestAppContext::builder().with_seed(42).build()` creates an independent
-scheduler with a fixed seed.
+driver and scheduler with a fixed seed.
 
 Use `VisualTestContext` to test window behavior or rendered elements.
 `cx.add_empty_window()` returns an owned visual context. `cx.add_window_view()`

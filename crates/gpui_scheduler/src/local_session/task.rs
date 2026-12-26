@@ -486,8 +486,16 @@ unsafe fn release_ref_slow(raw: NonNull<TaskHeader>) {
 
         // Last remaining `REF_ONE` while `!(CLOSING_STAGE | FUTURE_GONE)`: task is now abandoned.
         // Keep our `REF_ONE` and atomically set `CANCELLED | QUEUED` to clean up on the session thread.
+        //
+        // Termination invariant: pushing `TaskRef` into a `Closed` inbox drops it synchronously via
+        // `drop_queued` -> `release_ref`, which would re-enter this branch if `inbox` could already
+        // be `Closed` here. That cannot happen because `Inbox` only enters `Phase::Closed` after
+        // `SessionState::close` (or `SessionSeed::drop`) has either set `CLOSING_STAGE | FUTURE_GONE`
+        // on every task or left an actively polling task pinned by `run`'s `active_guard` `REF_ONE`
+        // (`REF_MASK >= 2 * REF_ONE` for any other ref drop, exiting in the branch above).
         debug_assert!(current & QUEUED == 0);
         debug_assert!(current & SESSION_OWNED != 0);
+        debug_assert!(!header.inbox.is_closed());
         let next = current | CANCELLED | QUEUED;
         let inbox = header.inbox.clone();
         match header
@@ -518,6 +526,11 @@ unsafe fn schedule_by_ref(raw: NonNull<TaskHeader>) {
             return;
         }
         if current & QUEUED != 0 {
+            // Load-bearing no-op RMW: a plain `Acquire` load does not enter `state`'s
+            // modification order, so `run`'s `fetch_and(!QUEUED, AcqRel)` could miss
+            // writes published before `wake_by_ref()`. This `AcqRel` CAS either lands
+            // before `fetch_and(!QUEUED)` (synchronizing-with the queued poll) or fails
+            // after it and loops to enqueue a new turn.
             match header
                 .state
                 .compare_exchange_weak(current, current, AcqRel, Acquire)
@@ -758,6 +771,46 @@ where
         }
     }
 
+    /// Cancels `raw` on `session`'s thread and releases `active_guard`'s finished `REF_ONE` token.
+    ///
+    /// # Safety
+    ///
+    /// - `raw` must point to `header` of a live `TaskCell<S, F, T>` belonging to `session`.
+    /// - `active_guard` must own 1 `REF_ONE` token on `raw`.
+    /// - No reference into `Stage` may be active on the stack.
+    unsafe fn finish_cancelled_turn(
+        raw: NonNull<TaskHeader>,
+        session: &Rc<SessionState>,
+        active_guard: mem::DropGuard<NonNull<TaskHeader>, fn(NonNull<TaskHeader>)>,
+    ) {
+        // SAFETY: Caller guarantees `Stage` is unborrowed on `session`'s thread and `active_guard` holds `REF_ONE`.
+        unsafe { Self::cancel_on_session(raw, session) };
+        mem::DropGuard::dismiss(active_guard);
+        // SAFETY: `cancel_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
+        unsafe { release_finished_ref(raw) };
+    }
+
+    /// Completes `raw` on `session`'s thread with `result` and releases `active_guard`'s finished
+    /// `REF_ONE` token.
+    ///
+    /// # Safety
+    ///
+    /// - `raw` must point to `header` of a live `TaskCell<S, F, T>` belonging to `session`.
+    /// - `active_guard` must own 1 `REF_ONE` token on `raw`.
+    /// - No reference into `Stage` may be active on the stack.
+    unsafe fn finish_completed_turn(
+        raw: NonNull<TaskHeader>,
+        session: &Rc<SessionState>,
+        result: thread::Result<T>,
+        active_guard: mem::DropGuard<NonNull<TaskHeader>, fn(NonNull<TaskHeader>)>,
+    ) {
+        // SAFETY: Caller guarantees `Stage` is unborrowed on `session`'s thread and `active_guard` holds `REF_ONE`.
+        unsafe { Self::complete_on_session(raw, session, result) };
+        mem::DropGuard::dismiss(active_guard);
+        // SAFETY: `complete_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
+        unsafe { release_finished_ref(raw) };
+    }
+
     /// Executes one turn for `raw` on `session`'s thread, adopting any unstarted factory and
     /// polling or cancelling the future.
     ///
@@ -767,10 +820,11 @@ where
     /// - The caller must transfer ownership of a queued `TaskRef`'s `QUEUED` state and 1 `REF_ONE`
     ///   token to this call.
     unsafe fn run(raw: NonNull<TaskHeader>, session: &Rc<SessionState>) {
-        let active_guard = mem::DropGuard::new(raw, |raw| {
-            // SAFETY: `active_guard` owns the queued `REF_ONE` transferred from `TaskRef::run`.
-            unsafe { release_ref(raw) };
-        });
+        let active_guard: mem::DropGuard<NonNull<TaskHeader>, fn(NonNull<TaskHeader>)> =
+            mem::DropGuard::new(raw, |raw| {
+                // SAFETY: `active_guard` owns the queued `REF_ONE` transferred from `TaskRef::run`.
+                unsafe { release_ref(raw) };
+            });
         // SAFETY: `active_guard` keeps `raw` alive throughout `run`, and `raw` belongs to `session`.
         let (header, current_poll) = unsafe {
             let header = raw.as_ref();
@@ -794,10 +848,7 @@ where
             }
             if state & CANCELLED != 0 || session.is_closed() {
                 // SAFETY: On `session`'s thread with `poll_state == Idle` and `active_guard` live.
-                unsafe { Self::cancel_on_session(raw, session) };
-                mem::DropGuard::dismiss(active_guard);
-                // SAFETY: `cancel_on_session` set `FUTURE_GONE`, and we transfer `active_guard`'s `REF_ONE`.
-                unsafe { release_finished_ref(raw) };
+                unsafe { Self::finish_cancelled_turn(raw, session, active_guard) };
                 return;
             }
             state
@@ -810,10 +861,10 @@ where
             };
             let mut current = header.state.load(Relaxed);
             loop {
-                if current & (CLOSING_STAGE | FUTURE_GONE) != 0 {
-                    header.state.fetch_and(!QUEUED, AcqRel);
-                    return;
-                }
+                // Only the `TaskRef` owner (`run` or `drop_queued`) can clear `UNSTARTED` or set
+                // `CLOSING_STAGE` on an unstarted task.
+                debug_assert_eq!(current & UNSTARTED, UNSTARTED);
+                debug_assert_eq!(current & (CLOSING_STAGE | FUTURE_GONE), 0);
                 let cancelling = current & CANCELLED != 0 || closed;
                 let set = if cancelling {
                     CLOSING_STAGE
@@ -876,10 +927,9 @@ where
                 Ok(future) => future,
                 Err(payload) => {
                     // SAFETY: `Stage` is `Empty` on `session`'s thread and `active_guard` is live.
-                    unsafe { Self::complete_on_session(raw, session, Err(payload)) };
-                    mem::DropGuard::dismiss(active_guard);
-                    // SAFETY: `complete_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                    unsafe { release_finished_ref(raw) };
+                    unsafe {
+                        Self::finish_completed_turn(raw, session, Err(payload), active_guard)
+                    };
                     return;
                 }
             };
@@ -891,10 +941,7 @@ where
 
             if header.state.load(Acquire) & CANCELLED != 0 || session.is_closed() {
                 // SAFETY: No borrow of `Stage` is active on `session`'s thread and `active_guard` is live.
-                unsafe { Self::cancel_on_session(raw, session) };
-                mem::DropGuard::dismiss(active_guard);
-                // SAFETY: `cancel_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                unsafe { release_finished_ref(raw) };
+                unsafe { Self::finish_cancelled_turn(raw, session, active_guard) };
                 return;
             }
         }
@@ -927,18 +974,12 @@ where
         match poll_outcome {
             Ok(Poll::Ready(output)) => {
                 // SAFETY: `poll` returned so `Stage` is unborrowed on `session`'s thread, and `active_guard` is live.
-                unsafe { Self::complete_on_session(raw, session, Ok(output)) };
-                mem::DropGuard::dismiss(active_guard);
-                // SAFETY: `complete_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                unsafe { release_finished_ref(raw) };
+                unsafe { Self::finish_completed_turn(raw, session, Ok(output), active_guard) };
                 return;
             }
             Err(payload) => {
                 // SAFETY: `poll` returned so `Stage` is unborrowed on `session`'s thread, and `active_guard` is live.
-                unsafe { Self::complete_on_session(raw, session, Err(payload)) };
-                mem::DropGuard::dismiss(active_guard);
-                // SAFETY: `complete_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                unsafe { release_finished_ref(raw) };
+                unsafe { Self::finish_completed_turn(raw, session, Err(payload), active_guard) };
                 return;
             }
             Ok(Poll::Pending) => {
@@ -947,10 +988,7 @@ where
                 let after_state = header.state.load(Acquire);
                 if after_state & CANCELLED != 0 || session.is_closed() {
                     // SAFETY: `poll_state` is `Idle` on `session`'s thread and `active_guard` is live.
-                    unsafe { Self::cancel_on_session(raw, session) };
-                    mem::DropGuard::dismiss(active_guard);
-                    // SAFETY: `cancel_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                    unsafe { release_finished_ref(raw) };
+                    unsafe { Self::finish_cancelled_turn(raw, session, active_guard) };
                     return;
                 } else if after_poll == PollState::RunningWoken {
                     mem::DropGuard::dismiss(active_guard);
@@ -959,10 +997,7 @@ where
                     return;
                 } else if (after_state & REF_MASK) == REF_ONE {
                     // SAFETY: `poll_state` is `Idle` on `session`'s thread and `active_guard` is live.
-                    unsafe { Self::cancel_on_session(raw, session) };
-                    mem::DropGuard::dismiss(active_guard);
-                    // SAFETY: `cancel_on_session` set `FUTURE_GONE`, transferring `active_guard`'s `REF_ONE`.
-                    unsafe { release_finished_ref(raw) };
+                    unsafe { Self::finish_cancelled_turn(raw, session, active_guard) };
                     return;
                 }
             }
@@ -1008,7 +1043,8 @@ where
         // SAFETY: Caller (`TaskRef::drop`) holds 1 `REF_ONE` keeping `raw` alive until released below.
         let header = unsafe { raw.as_ref() };
         let mut current = header.state.load(Acquire);
-        while current & UNSTARTED != 0 && current & (CLOSING_STAGE | FUTURE_GONE) == 0 {
+        while current & UNSTARTED != 0 {
+            debug_assert_eq!(current & (CLOSING_STAGE | FUTURE_GONE), 0);
             let next = (current | CLOSING_STAGE) & !UNSTARTED;
             match header
                 .state
@@ -1140,6 +1176,38 @@ where
         unsafe { *out_ptr = Poll::Ready(result) };
     }
 
+    /// Drops any cleared awaiter or unclaimed output after transitioning `DETACHED` (`0 -> 1`) and
+    /// `AWAITER` (`1 -> 0`), then releases `SessionTask`'s `REF_ONE` token.
+    ///
+    /// # Safety
+    ///
+    /// - `raw` must point to `header` of a live `TaskCell<S, F, T>`.
+    /// - `prev` must be the previous `state` word returned by an `AcqRel` CAS that set `DETACHED`
+    ///   (from `0 -> 1`) and cleared `AWAITER` while `REGISTERING == 0`.
+    /// - The caller must transfer ownership of `SessionTask`'s `REF_ONE` token to this call.
+    unsafe fn release_detached_handle(raw: NonNull<TaskHeader>, prev: u64) {
+        let release = mem::DropGuard::new(raw, |raw| {
+            // SAFETY: Transfers `SessionTask`'s `REF_ONE` after awaiter/output cleanup finishes.
+            unsafe {
+                if prev & (CLOSING_STAGE | FUTURE_GONE) != 0 {
+                    release_finished_ref(raw);
+                } else {
+                    release_ref(raw);
+                }
+            }
+        });
+        if prev & AWAITER != 0 {
+            // SAFETY: Caller cleared `AWAITER` (`1 -> 0`) while `REGISTERING == 0` (`AcqRel`).
+            drop(unsafe { (*raw.as_ref().awaiter.get()).take() });
+        }
+        if prev & OUTPUT_READY != 0 {
+            // SAFETY: `OUTPUT_READY` was set before `DETACHED` (`AcqRel`), giving exclusive ownership.
+            let old_stage = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
+            drop(old_stage);
+        }
+        drop(release);
+    }
+
     /// Consumes the unique `SessionTask<T>` without cancelling the task, cleaning up any registered
     /// awaiter or unconsumed output and releasing `SessionTask`'s `REF_ONE` token.
     ///
@@ -1149,7 +1217,7 @@ where
     /// - The caller must consume the unique `SessionTask<T>` (`DETACHED == 0`, `REGISTERING == 0`)
     ///   and transfer ownership of its `REF_ONE` token to this call.
     unsafe fn detach_task(raw: NonNull<TaskHeader>) {
-        // SAFETY: Caller (`SessionTask::detach`) owns `SessionTask`'s `REF_ONE` until `release` drops.
+        // SAFETY: Caller (`SessionTask::detach`) owns `SessionTask`'s `REF_ONE` until released below.
         let header = unsafe { raw.as_ref() };
         let mut current = header.state.load(Relaxed);
         let prev = loop {
@@ -1163,26 +1231,8 @@ where
                 Err(actual) => current = actual,
             }
         };
-        let release = mem::DropGuard::new(raw, |raw| {
-            // SAFETY: Transfers `SessionTask`'s `REF_ONE` after awaiter/output cleanup finishes.
-            unsafe {
-                if prev & (CLOSING_STAGE | FUTURE_GONE) != 0 {
-                    release_finished_ref(raw);
-                } else {
-                    release_ref(raw);
-                }
-            }
-        });
-        if prev & AWAITER != 0 {
-            // SAFETY: We cleared `AWAITER` (`1 -> 0`) while `REGISTERING == 0` (`AcqRel`).
-            drop(unsafe { (*header.awaiter.get()).take() });
-        }
-        if prev & OUTPUT_READY != 0 {
-            // SAFETY: `OUTPUT_READY` was set before `DETACHED` (`AcqRel`), giving exclusive ownership.
-            let old_stage = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
-            drop(old_stage);
-        }
-        drop(release);
+        // SAFETY: The CAS above set `DETACHED` and cleared `AWAITER` (`AcqRel`), transferring `SessionTask`'s `REF_ONE`.
+        unsafe { Self::release_detached_handle(raw, prev) };
     }
 
     /// Consumes the unique `SessionTask<T>` and cancels the task, scheduling cleanup on the session
@@ -1211,6 +1261,14 @@ where
             }
         };
         if prev & (CLOSING_STAGE | FUTURE_GONE | QUEUED) == 0 {
+            // If `inbox` is already `Closed`, this task is either `UNSTARTED` (retired directly by
+            // `drop_queued`) or actively polling under `run`'s `active_guard` (`REF_MASK >= 2 * REF_ONE`),
+            // so synchronous `drop_queued` -> `release_ref` terminates in one step; see `release_ref_slow`.
+            debug_assert!(
+                !header.inbox.is_closed()
+                    || (prev & UNSTARTED != 0)
+                    || (prev & REF_MASK) >= 2 * REF_ONE
+            );
             if prev & AWAITER != 0 {
                 let push_guard = mem::DropGuard::new(raw, |raw| {
                     // SAFETY: `SessionTask`'s `REF_ONE` is still held until transferred into `TaskRef(raw)`.
@@ -1227,26 +1285,8 @@ where
             return;
         }
 
-        let release = mem::DropGuard::new(raw, |raw| {
-            // SAFETY: Transfers `SessionTask`'s `REF_ONE` after awaiter/output cleanup finishes.
-            unsafe {
-                if prev & (CLOSING_STAGE | FUTURE_GONE) != 0 {
-                    release_finished_ref(raw);
-                } else {
-                    release_ref(raw);
-                }
-            }
-        });
-        if prev & AWAITER != 0 {
-            // SAFETY: We cleared `AWAITER` (`1 -> 0`) while `REGISTERING == 0` (`AcqRel`).
-            drop(unsafe { (*header.awaiter.get()).take() });
-        }
-        if prev & OUTPUT_READY != 0 {
-            // SAFETY: `OUTPUT_READY` was set before `DETACHED` (`AcqRel`), giving exclusive ownership.
-            let old_stage = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
-            drop(old_stage);
-        }
-        drop(release);
+        // SAFETY: The CAS above set `DETACHED` and cleared `AWAITER` (`AcqRel`), transferring `SessionTask`'s `REF_ONE`.
+        unsafe { Self::release_detached_handle(raw, prev) };
     }
 
     /// Reconstructs and drops `Box<TaskCell<S, F, T>>` once all lifetime tokens have reached 0.

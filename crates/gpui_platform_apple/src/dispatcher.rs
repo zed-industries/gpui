@@ -1,5 +1,8 @@
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
-use gpui::{ActivityGuard, PlatformDispatcher, Priority, RunnableVariant, ThreadPriority};
+use gpui::{
+    ActivityGuard, BackgroundExecutor, ForegroundExecutor, ForegroundSession, PlatformDispatcher,
+    Priority, RunnableVariant, ThreadPriority,
+};
 use gpui_util::ResultExt;
 use mach2::{
     kern_return::KERN_SUCCESS,
@@ -14,13 +17,113 @@ use mach2::{
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString, NSThread};
-use std::{ffi::c_void, ptr::NonNull, time::Duration};
+use std::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    ptr::NonNull,
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
+};
 
+struct AppleSessionSlot {
+    session: UnsafeCell<Weak<ForegroundSession>>,
+}
+
+// SAFETY: `session` is initialized, read, and reset to `Weak::new()` exclusively
+// on the main thread (`NSThread::isMainThread_class()`). Background threads only
+// clone and drop `Arc<AppleSessionSlot>` without accessing `session`, and `!Send`
+// `AppleForegroundSession` holds `Arc<AppleSessionSlot>` and resets `session` to
+// `Weak::new()` (whose `Drop` touches no `Rc` allocation) on the main thread before
+// any background thread can drop the final `Arc`.
+unsafe impl Send for AppleSessionSlot {}
+// SAFETY: See `Send` impl above.
+unsafe impl Sync for AppleSessionSlot {}
+
+/// Owns the main thread's foreground task session on macOS and iOS.
+pub struct AppleForegroundSession {
+    session: Rc<ForegroundSession>,
+    slot: Arc<AppleSessionSlot>,
+    executor: ForegroundExecutor,
+}
+
+impl AppleForegroundSession {
+    pub fn new() -> Self {
+        assert!(
+            NSThread::isMainThread_class(),
+            "AppleForegroundSession must be created on the main thread"
+        );
+        let dispatcher = Arc::new(AppleDispatcher::new());
+        let slot = Arc::new(AppleSessionSlot {
+            session: UnsafeCell::new(Weak::new()),
+        });
+        let session = Rc::new(ForegroundSession::new(dispatcher, {
+            let slot = Arc::downgrade(&slot);
+            move |_dispatch| {
+                if let Some(slot) = slot.upgrade() {
+                    let context = Arc::into_raw(slot) as *mut c_void;
+                    // SAFETY: `context` came from `Arc::into_raw` and is reclaimed
+                    // once by `turn_trampoline` on the main queue.
+                    unsafe {
+                        DispatchQueue::main().exec_async_f(context, turn_trampoline);
+                    }
+                }
+            }
+        }));
+        // SAFETY: We asserted `NSThread::isMainThread_class()` above, and no
+        // main-queue block can run concurrently while we are on the main thread.
+        unsafe {
+            *slot.session.get() = Rc::downgrade(&session);
+        }
+        let executor = session.executor();
+        Self {
+            session,
+            slot,
+            executor,
+        }
+    }
+
+    pub fn executor(&self) -> &ForegroundExecutor {
+        &self.executor
+    }
+}
+
+impl Default for AppleForegroundSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AppleForegroundSession {
+    fn drop(&mut self) {
+        debug_assert!(NSThread::isMainThread_class());
+        // SAFETY: `AppleForegroundSession` is `!Send` (owns `Rc<ForegroundSession>`)
+        // and constructed on the main thread, so `Drop` runs on the main thread.
+        // Resetting to `Weak::new()` releases the non-atomic weak count here before
+        // `self.slot` drops.
+        unsafe {
+            *self.slot.session.get() = Weak::new();
+        }
+        self.session.close();
+    }
+}
+
+#[doc(hidden)]
 pub struct AppleDispatcher;
 
 impl AppleDispatcher {
+    #[doc(hidden)]
     pub fn new() -> Self {
         Self
+    }
+
+    #[doc(hidden)]
+    pub fn background_executor() -> BackgroundExecutor {
+        #[expect(
+            deprecated,
+            reason = "constructs a standalone background executor without a main-thread session"
+        )]
+        BackgroundExecutor::new(Arc::new(Self::new()))
     }
 }
 
@@ -43,13 +146,6 @@ impl PlatformDispatcher for AppleDispatcher {
         unsafe {
             DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(queue_priority))
                 .exec_async_f(context, trampoline);
-        }
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-        unsafe {
-            DispatchQueue::main().exec_async_f(context, trampoline);
         }
     }
 
@@ -208,11 +304,25 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
     Ok(())
 }
 
+extern "C" fn turn_trampoline(context: *mut c_void) {
+    // SAFETY: `context` was created by `Arc::into_raw` in `AppleForegroundSession::new`,
+    // and `DispatchQueue::main()` invokes this trampoline on the main thread.
+    let slot = unsafe { Arc::from_raw(context as *const AppleSessionSlot) };
+    debug_assert!(NSThread::isMainThread_class());
+    // SAFETY: Running on the main thread; upgrading `Weak` avoids holding a
+    // reference into `slot.session` while user code runs inside `session.turn()`.
+    let session = unsafe { (*slot.session.get()).upgrade() };
+    if let Some(session) = session {
+        session.turn();
+    }
+}
+
 extern "C" fn trampoline(context: *mut c_void) {
+    // SAFETY: `context` came from `RunnableVariant::into_raw` in `dispatch` or `dispatch_after`.
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
 
-    let location = runnable.metadata().location;
-    let spawned = runnable.metadata().spawned;
+    let location = runnable.metadata().location();
+    let spawned = runnable.metadata().spawned();
     gpui::profiler::update_running_task(spawned, location);
     runnable.run();
     gpui::profiler::save_task_timing();
@@ -221,14 +331,12 @@ extern "C" fn trampoline(context: *mut c_void) {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn dedicated_thread_sets_user_interactive_qos() {
-        let foreground = gpui::ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
-        let task = foreground
-            .background_executor()
-            .spawn_dedicated_with_priority(ThreadPriority::UserInteractive, |_| async {
+        let background = AppleDispatcher::background_executor();
+        let task =
+            background.spawn_dedicated_with_priority(ThreadPriority::UserInteractive, |_| async {
                 let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
                 let mut relative = 0;
                 // SAFETY: Queries the current thread's own QoS class into valid locals.

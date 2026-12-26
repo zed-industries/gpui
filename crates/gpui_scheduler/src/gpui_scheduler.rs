@@ -19,7 +19,10 @@ pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, LocalExecutor,
     SendLocalExecutor, Task,
 };
-pub use local_session::{LocalSession, SessionSeed, Turn, TurnKind};
+pub use local_session::{
+    Coalesced, LocalSession, NextIdleTurn, NotifyMode, PerTurn, SessionSeed, Turn, TurnKind,
+    WakeStatus,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
@@ -170,6 +173,12 @@ pub trait Scheduler: Send + Sync {
 
     /// Remaining time in the current idle slice, if metered.
     fn idle_time_remaining(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Acquires an optional platform guard held while parking a thread with a
+    /// timeout, such as raised OS timer resolution on Windows.
+    fn prepare_timed_park(&self) -> Option<Box<dyn std::any::Any>> {
         None
     }
 
