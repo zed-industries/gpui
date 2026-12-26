@@ -902,38 +902,41 @@ impl WindowTextSystem {
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> ShapedLine {
-        debug_assert!(
-            text.find('\n').is_none(),
-            "text argument should not contain newlines"
-        );
+        self.shape_line_with_inline_capacity(text, font_size, runs, force_width)
+    }
 
-        let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
-        for run in runs {
-            if let Some(last_run) = decoration_runs.last_mut()
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
-            {
-                last_run.len += run.len as u32;
-                continue;
-            }
-            decoration_runs.push(DecorationRun {
-                len: run.len as u32,
-                color: run.color,
-                background_color: run.background_color,
-                underline: run.underline,
-                strikethrough: run.strikethrough,
-            });
-        }
-
-        let layout = self.layout_line(&text, font_size, runs, force_width);
+    /// Like [`Self::shape_line`], but stores up to `N` [`DecorationRun`]s inline.
+    ///
+    /// The optimal choice of `N` depends on the expected values of `runs`.
+    pub fn shape_line_with_inline_capacity<const N: usize>(
+        &self,
+        text: SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> ShapedLine<N> {
+        let layout = self.layout_shaped_line(&text, font_size, runs, force_width);
+        let decoration_runs = MergedDecorationRuns { runs }.collect();
 
         ShapedLine {
             layout,
             text,
             decoration_runs,
         }
+    }
+
+    fn layout_shaped_line(
+        &self,
+        text: &SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> Arc<LineLayout> {
+        debug_assert!(
+            text.find('\n').is_none(),
+            "text argument should not contain newlines"
+        );
+        self.layout_line(text, font_size, runs, force_width)
     }
 
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
@@ -1126,6 +1129,40 @@ impl WindowTextSystem {
     )]
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
+    }
+}
+
+struct MergedDecorationRuns<'a> {
+    runs: &'a [TextRun],
+}
+
+impl Iterator for MergedDecorationRuns<'_> {
+    type Item = DecorationRun;
+
+    fn next(&mut self) -> Option<DecorationRun> {
+        let (first, mut rest) = self.runs.split_first()?;
+        let mut len = first.len as u32;
+        while let Some((next, tail)) = rest.split_first()
+            && next.color == first.color
+            && next.underline == first.underline
+            && next.strikethrough == first.strikethrough
+            && next.background_color == first.background_color
+        {
+            len += next.len as u32;
+            rest = tail;
+        }
+        self.runs = rest;
+        Some(DecorationRun {
+            len,
+            color: first.color,
+            background_color: first.background_color,
+            underline: first.underline,
+            strikethrough: first.strikethrough,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::from(!self.runs.is_empty()), Some(self.runs.len()))
     }
 }
 

@@ -39,34 +39,48 @@ pub struct DecorationRun {
 }
 
 /// A line of text that has been shaped and decorated.
-#[derive(Clone, Default, Debug, Deref, DerefMut)]
-pub struct ShapedLine {
+///
+/// Up to `N` [`DecorationRun`]s are stored inline.
+#[derive(Clone, Default, Deref, DerefMut)]
+pub struct ShapedLine<const N: usize = 32> {
     #[deref]
     #[deref_mut]
     pub(crate) layout: Arc<LineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    pub(crate) decoration_runs: SmallVec<[DecorationRun; N]>,
 }
 
-impl ShapedLine {
+impl<const N: usize> std::fmt::Debug for ShapedLine<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        debug_shaped_line(&self.layout, &self.text, &self.decoration_runs, f)
+    }
+}
+
+fn debug_shaped_line(
+    layout: &Arc<LineLayout>,
+    text: &SharedString,
+    decoration_runs: &[DecorationRun],
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    f.debug_struct("ShapedLine")
+        .field("layout", layout)
+        .field("text", text)
+        .field("decoration_runs", &decoration_runs)
+        .finish()
+}
+
+impl<const N: usize> ShapedLine<N> {
     /// Returns a forward-only cursor for this shaped line.
-    pub fn cursor(&self) -> ShapedLineCursor<'_> {
-        assert_eq!(
-            self.len(),
-            self.text.len(),
-            "cannot split a shaped line with an adjusted length"
-        );
-        let byte_ordered = self.layout.is_byte_ordered();
+    pub fn cursor(&self) -> ShapedLineCursor<'_, N> {
+        self.cursor_with_inline_capacity()
+    }
+
+    /// Returns a forward-only cursor whose chunks store up to `M` decoration
+    /// runs inline.
+    pub fn cursor_with_inline_capacity<const M: usize>(&self) -> ShapedLineCursor<'_, M> {
         ShapedLineCursor {
-            line: self,
-            unordered_remainder: (!byte_ordered).then(|| self.clone()),
-            byte_index: 0,
-            run_index: 0,
-            glyph_index: 0,
-            decoration_index: 0,
-            decoration_offset: 0,
-            x_offset: px(0.),
+            inner: RawShapedLineCursor::new(&self.layout, &self.text, &self.decoration_runs),
         }
     }
 
@@ -86,16 +100,27 @@ impl ShapedLine {
     /// Override the len, useful if you're rendering text a
     /// as text b (e.g. rendering invisibles).
     pub fn with_len(mut self, len: usize) -> Self {
-        let layout = self.layout.as_ref();
-        self.layout = Arc::new(LineLayout {
-            font_size: layout.font_size,
-            width: layout.width,
-            ascent: layout.ascent,
-            descent: layout.descent,
-            runs: layout.runs.clone(),
-            len,
-        });
+        self.layout = line_layout_with_len(&self.layout, len);
         self
+    }
+
+    /// Converts this shaped line to store up to `M` decoration runs inline.
+    pub fn with_inline_capacity<const M: usize>(self) -> ShapedLine<M> {
+        let Self {
+            layout,
+            text,
+            decoration_runs,
+        } = self;
+        let decoration_runs = if decoration_runs.spilled() {
+            decorations_from_vec(decoration_runs.into_vec())
+        } else {
+            collect_decorations(None, &decoration_runs, None)
+        };
+        ShapedLine {
+            layout,
+            text,
+            decoration_runs,
+        }
     }
 
     /// Paint the line of text to the window.
@@ -108,14 +133,14 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        self.paint_with_underline_handler(
+        self.layout.paint(
             origin,
             line_height,
             align,
             align_width,
+            &self.decoration_runs,
             window,
             cx,
-            |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
     }
 
@@ -153,16 +178,16 @@ impl ShapedLine {
         align: TextAlign,
         align_width: Option<Pixels>,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Result<()> {
-        if !has_background(&self.decoration_runs) {
-            return Ok(());
-        }
-        paint_line_background(
-            self.layout
-                .placement(origin, line_height, align, align_width),
+        self.layout.paint_background(
+            origin,
+            line_height,
+            align,
+            align_width,
             &self.decoration_runs,
             window,
+            cx,
         )
     }
 
@@ -175,70 +200,180 @@ impl ShapedLine {
     /// - Decoration runs are partitioned at the boundary; a run that straddles it is
     ///   split into two with adjusted lengths.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
-    pub fn split_at(&self, byte_index: usize) -> (ShapedLine, ShapedLine) {
-        let (left_layout, right_layout) = self.layout.split_at(byte_index);
+    pub fn split_at(&self, byte_index: usize) -> (ShapedLine<N>, ShapedLine<N>) {
+        self.split_at_with_inline_capacity(byte_index)
+    }
 
-        // Partition decoration runs. A run straddling the boundary is split into two.
-        let mut left_decorations = SmallVec::new();
-        let mut right_decorations = SmallVec::new();
-        let mut decoration_offset = 0u32;
-        let split_point = byte_index as u32;
+    /// Like [`Self::split_at`], but stores up to `M` decoration runs inline in
+    /// each returned half.
+    pub fn split_at_with_inline_capacity<const M: usize>(
+        &self,
+        byte_index: usize,
+    ) -> (ShapedLine<M>, ShapedLine<M>) {
+        split_shaped_line(&self.layout, &self.text, &self.decoration_runs, byte_index)
+    }
+}
 
-        for decoration in &self.decoration_runs {
-            let run_end = decoration_offset + decoration.len;
+fn line_layout_with_len(layout: &LineLayout, len: usize) -> Arc<LineLayout> {
+    Arc::new(LineLayout {
+        font_size: layout.font_size,
+        width: layout.width,
+        ascent: layout.ascent,
+        descent: layout.descent,
+        runs: layout.runs.clone(),
+        len,
+    })
+}
 
-            if run_end <= split_point {
-                left_decorations.push(decoration.clone());
-            } else if decoration_offset >= split_point {
-                right_decorations.push(decoration.clone());
-            } else {
-                let left_len = split_point - decoration_offset;
-                let right_len = run_end - split_point;
-                left_decorations.push(DecorationRun {
-                    len: left_len,
-                    color: decoration.color,
-                    background_color: decoration.background_color,
-                    underline: decoration.underline,
-                    strikethrough: decoration.strikethrough,
-                });
-                right_decorations.push(DecorationRun {
-                    len: right_len,
-                    color: decoration.color,
-                    background_color: decoration.background_color,
-                    underline: decoration.underline,
-                    strikethrough: decoration.strikethrough,
-                });
-            }
+fn decorations_from_vec<const M: usize>(runs: Vec<DecorationRun>) -> SmallVec<[DecorationRun; M]> {
+    if runs.len() > M {
+        SmallVec::from_vec(runs)
+    } else {
+        collect_decorations(None, &runs, None)
+    }
+}
 
+fn collect_decorations<const M: usize>(
+    head: Option<DecorationRun>,
+    middle: &[DecorationRun],
+    tail: Option<DecorationRun>,
+) -> SmallVec<[DecorationRun; M]> {
+    let len = usize::from(head.is_some()) + middle.len() + usize::from(tail.is_some());
+    let mut runs = SmallVec::with_capacity(len);
+    if let Some(head) = head {
+        runs.push(head);
+    }
+    runs.extend(middle.iter().cloned());
+    if let Some(tail) = tail {
+        runs.push(tail);
+    }
+    runs
+}
+
+struct SplitDecorations<'a> {
+    left_prefix: &'a [DecorationRun],
+    left_tail: Option<DecorationRun>,
+    right_head: Option<DecorationRun>,
+    right_suffix: &'a [DecorationRun],
+}
+
+struct SplitParts<'a> {
+    left_layout: Arc<LineLayout>,
+    right_layout: Arc<LineLayout>,
+    left_text: SharedString,
+    right_text: SharedString,
+    decorations: SplitDecorations<'a>,
+}
+
+fn split_decoration_runs(
+    decoration_runs: &[DecorationRun],
+    byte_index: usize,
+) -> SplitDecorations<'_> {
+    let mut decoration_offset = 0u32;
+    let split_point = byte_index as u32;
+
+    for (index, decoration) in decoration_runs.iter().enumerate() {
+        let run_end = decoration_offset + decoration.len;
+
+        if run_end <= split_point {
             decoration_offset = run_end;
+            continue;
         }
 
-        // Split text
-        let left_text = if byte_index == self.text.len() {
-            self.text.clone()
-        } else {
-            SharedString::new(&self.text[..byte_index])
-        };
-        let right_text = if byte_index == 0 {
-            self.text.clone()
-        } else {
-            SharedString::new(&self.text[byte_index..])
-        };
+        if decoration_offset >= split_point {
+            return SplitDecorations {
+                left_prefix: &decoration_runs[..index],
+                left_tail: None,
+                right_head: None,
+                right_suffix: &decoration_runs[index..],
+            };
+        }
 
-        let left = ShapedLine {
-            layout: Arc::new(left_layout),
-            text: left_text,
-            decoration_runs: left_decorations,
+        let left_len = split_point - decoration_offset;
+        let right_len = run_end - split_point;
+        return SplitDecorations {
+            left_prefix: &decoration_runs[..index],
+            left_tail: Some(DecorationRun {
+                len: left_len,
+                color: decoration.color,
+                background_color: decoration.background_color,
+                underline: decoration.underline,
+                strikethrough: decoration.strikethrough,
+            }),
+            right_head: Some(DecorationRun {
+                len: right_len,
+                color: decoration.color,
+                background_color: decoration.background_color,
+                underline: decoration.underline,
+                strikethrough: decoration.strikethrough,
+            }),
+            right_suffix: &decoration_runs[index + 1..],
         };
-
-        let right = ShapedLine {
-            layout: Arc::new(right_layout),
-            text: right_text,
-            decoration_runs: right_decorations,
-        };
-
-        (left, right)
     }
+
+    SplitDecorations {
+        left_prefix: decoration_runs,
+        left_tail: None,
+        right_head: None,
+        right_suffix: &[],
+    }
+}
+
+fn split_line_parts<'a>(
+    layout: &LineLayout,
+    text: &SharedString,
+    decoration_runs: &'a [DecorationRun],
+    byte_index: usize,
+) -> SplitParts<'a> {
+    let (left_layout, right_layout) = layout.split_at(byte_index);
+    let decorations = split_decoration_runs(decoration_runs, byte_index);
+
+    let left_text = if byte_index == text.len() {
+        text.clone()
+    } else {
+        SharedString::new(&text[..byte_index])
+    };
+    let right_text = if byte_index == 0 {
+        text.clone()
+    } else {
+        SharedString::new(&text[byte_index..])
+    };
+
+    SplitParts {
+        left_layout: Arc::new(left_layout),
+        right_layout: Arc::new(right_layout),
+        left_text,
+        right_text,
+        decorations,
+    }
+}
+
+fn split_shaped_line<const M: usize>(
+    layout: &LineLayout,
+    text: &SharedString,
+    decoration_runs: &[DecorationRun],
+    byte_index: usize,
+) -> (ShapedLine<M>, ShapedLine<M>) {
+    let parts = split_line_parts(layout, text, decoration_runs, byte_index);
+    let left = ShapedLine {
+        layout: parts.left_layout,
+        text: parts.left_text,
+        decoration_runs: collect_decorations(
+            None,
+            parts.decorations.left_prefix,
+            parts.decorations.left_tail,
+        ),
+    };
+    let right = ShapedLine {
+        layout: parts.right_layout,
+        text: parts.right_text,
+        decoration_runs: collect_decorations(
+            parts.decorations.right_head,
+            parts.decorations.right_suffix,
+            None,
+        ),
+    };
+    (left, right)
 }
 
 /// Incrementally splits a [`ShapedLine`] at increasing UTF-8 byte boundaries.
@@ -247,10 +382,22 @@ impl ShapedLine {
 /// [`ShapedLine::split_at`]. Byte-ordered glyphs are advanced in linear time,
 /// copying each glyph and byte at most once; visually reordered glyphs fall
 /// back to the existing split operation.
-pub struct ShapedLineCursor<'a> {
-    line: &'a ShapedLine,
+pub struct ShapedLineCursor<'a, const N: usize = 32> {
+    inner: RawShapedLineCursor<'a>,
+}
+
+struct UnorderedRemainder {
+    layout: Arc<LineLayout>,
+    text: SharedString,
+    decoration_runs: Vec<DecorationRun>,
+}
+
+struct RawShapedLineCursor<'a> {
+    layout: &'a Arc<LineLayout>,
+    text: &'a SharedString,
+    decoration_runs: &'a [DecorationRun],
     /// Bidirectional shaping can put glyphs out of byte order.
-    unordered_remainder: Option<ShapedLine>,
+    unordered_remainder: Option<UnorderedRemainder>,
     byte_index: usize,
     run_index: usize,
     glyph_index: usize,
@@ -259,36 +406,117 @@ pub struct ShapedLineCursor<'a> {
     x_offset: Pixels,
 }
 
-impl<'a> ShapedLineCursor<'a> {
-    /// Takes the bytes since the previous boundary.
-    ///
-    /// Panics if the boundary precedes the previous one, exceeds the line's
-    /// length, or falls inside a UTF-8 character.
-    pub fn take_until(&mut self, byte_index: usize) -> ShapedLine {
+enum TakenDecorations<'a> {
+    Borrowed {
+        head: Option<DecorationRun>,
+        middle: &'a [DecorationRun],
+        tail: Option<DecorationRun>,
+    },
+    Owned(Vec<DecorationRun>),
+}
+
+impl TakenDecorations<'_> {
+    fn into_smallvec<const M: usize>(self) -> SmallVec<[DecorationRun; M]> {
+        match self {
+            Self::Borrowed { head, middle, tail } => collect_decorations(head, middle, tail),
+            Self::Owned(runs) => decorations_from_vec(runs),
+        }
+    }
+}
+
+impl<'a> RawShapedLineCursor<'a> {
+    fn new(
+        layout: &'a Arc<LineLayout>,
+        text: &'a SharedString,
+        decoration_runs: &'a [DecorationRun],
+    ) -> Self {
+        assert_eq!(
+            layout.len,
+            text.len(),
+            "cannot split a shaped line with an adjusted length"
+        );
+        let byte_ordered = layout.is_byte_ordered();
+        Self {
+            layout,
+            text,
+            decoration_runs,
+            unordered_remainder: (!byte_ordered).then(|| UnorderedRemainder {
+                layout: layout.clone(),
+                text: text.clone(),
+                decoration_runs: decoration_runs.to_vec(),
+            }),
+            byte_index: 0,
+            run_index: 0,
+            glyph_index: 0,
+            decoration_index: 0,
+            decoration_offset: 0,
+            x_offset: px(0.),
+        }
+    }
+
+    fn take_until_parts(
+        &mut self,
+        byte_index: usize,
+    ) -> (Arc<LineLayout>, SharedString, TakenDecorations<'a>) {
         assert!(
             byte_index >= self.byte_index,
             "split boundary moved backwards"
         );
         assert!(
-            byte_index <= self.line.len(),
+            byte_index <= self.layout.len,
             "split boundary exceeds line length"
         );
         assert!(
-            self.line.text.is_char_boundary(byte_index),
+            self.text.is_char_boundary(byte_index),
             "split boundary is not a UTF-8 character boundary"
         );
         let previous_index = self.byte_index;
         let previous_x = self.x_offset;
         if let Some(remainder) = &mut self.unordered_remainder {
-            let (piece, rest) = remainder.split_at(byte_index - previous_index);
-            *remainder = rest;
+            let SplitParts {
+                left_layout,
+                right_layout,
+                left_text,
+                right_text,
+                decorations,
+            } = split_line_parts(
+                &remainder.layout,
+                &remainder.text,
+                &remainder.decoration_runs,
+                byte_index - previous_index,
+            );
+            let mut left_decorations = Vec::with_capacity(
+                decorations.left_prefix.len() + usize::from(decorations.left_tail.is_some()),
+            );
+            left_decorations.extend_from_slice(decorations.left_prefix);
+            if let Some(tail) = decorations.left_tail {
+                left_decorations.push(tail);
+            }
+
+            let mut right_decorations = Vec::with_capacity(
+                usize::from(decorations.right_head.is_some()) + decorations.right_suffix.len(),
+            );
+            if let Some(head) = decorations.right_head {
+                right_decorations.push(head);
+            }
+            right_decorations.extend_from_slice(decorations.right_suffix);
+
+            *remainder = UnorderedRemainder {
+                layout: right_layout,
+                text: right_text,
+                decoration_runs: right_decorations,
+            };
             self.byte_index = byte_index;
-            self.x_offset = self.line.layout.x_for_index(byte_index);
-            return piece;
+            self.x_offset = self.layout.x_for_index(byte_index);
+            return (
+                left_layout,
+                left_text,
+                TakenDecorations::Owned(left_decorations),
+            );
         }
         let mut runs = Vec::new();
-        let mut next_x = self.line.layout.width;
-        while let Some(run) = self.line.layout.runs.get(self.run_index) {
+        let mut next_x = self.layout.width;
+        while let Some(run) = self.layout.runs.get(self.run_index) {
             let start = self.glyph_index;
             while let Some(glyph) = run.glyphs.get(self.glyph_index) {
                 if glyph.index >= byte_index {
@@ -318,49 +546,122 @@ impl<'a> ShapedLineCursor<'a> {
             self.run_index += 1;
             self.glyph_index = 0;
         }
-        let mut decorations = SmallVec::new();
-        while let Some(decoration) = self.line.decoration_runs.get(self.decoration_index)
-            && (self.decoration_offset < byte_index as u32
-                || (decoration.len == 0 && self.decoration_offset == byte_index as u32))
+        let (head, middle, tail) = self.take_decorations(previous_index, byte_index);
+        self.byte_index = byte_index;
+        self.x_offset = next_x;
+        (
+            Arc::new(LineLayout {
+                font_size: self.layout.font_size,
+                width: next_x - previous_x,
+                ascent: self.layout.ascent,
+                descent: self.layout.descent,
+                runs,
+                len: byte_index - previous_index,
+            }),
+            SharedString::new(&self.text[previous_index..byte_index]),
+            TakenDecorations::Borrowed { head, middle, tail },
+        )
+    }
+
+    fn take_decorations(
+        &mut self,
+        previous_index: usize,
+        byte_index: usize,
+    ) -> (
+        Option<DecorationRun>,
+        &'a [DecorationRun],
+        Option<DecorationRun>,
+    ) {
+        let prev = previous_index as u32;
+        let curr = byte_index as u32;
+        let mut head = None;
+
+        if self.decoration_offset < prev {
+            let Some(decoration) = self.decoration_runs.get(self.decoration_index) else {
+                return (None, &[], None);
+            };
+            let end = self.decoration_offset + decoration.len;
+            if prev == curr {
+                return (None, &[], None);
+            }
+            head = Some(DecorationRun {
+                len: end.min(curr) - prev,
+                color: decoration.color,
+                background_color: decoration.background_color,
+                underline: decoration.underline,
+                strikethrough: decoration.strikethrough,
+            });
+            if end <= curr {
+                self.decoration_index += 1;
+                self.decoration_offset = end;
+            } else {
+                return (head, &[], None);
+            }
+        }
+
+        let mid_start = self.decoration_index;
+        let mut tail = None;
+        while let Some(decoration) = self.decoration_runs.get(self.decoration_index)
+            && (self.decoration_offset < curr
+                || (decoration.len == 0 && self.decoration_offset == curr))
         {
             let end = self.decoration_offset + decoration.len;
-            let start = self.decoration_offset.max(previous_index as u32);
-            let len = end.min(byte_index as u32) - start;
-            if len > 0 || decoration.len == 0 {
-                decorations.push(DecorationRun {
-                    len,
+            if end <= curr {
+                self.decoration_index += 1;
+                self.decoration_offset = end;
+            } else {
+                tail = Some(DecorationRun {
+                    len: curr - self.decoration_offset,
                     color: decoration.color,
                     background_color: decoration.background_color,
                     underline: decoration.underline,
                     strikethrough: decoration.strikethrough,
                 });
-            }
-            if end <= byte_index as u32 {
-                self.decoration_index += 1;
-                self.decoration_offset = end;
-            } else {
                 break;
             }
         }
-        self.byte_index = byte_index;
-        self.x_offset = next_x;
-        ShapedLine {
-            layout: Arc::new(LineLayout {
-                font_size: self.line.layout.font_size,
-                width: next_x - previous_x,
-                ascent: self.line.layout.ascent,
-                descent: self.line.layout.descent,
-                runs,
-                len: byte_index - previous_index,
-            }),
-            text: SharedString::new(&self.line.text[previous_index..byte_index]),
-            decoration_runs: decorations,
-        }
+
+        (
+            head,
+            &self.decoration_runs[mid_start..self.decoration_index],
+            tail,
+        )
+    }
+}
+
+fn take_until_shaped_line<const M: usize>(
+    cursor: &mut RawShapedLineCursor<'_>,
+    byte_index: usize,
+) -> ShapedLine<M> {
+    let (layout, text, decorations) = cursor.take_until_parts(byte_index);
+    ShapedLine {
+        layout,
+        text,
+        decoration_runs: decorations.into_smallvec(),
+    }
+}
+
+impl<'a, const N: usize> ShapedLineCursor<'a, N> {
+    /// Takes the bytes since the previous boundary.
+    ///
+    /// Panics if the boundary precedes the previous one, exceeds the line's
+    /// length, or falls inside a UTF-8 character.
+    pub fn take_until(&mut self, byte_index: usize) -> ShapedLine<N> {
+        self.take_until_with_inline_capacity(byte_index)
+    }
+
+    /// Like [`Self::take_until`], but stores up to `M` decoration runs inline
+    /// in the returned [`ShapedLine`].
+    pub fn take_until_with_inline_capacity<const M: usize>(
+        &mut self,
+        byte_index: usize,
+    ) -> ShapedLine<M> {
+        take_until_shaped_line(&mut self.inner, byte_index)
     }
 
     /// Returns the original line's x position at the current boundary.
     pub fn x_offset(&self) -> Pixels {
-        self.x_offset
+        self.inner.x_offset
     }
 }
 
@@ -1368,7 +1669,7 @@ mod tests {
         //   run A (FontId 0): glyphs at bytes 0,1,2  positions 0,10,20
         //   run B (FontId 1): glyphs at bytes 3,4,5  positions 30,40,50
         // Successive splits simulate the incremental splitting done during wrap.
-        let line = ShapedLine {
+        let line: ShapedLine = ShapedLine {
             layout: Arc::new(LineLayout {
                 font_size: px(16.0),
                 width: px(60.0),
@@ -2025,7 +2326,7 @@ mod tests {
 
     #[test]
     fn test_cursor_preserves_shaping_metadata_across_runs() {
-        let line = ShapedLine {
+        let line: ShapedLine = ShapedLine {
             layout: Arc::new(LineLayout {
                 font_size: px(16.0),
                 width: px(50.0),
@@ -2367,5 +2668,283 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_split_and_cursor_with_custom_inline_capacity() {
+        let red = hsla(0.0, 1.0, 0.5, 1.0);
+        let green = hsla(0.3, 1.0, 0.5, 1.0);
+        let blue = hsla(0.6, 1.0, 0.5, 1.0);
+        let decorations = [
+            DecorationRun {
+                len: 2,
+                color: red,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+            DecorationRun {
+                len: 2,
+                color: green,
+                background_color: Some(black()),
+                underline: None,
+                strikethrough: None,
+            },
+            DecorationRun {
+                len: 2,
+                color: blue,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+        ];
+        let line = make_shaped_line(
+            "abcdef",
+            &[
+                (0, 0.0),
+                (1, 10.0),
+                (2, 20.0),
+                (3, 30.0),
+                (4, 40.0),
+                (5, 50.0),
+            ],
+            60.0,
+            &decorations,
+        );
+
+        let (left_inline, right_inline) = line.split_at_with_inline_capacity::<2>(3);
+        assert!(!left_inline.decoration_runs.spilled());
+        assert!(!right_inline.decoration_runs.spilled());
+        assert_eq!(left_inline.decoration_runs.len(), 2);
+        assert_eq!(right_inline.decoration_runs.len(), 2);
+        assert_eq!(left_inline.decoration_runs[0].color, red);
+        assert_eq!(left_inline.decoration_runs[1].color, green);
+        assert_eq!(right_inline.decoration_runs[0].color, green);
+        assert_eq!(right_inline.decoration_runs[1].color, blue);
+
+        let (left_small, right_small) = line.split_at_with_inline_capacity::<1>(2);
+        assert!(!left_small.decoration_runs.spilled());
+        assert!(right_small.decoration_runs.spilled());
+        assert_eq!(left_small.decoration_runs.len(), 1);
+        assert_eq!(right_small.decoration_runs.len(), 2);
+
+        let (left_zero, right_zero) = line.split_at_with_inline_capacity::<0>(2);
+        assert!(left_zero.decoration_runs.spilled());
+        assert!(right_zero.decoration_runs.spilled());
+        assert_eq!(left_zero.decoration_runs.len(), 1);
+        assert_eq!(right_zero.decoration_runs.len(), 2);
+
+        // Cursor with a smaller default chunk capacity and per-call overrides.
+        let mut cursor = line.cursor_with_inline_capacity::<1>();
+        let first: ShapedLine<1> = cursor.take_until(2);
+        assert!(!first.decoration_runs.spilled());
+        assert_eq!(first.decoration_runs.len(), 1);
+        assert_eq!(first.decoration_runs[0].color, red);
+
+        let middle: ShapedLine<2> = cursor.take_until_with_inline_capacity(5);
+        assert!(!middle.decoration_runs.spilled());
+        assert_eq!(middle.decoration_runs.len(), 2);
+        assert_eq!(middle.decoration_runs[0].color, green);
+        assert_eq!(middle.decoration_runs[0].len, 2);
+        assert_eq!(middle.decoration_runs[1].color, blue);
+        assert_eq!(middle.decoration_runs[1].len, 1);
+
+        let tail: ShapedLine<1> = cursor.take_until(6);
+        assert!(!tail.decoration_runs.spilled());
+        assert_eq!(tail.decoration_runs.len(), 1);
+        assert_eq!(tail.decoration_runs[0].color, blue);
+        assert_eq!(tail.decoration_runs[0].len, 1);
+
+        // Visually reordered (non-byte-ordered) cursor path with custom inline capacity.
+        let reordered = make_shaped_line(
+            "abcdef",
+            &[
+                (5, 0.0),
+                (4, 10.0),
+                (3, 20.0),
+                (2, 30.0),
+                (1, 40.0),
+                (0, 50.0),
+            ],
+            60.0,
+            &decorations,
+        );
+        let mut reordered_cursor = reordered.cursor_with_inline_capacity::<1>();
+        let chunk1: ShapedLine<1> = reordered_cursor.take_until(2);
+        assert!(!chunk1.decoration_runs.spilled());
+        assert_eq!(chunk1.decoration_runs.len(), 1);
+        assert_eq!(chunk1.decoration_runs[0].color, red);
+        let chunk2: ShapedLine<1> = reordered_cursor.take_until(6);
+        assert!(chunk2.decoration_runs.spilled());
+        assert_eq!(chunk2.decoration_runs.len(), 2);
+        assert_eq!(chunk2.decoration_runs[0].color, green);
+        assert_eq!(chunk2.decoration_runs[1].color, blue);
+    }
+
+    #[test]
+    fn test_with_inline_capacity_conversions_and_debug() {
+        let red = hsla(0.0, 1.0, 0.5, 1.0);
+        let green = hsla(0.3, 1.0, 0.5, 1.0);
+        let blue = hsla(0.6, 1.0, 0.5, 1.0);
+        let line = make_shaped_line(
+            "abcdef",
+            &[
+                (0, 0.0),
+                (1, 10.0),
+                (2, 20.0),
+                (3, 30.0),
+                (4, 40.0),
+                (5, 50.0),
+            ],
+            60.0,
+            &[
+                DecorationRun {
+                    len: 2,
+                    color: red,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+                DecorationRun {
+                    len: 2,
+                    color: green,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+                DecorationRun {
+                    len: 2,
+                    color: blue,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                },
+            ],
+        );
+
+        let expected_debug = format!("{line:?}");
+
+        // Inline (32) -> spilled (1)
+        let spilled_1: ShapedLine<1> = line.with_inline_capacity();
+        assert!(spilled_1.decoration_runs.spilled());
+        assert_eq!(spilled_1.decoration_runs.len(), 3);
+        assert_eq!(format!("{spilled_1:?}"), expected_debug);
+
+        // Spilled (1) -> spilled (2) keeps all runs
+        let spilled_2: ShapedLine<2> = spilled_1.clone().with_inline_capacity();
+        assert!(spilled_2.decoration_runs.spilled());
+        assert_eq!(spilled_2.decoration_runs.len(), 3);
+        assert_eq!(format!("{spilled_2:?}"), expected_debug);
+
+        // Spilled (1) with excess heap capacity (cap > 3, len == 3) -> inline (3) moves back inline
+        let mut over_allocated = spilled_1.clone();
+        over_allocated.decoration_runs.reserve_exact(5);
+        assert!(over_allocated.decoration_runs.capacity() > 3);
+        let inline_3: ShapedLine<3> = over_allocated.with_inline_capacity();
+        assert!(!inline_3.decoration_runs.spilled());
+        assert_eq!(inline_3.decoration_runs.len(), 3);
+        assert_eq!(format!("{inline_3:?}"), expected_debug);
+
+        // Spilled (1) -> inline (4) moves back inline
+        let inline_4: ShapedLine<4> = spilled_1.with_inline_capacity();
+        assert!(!inline_4.decoration_runs.spilled());
+        assert_eq!(inline_4.decoration_runs.len(), 3);
+        assert_eq!(format!("{inline_4:?}"), expected_debug);
+
+        // Inline (4) -> inline (3) via with_len preserves capacity
+        let adjusted: ShapedLine<4> = inline_4.with_len(10);
+        assert_eq!(adjusted.len(), 10);
+        assert!(!adjusted.decoration_runs.spilled());
+    }
+
+    #[gpui::test]
+    fn test_shape_line_with_inline_capacity(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let red = hsla(0.0, 1.0, 0.5, 1.0);
+            let blue = hsla(0.6, 1.0, 0.5, 1.0);
+            let base_run = TextRun {
+                len: 2,
+                font: font("Lilex"),
+                color: red,
+                ..TextRun::default()
+            };
+
+            // Multiple identical runs merge into a single DecorationRun without spilling.
+            let merged_runs = [base_run.clone(), base_run.clone(), base_run.clone()];
+            let merged: ShapedLine<1> = window.text_system().shape_line_with_inline_capacity(
+                "abcdef".into(),
+                px(16.),
+                &merged_runs,
+                None,
+            );
+            assert!(!merged.decoration_runs.spilled());
+            assert_eq!(merged.decoration_runs.len(), 1);
+            assert_eq!(merged.decoration_runs[0].len, 6);
+            assert_eq!(merged.decoration_runs[0].color, red);
+
+            // Distinct runs exceeding N spill cleanly and paint identically to ShapedLine<32>.
+            let distinct_runs = [
+                TextRun {
+                    len: 2,
+                    color: red,
+                    background_color: Some(black()),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(red),
+                        wavy: false,
+                    }),
+                    ..base_run.clone()
+                },
+                TextRun {
+                    len: 2,
+                    color: blue,
+                    ..base_run.clone()
+                },
+                TextRun {
+                    len: 2,
+                    color: red,
+                    ..base_run
+                },
+            ];
+            let default_line =
+                window
+                    .text_system()
+                    .shape_line("abcdef".into(), px(16.), &distinct_runs, None);
+            let compact_line: ShapedLine<1> = window.text_system().shape_line_with_inline_capacity(
+                "abcdef".into(),
+                px(16.),
+                &distinct_runs,
+                None,
+            );
+            assert!(compact_line.decoration_runs.spilled());
+            assert_eq!(
+                compact_line.decoration_runs.len(),
+                default_line.decoration_runs.len()
+            );
+
+            let origin = point(px(10.), px(20.));
+            let line_height = px(20.);
+            window.clear_painted_scene();
+            default_line
+                .paint_background(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            default_line
+                .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            let expected_scene = window.flatten_painted_scene();
+            let expected_quads = expected_scene.quads.len();
+            let expected_underlines = expected_scene.underlines.clone();
+
+            window.clear_painted_scene();
+            compact_line
+                .paint_background(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            compact_line
+                .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .unwrap();
+            let actual_scene = window.flatten_painted_scene();
+            assert_eq!(actual_scene.quads.len(), expected_quads);
+            assert_underline_primitives_eq(&actual_scene.underlines, &expected_underlines);
+        });
     }
 }
