@@ -210,7 +210,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_caret_index_for_x(position.x - bounds.left())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -564,7 +564,7 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = line.caret_x_for_index(cursor);
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -577,17 +577,14 @@ impl Element for TextElement {
                 )),
             )
         } else {
+            // In right-to-left text the selection's start is to the right of its end.
+            let start_x = line.caret_x_for_index(selected_range.start);
+            let end_x = line.caret_x_for_index(selected_range.end);
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(bounds.left() + start_x.min(end_x), bounds.top()),
+                        point(bounds.left() + start_x.max(end_x), bounds.bottom()),
                     ),
                     rgba(0x3311ff30),
                 )),
