@@ -3860,6 +3860,14 @@ impl Window {
         self.captured_hitbox = Some(hitbox_id);
     }
 
+    /// Moves a capture of the pointer by `from` to `to`, the same element's hitbox in a later
+    /// prepaint, so the capture lasts while its element is drawn again.
+    pub(crate) fn move_pointer_capture(&mut self, from: HitboxId, to: HitboxId) {
+        if self.captured_hitbox == Some(from) {
+            self.captured_hitbox = Some(to);
+        }
+    }
+
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
         self.captured_hitbox = None;

@@ -108,6 +108,27 @@ impl Interactivity {
         }
     }
 
+    /// Capture the mouse when the given button is pressed on this element: until it's released,
+    /// this element counts as hovered, so its mouse move and mouse up listeners keep firing
+    /// wherever the pointer goes, in or out of the window (see [`Window::capture_pointer`]).
+    /// Give the element an id, so the capture lasts while it's drawn again.
+    /// The imperative API equivalent of [`InteractiveElement::capture_mouse`].
+    pub fn capture_mouse(&mut self, button: MouseButton) {
+        // In the capture phase, so a listener that stops the press from propagating can't
+        // keep it from being captured.
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDownEvent>(
+                move |event, phase, hitbox, window, _| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == button
+                        && hitbox.is_hovered(window)
+                    {
+                        window.capture_pointer(hitbox.id);
+                    }
+                },
+            ));
+    }
+
     /// Bind the given callback to the mouse down event for the given mouse button, during the bubble phase.
     /// The imperative API equivalent of [`InteractiveElement::on_mouse_down`].
     ///
@@ -918,6 +939,16 @@ pub trait InteractiveElement: Sized {
             group: group_name.into(),
             style: conditional_style(f),
         });
+        self
+    }
+
+    /// Capture the mouse when the given button is pressed on this element: until it's released,
+    /// this element counts as hovered, so its mouse move and mouse up listeners keep firing
+    /// wherever the pointer goes, in or out of the window. For a drag that should follow the
+    /// pointer past the element, such as a scrollbar's thumb or a divider.
+    /// The fluent API equivalent to [`Interactivity::capture_mouse`].
+    fn capture_mouse(mut self, button: MouseButton) -> Self {
+        self.interactivity().capture_mouse(button);
         self
     }
 
@@ -2188,6 +2219,15 @@ impl Interactivity {
                                 None
                             };
 
+                            // Drawn again, the element has a new hitbox: a capture of the
+                            // pointer by its last one follows it.
+                            if let Some(hitbox) = hitbox.as_ref()
+                                && let Some(element_state) = element_state.as_mut()
+                                && let Some(last) = element_state.last_hitbox.replace(hitbox.id)
+                            {
+                                window.move_pointer_capture(last, hitbox.id);
+                            }
+
                             // Window prepaint checks whether the active tooltip is still hovered
                             // after this, so it needs the bounds from this frame rather than the
                             // ones from when the tooltip was scheduled.
@@ -3443,6 +3483,9 @@ pub struct InteractiveElementState {
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+    /// The element's hitbox in the latest prepaint. Each prepaint gives the element a new
+    /// hitbox, so a capture of the pointer by the last one moves to the new one.
+    last_hitbox: Option<HitboxId>,
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -4219,6 +4262,70 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    /// A small element, pressed and dragged far off it: it hears the drag and the release
+    /// only if it captures the mouse. Each move redraws it (a scrollbar's thumb does), which
+    /// gives it a new hitbox every frame.
+    struct CaptureTestView {
+        captures: bool,
+        heard: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for CaptureTestView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (moved, released) = (self.heard.clone(), self.heard.clone());
+            div().size_full().child(
+                div()
+                    .id("thumb")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(20.))
+                    .when(self.captures, |thumb| {
+                        thumb.capture_mouse(MouseButton::Left)
+                    })
+                    .on_mouse_move(cx.listener(move |_, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            moved.borrow_mut().push("moved");
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| {
+                        released.borrow_mut().push("released");
+                    }),
+            )
+        }
+    }
+
+    fn drag_off_the_thumb(captures: bool, cx: &mut TestAppContext) -> Vec<&'static str> {
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let heard = heard.clone();
+            move |_, _| CaptureTestView { captures, heard }
+        });
+        let none = Modifiers::none();
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(15.), px(15.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(200.), px(150.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(-40.), px(300.)), MouseButton::Left, none);
+        cx.simulate_mouse_up(point(px(-40.), px(300.)), MouseButton::Left, none);
+        // Released: a move off the thumb isn't its any more.
+        cx.simulate_mouse_move(point(px(200.), px(150.)), MouseButton::Left, none);
+        heard.take()
+    }
+
+    #[gpui::test]
+    fn a_captured_mouse_is_heard_off_the_element_until_its_release(cx: &mut TestAppContext) {
+        assert_eq!(
+            drag_off_the_thumb(true, cx),
+            ["moved", "moved", "moved", "released"]
+        );
+    }
+
+    #[gpui::test]
+    fn an_element_without_capture_hears_the_mouse_only_over_it(cx: &mut TestAppContext) {
+        assert_eq!(drag_off_the_thumb(false, cx), ["moved"]);
     }
 
     struct GroupHoverTestView {
