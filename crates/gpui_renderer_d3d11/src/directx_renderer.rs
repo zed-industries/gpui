@@ -1175,7 +1175,11 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        // The window's content is its TOPMOST composition target. A window can have two
+        // targets (above and below its child windows); an app can draw a glass backdrop on
+        // the lower one, which is only free when the content is on the upper one.
+        // SAFETY: `comp_device` is valid and `hwnd` is a live window handle owned by the caller.
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
