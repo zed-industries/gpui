@@ -2778,6 +2778,162 @@ mod tests {
         )?
     }
 
+    #[test]
+    fn non_presentable_windows_skip_invalidation_until_restored() -> anyhow::Result<()> {
+        use gpui::{FrameRequestSource, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+            },
+            UI::WindowsAndMessaging::{
+                IsIconic, IsWindowVisible, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+                SW_SHOWNOACTIVATE, ShowWindow,
+            },
+        };
+
+        fn set_cloaked(hwnd: HWND, cloaked: bool) -> anyhow::Result<()> {
+            let value = u32::from(cloaked);
+            // SAFETY: `hwnd` is a live top-level window owned by this test and `value` is a `u32`.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }?;
+            let mut actual = 0u32;
+            // SAFETY: `hwnd` is a live top-level window and `actual` is a writable `u32`.
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&raw mut actual).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            }?;
+            anyhow::ensure!(
+                (actual != 0) == cloaked,
+                "expected cloaked={cloaked}, got {actual}"
+            );
+            Ok(())
+        }
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+
+                let scan = || {
+                    let mut calls = Vec::new();
+                    let needs_vsync = vsync.request_frames_with(
+                        &worker,
+                        None,
+                        FrameRequestSource::LocalSchedule,
+                        |target| {
+                            calls.push(target);
+                            Ok(())
+                        },
+                    );
+                    (needs_vsync, calls)
+                };
+
+                let transitions: [(
+                    &str,
+                    bool,
+                    Box<dyn Fn(HWND) -> anyhow::Result<()>>,
+                    Box<dyn Fn(HWND) -> anyhow::Result<()>>,
+                ); 3] = [
+                    (
+                        "hidden",
+                        false,
+                        Box::new(|hwnd| {
+                            // SAFETY: `hwnd` is a live top-level window owned by this test.
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                anyhow::ensure!(
+                                    !IsWindowVisible(hwnd).as_bool(),
+                                    "ShowWindow(SW_HIDE) did not hide HWND"
+                                );
+                            }
+                            Ok(())
+                        }),
+                        Box::new(|hwnd| {
+                            // SAFETY: `hwnd` is a live top-level window owned by this test.
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                                anyhow::ensure!(
+                                    IsWindowVisible(hwnd).as_bool(),
+                                    "ShowWindow(SW_SHOWNA) did not show HWND"
+                                );
+                            }
+                            Ok(())
+                        }),
+                    ),
+                    (
+                        "minimized",
+                        false,
+                        Box::new(|hwnd| {
+                            // SAFETY: `hwnd` is a live top-level window owned by this test.
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                                anyhow::ensure!(
+                                    IsIconic(hwnd).as_bool(),
+                                    "ShowWindow(SW_SHOWMINNOACTIVE) did not minimize HWND"
+                                );
+                            }
+                            Ok(())
+                        }),
+                        Box::new(|hwnd| {
+                            // SAFETY: `hwnd` is a live top-level window owned by this test.
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                anyhow::ensure!(
+                                    !IsIconic(hwnd).as_bool(),
+                                    "ShowWindow(SW_SHOWNOACTIVATE) did not restore HWND"
+                                );
+                            }
+                            Ok(())
+                        }),
+                    ),
+                    (
+                        "cloaked",
+                        true,
+                        Box::new(|hwnd| set_cloaked(hwnd, true)),
+                        Box::new(|hwnd| set_cloaked(hwnd, false)),
+                    ),
+                ];
+
+                for (label, expected_needs_vsync_when_non_presentable, hide, show) in transitions {
+                    hide(hwnd)?;
+                    handle.update(cx, |_, window, _| window.refresh())?;
+                    let (needs_vsync, calls) = scan();
+                    anyhow::ensure!(
+                        calls.is_empty()
+                            && needs_vsync == expected_needs_vsync_when_non_presentable,
+                        "while {label}: expected no invalidations and needs_vsync={expected_needs_vsync_when_non_presentable}, got calls={} and needs_vsync={needs_vsync}",
+                        calls.len()
+                    );
+
+                    show(hwnd)?;
+                    let (needs_vsync, calls) = scan();
+                    anyhow::ensure!(
+                        calls == [hwnd] && needs_vsync,
+                        "after restoring from {label}: expected invalidation of {hwnd:?} and needs_vsync=true, got calls={calls:?} and needs_vsync={needs_vsync}"
+                    );
+                    serve_vsync_until_idle(&vsync, &worker, hwnd)?;
+                }
+                Ok(())
+            },
+        )?
+    }
+
     struct DuringRender(std::rc::Rc<Cell<Option<Box<dyn FnOnce(&mut gpui::Window)>>>>);
 
     impl gpui::Render for DuringRender {
