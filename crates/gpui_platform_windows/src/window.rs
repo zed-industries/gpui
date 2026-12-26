@@ -1035,6 +1035,16 @@ impl WindowResources {
         if is_popup {
             hide_dwm_border(hwnd, windows_build_number);
         }
+        // Apply the requested background appearance while the window is still
+        // hidden, so DWM never composites a visible frame without it. The
+        // window is shown later from `show_initially`.
+        apply_background_appearance(
+            hwnd,
+            windows_build_number,
+            &this.state.background_appearance,
+            params.window_background,
+        )
+        .log_err();
         this.place_requested_frame(
             requested_frame,
             !is_popup && hide_title_bar && windows_build_number >= 22000,
@@ -3507,7 +3517,10 @@ mod tests {
     #[test]
     fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
         use crate::graphics::WindowGraphics;
-        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
+        use gpui::{
+            AppContext, Empty, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+            WindowParams,
+        };
         use std::rc::Rc;
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -3530,6 +3543,7 @@ mod tests {
                     is_minimizable: true,
                     focus: false,
                     show: false,
+                    window_background: WindowBackgroundAppearance::Opaque,
                     icon: None,
                     display_id: None,
                     app_id: None,
