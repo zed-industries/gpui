@@ -5,7 +5,7 @@ mod events;
 mod registry;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
@@ -62,7 +62,7 @@ pub(crate) struct WindowResources {
     platform_window_handle: HWND,
     validation_number: usize,
     icon: HICON,
-    drop_target_helper: IDropTargetHelper,
+    drop_target_helper: OnceCell<Option<IDropTargetHelper>>,
     windows_build_number: u32,
     draw_coordinator: DrawCoordinator,
 }
@@ -75,23 +75,32 @@ impl WindowResources {
         validation_number: usize,
         registry: Rc<WindowRegistry>,
         icon: HICON,
-    ) -> Result<Rc<Self>> {
-        // SAFETY: The platform initialized OLE on this UI thread before creating windows.
-        let drop_target_helper = unsafe {
-            CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
-                .context("Error creating drop target helper.")?
-        };
-        Ok(Rc::new(Self {
+    ) -> Rc<Self> {
+        Rc::new(Self {
             platform: Rc::downgrade(platform),
             executor,
             platform_window_handle,
             validation_number,
             registry,
             icon,
-            drop_target_helper,
+            drop_target_helper: OnceCell::new(),
             windows_build_number: windows_build_number(),
             draw_coordinator: DrawCoordinator::new(),
-        }))
+        })
+    }
+
+    /// The shell object that draws the drag image over GPUI's windows. Creating it takes
+    /// several milliseconds, so this waits until something is dragged over a window.
+    /// Returns `None` if it can't be created. Drags then work without an image.
+    fn drop_target_helper(&self) -> Option<&IDropTargetHelper> {
+        self.drop_target_helper
+            .get_or_init(|| {
+                // SAFETY: The platform initialized OLE on this UI thread before creating windows.
+                unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+                    .context("Error creating drop target helper.")
+                    .log_err()
+            })
+            .as_ref()
     }
 }
 
@@ -1791,11 +1800,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
-            self.0
-                .resources
-                .drop_target_helper
-                .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.resources.drop_target_helper() {
+                helper
+                    .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
         }
         Ok(())
     }
@@ -1809,11 +1818,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .resources
-                .drop_target_helper
-                .DragOver(&cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.resources.drop_target_helper() {
+                helper.DragOver(&cursor_position, *pdweffect).log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -1833,7 +1840,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         unsafe {
-            self.0.resources.drop_target_helper.DragLeave().log_err();
+            if let Some(helper) = self.0.resources.drop_target_helper() {
+                helper.DragLeave().log_err();
+            }
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -1852,11 +1861,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .resources
-                .drop_target_helper
-                .Drop(idata_obj, &cursor_position, *pdweffect)
-                .log_err();
+            if let Some(helper) = self.0.resources.drop_target_helper() {
+                helper
+                    .Drop(idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();

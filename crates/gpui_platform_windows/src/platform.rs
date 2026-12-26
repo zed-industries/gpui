@@ -299,7 +299,7 @@ impl WindowsPlatform {
                 validation_number,
                 inner.windows.clone(),
                 load_icon().unwrap_or_default(),
-            )?)
+            ))
         };
 
         Ok(Self {
