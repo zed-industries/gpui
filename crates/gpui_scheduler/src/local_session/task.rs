@@ -686,6 +686,21 @@ where
         unsafe { UnsafeCell::raw_get(&raw const (*cell_ptr).stage) }
     }
 
+    /// Leaves `Stage::Empty` behind, even if dropping the old stage panics.
+    ///
+    /// A future that has been polled is pinned, so it must be dropped without moving out of the
+    /// cell first.
+    ///
+    /// # Safety
+    ///
+    /// - `raw` must point to `header` of a live `TaskCell<S, F, T>`, on its session's thread.
+    /// - The caller must have exclusive access to `Stage`, having set `CLOSING_STAGE`.
+    unsafe fn drop_stage_in_place(raw: NonNull<TaskHeader>) {
+        // SAFETY: Caller guarantees exclusive access to a live `Stage`. Assignment drops the old
+        // value in place.
+        unsafe { *Self::stage_ptr(raw) = Stage::Empty };
+    }
+
     /// Unlinks `raw` from `session`, drops its `Stage` in-place, and releases `SESSION_OWNED`.
     ///
     /// # Safety
@@ -733,14 +748,12 @@ where
         let clear_session = if was_linked { SESSION_OWNED } else { 0 };
 
         header.state.fetch_or(CLOSING_STAGE, AcqRel);
-        // SAFETY: `session` witnesses the owning thread after `start`/`poll` finished, so `Stage` is unborrowed.
-        let old_stage = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
-
         let unwind_during_drop = mem::DropGuard::new(raw, |raw| {
             // SAFETY: Caller holds `active_guard`'s `REF_ONE`, and we won `CLOSING_STAGE`.
             unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, UNSTARTED | clear_session) };
         });
-        drop(old_stage);
+        // SAFETY: `session` witnesses the owning thread after `start`/`poll` finished, so `Stage` is unborrowed.
+        unsafe { Self::drop_stage_in_place(raw) };
         mem::DropGuard::dismiss(unwind_during_drop);
 
         let state = header.state.load(Acquire);
@@ -1021,13 +1034,12 @@ where
         if prev & (CLOSING_STAGE | FUTURE_GONE) != 0 {
             return;
         }
-        // SAFETY: `session` witnesses the owning thread with no active borrow of `Stage`, and we won `CLOSING_STAGE`.
-        let old_stage = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
         let finish = mem::DropGuard::new(raw, |raw| {
             // SAFETY: Caller holds `REF_ONE` or `SESSION_OWNED` until `drop_in_session` returns, and we won `CLOSING_STAGE`.
             unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, UNSTARTED) };
         });
-        drop(old_stage);
+        // SAFETY: `session` witnesses the owning thread with no active borrow of `Stage`, and we won `CLOSING_STAGE`.
+        unsafe { Self::drop_stage_in_place(raw) };
         drop(finish);
     }
 

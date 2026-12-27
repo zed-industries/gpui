@@ -2313,3 +2313,89 @@ fn rearm_wake_keeps_seeded_session_open_while_local_executor_exists() {
     assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
     assert!(session.is_closed());
 }
+
+#[test]
+fn polled_futures_are_dropped_where_they_were_pinned() {
+    use std::{
+        marker::PhantomPinned,
+        pin::Pin,
+        task::{Context, Waker},
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Pending,
+        Ready,
+        Panic,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Exit {
+        Turn,
+        Cancel,
+        Close,
+    }
+
+    struct Pinned {
+        outcome: Outcome,
+        waker: Option<Waker>,
+        polled_at: Option<usize>,
+        moved: flume::Sender<bool>,
+        _pin: PhantomPinned,
+    }
+
+    impl Future for Pinned {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            // SAFETY: Nothing is moved out of `this`.
+            let this = unsafe { self.get_unchecked_mut() };
+            this.polled_at = Some(std::ptr::from_ref(&*this).addr());
+            this.waker = Some(cx.waker().clone());
+            match this.outcome {
+                Outcome::Pending => Poll::Pending,
+                Outcome::Ready => Poll::Ready(()),
+                Outcome::Panic => panic!("poll panicked"),
+            }
+        }
+    }
+
+    impl Drop for Pinned {
+        fn drop(&mut self) {
+            let dropped_at = std::ptr::from_ref(&*self).addr();
+            self.moved.send(self.polled_at != Some(dropped_at)).ok();
+        }
+    }
+
+    for (outcome, exit) in [
+        (Outcome::Ready, Exit::Turn),
+        (Outcome::Panic, Exit::Turn),
+        (Outcome::Pending, Exit::Cancel),
+        (Outcome::Pending, Exit::Close),
+    ] {
+        let (moved, was_moved) = flume::unbounded();
+        let session = LocalSession::new(scheduler(), |_| {});
+        let task = session.executor().spawn(Pinned {
+            outcome,
+            waker: None,
+            polled_at: None,
+            moved,
+            _pin: PhantomPinned,
+        });
+        let turn = panic::catch_unwind(AssertUnwindSafe(|| session.turn()));
+        assert_eq!(turn.is_err(), matches!(outcome, Outcome::Panic));
+        match exit {
+            Exit::Turn => {}
+            Exit::Cancel => {
+                drop(task);
+                session.turn();
+            }
+            Exit::Close => session.close(),
+        }
+        assert_eq!(
+            was_moved.drain().collect::<Vec<_>>(),
+            [false],
+            "{outcome:?} future was moved before its drop on {exit:?}"
+        );
+    }
+}
