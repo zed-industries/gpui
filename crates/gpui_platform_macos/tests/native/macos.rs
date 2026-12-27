@@ -2,11 +2,13 @@ use crate::input::ime::{Edit, field};
 use crate::test;
 use block2::RcBlock;
 use futures::{StreamExt, channel::mpsc};
-use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
-use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
+use gpui::{
+    AppContext, AsyncApp, Context, Corners, Empty, EmptyView, IntoElement, Pixels, Render, Window,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowVisibility,
+};
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
-use objc2_app_kit::{NSApplication, NSCursor, NSView};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+use objc2_app_kit::{NSApplication, NSCursor, NSView, NSWindowStyleMask};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSPoint};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(crate) fn native_view(window: &Window) -> objc2::rc::Retained<NSView> {
@@ -63,7 +65,6 @@ fn runs_on_appkit_main_thread() {
 #[test]
 async fn hover_follows_tracking_events_without_focus(cx: &mut AsyncApp) {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::NSPoint;
 
     let handle = open_window(false, cx).await;
     let view = handle
@@ -171,7 +172,11 @@ async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
 #[test(window_manager)]
 async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;
-    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
+    let (initial, corners) = handle
+        .update(cx, |_, window, _| {
+            (window.bounds(), window.insets().corner_radii)
+        })
+        .unwrap();
     // SAFETY: Both notification names are available on every supported macOS.
     let (enter, exit) = unsafe {
         (
@@ -186,6 +191,7 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(initial));
             let frame = window.bounds();
             assert_ne!(frame.size, initial.size);
+            assert_eq!(window.insets().corner_radii, Corners::default());
             window.set_bounds(initial, None);
             frame
         })
@@ -201,6 +207,7 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             assert!(!window.is_fullscreen());
             // AppKit may reposition the restored window against the menu bar.
             assert_eq!(window.bounds().size, initial.size);
+            assert_eq!(window.insets().corner_radii, corners);
             assert_eq!(
                 window.window_bounds(),
                 WindowBounds::Windowed(window.bounds())
@@ -281,6 +288,74 @@ async fn maximized_state_matches_appkit_for_near_and_offset_frames(cx: &mut Asyn
             }
         })
         .unwrap();
+}
+
+struct ReportCorners(mpsc::UnboundedSender<Corners<Pixels>>);
+
+impl Render for ReportCorners {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let _ = self.0.unbounded_send(window.insets().corner_radii);
+        Empty
+    }
+}
+
+#[test]
+async fn window_redraws_with_the_corners_appkit_gives_it(cx: &mut AsyncApp) {
+    let (send, mut drawn) = mpsc::unbounded();
+    // Without a titlebar the content reaches all four of the window's corners.
+    let options = WindowOptions {
+        show: true,
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        ..crate::desktop::window_options()
+    };
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| ReportCorners(send)))
+        .await
+        .unwrap();
+    let framed = drawn.next().await.unwrap();
+    if !objc2::available!(macos = 27.0) {
+        assert_eq!(framed, Corners::default());
+        return;
+    }
+    for radius in [
+        framed.top_left,
+        framed.top_right,
+        framed.bottom_right,
+        framed.bottom_left,
+    ] {
+        assert!(radius > Pixels::ZERO, "expected round corners: {framed:?}");
+    }
+
+    // Let the redraws from opening finish, so the next one is for the corners.
+    let (send, settled) = futures::channel::oneshot::channel();
+    let view = handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            });
+            native_view(window)
+        })
+        .unwrap();
+    settled.await.unwrap();
+    while drawn.try_recv().is_ok() {}
+
+    // Shifting the view gives it other corners without the resize or window move that
+    // would redraw it anyway. AppKit keeps the old radii until they are invalidated.
+    view.setFrameOrigin(NSPoint::new(8., 8.));
+    // SAFETY: AppKit declares this method without arguments from macOS 27, checked above.
+    let () = unsafe { msg_send![&*view, invalidateCornerConfiguration] };
+    assert_ne!(drawn.next().await.unwrap(), framed);
+
+    view.window()
+        .unwrap()
+        .setStyleMask(NSWindowStyleMask::Borderless);
+    let frameless = handle
+        .update(cx, |_, window, _| window.insets().corner_radii)
+        .unwrap();
+    assert_eq!(frameless, Corners::default());
 }
 
 #[test(window_manager)]

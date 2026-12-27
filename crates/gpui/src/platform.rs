@@ -1308,10 +1308,12 @@ pub struct WindowInsets {
     /// (iOS: derived from `keyboardWillShow`/frame-change notifications.
     /// Android: `WindowInsets.Type.ime()`.)
     pub ime: Edges<Pixels>,
-    /// The radii of the window's visible corners where the display rounds
-    /// them, and zero where corners are square or the platform can't say.
-    /// Content inset from an edge by `d` lines up with the display by using a
-    /// radius of `radius - d`. (iOS 26+: a concentric `UICornerConfiguration`.)
+    /// The radii of the content's visible corners where the window or display
+    /// rounds them, and zero where corners are square or the platform can't
+    /// say. Content inset from an edge by `d` lines up with the rounding by
+    /// using a radius of `radius - d`. (iOS 26+: a concentric
+    /// `UICornerConfiguration`. macOS 27+: a concentric
+    /// `NSViewCornerConfiguration`.)
     pub corner_radii: Corners<Pixels>,
 }
 
