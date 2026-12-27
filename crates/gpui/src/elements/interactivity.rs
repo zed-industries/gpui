@@ -2686,22 +2686,27 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    if !drop_listeners
+                        .iter()
+                        .any(|(drop_state_type, _)| *drop_state_type == drag_state_type)
+                    {
+                        return;
                     }
+                    cx.dispatch_drag_drop(|value, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (drop_state_type, listener) in &drop_listeners {
+                            if *drop_state_type == drag_state_type {
+                                listener(value, window, cx);
+                            }
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .expect("checked for an active drag of this type above");
                 }
             });
         }
@@ -4975,6 +4980,52 @@ mod tests {
 
         cx.simulate_mouse_move(point(px(200.), px(200.)), left, Modifiers::none());
         assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+    }
+
+    #[gpui::test]
+    fn multiple_drop_listeners_on_the_same_element_all_run(cx: &mut TestAppContext) {
+        #[derive(Clone)]
+        struct DraggedItem;
+
+        struct View {
+            first_drops: Rc<Cell<usize>>,
+            second_drops: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let first_drops = self.first_drops.clone();
+                let second_drops = self.second_drops.clone();
+                div()
+                    .id("target")
+                    .size_full()
+                    .on_drop::<DraggedItem>(move |_, _, _| first_drops.set(first_drops.get() + 1))
+                    .on_drop::<DraggedItem>(move |_, _, _| second_drops.set(second_drops.get() + 1))
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+            }
+        }
+
+        let first_drops = Rc::new(Cell::new(0));
+        let second_drops = Rc::new(Cell::new(0));
+        let (_, mut cx) = cx.add_window_view(|_, _| View {
+            first_drops: first_drops.clone(),
+            second_drops: second_drops.clone(),
+        });
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(15.), px(15.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(40.), px(60.)), left, Modifiers::none());
+        cx.simulate_mouse_up(point(px(40.), px(60.)), left, Modifiers::none());
+
+        assert_eq!(first_drops.get(), 1);
+        assert_eq!(second_drops.get(), 1);
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
     }
 
     #[gpui::test]
