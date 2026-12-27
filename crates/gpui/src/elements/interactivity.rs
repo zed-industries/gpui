@@ -2686,22 +2686,26 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    if !drop_listeners
+                        .iter()
+                        .any(|(drop_state_type, _)| *drop_state_type == drag_state_type)
+                    {
+                        return;
                     }
+                    cx.dispatch_drag_drop(|value, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (drop_state_type, listener) in &drop_listeners {
+                            if *drop_state_type == drag_state_type {
+                                listener(value, window, cx);
+                            }
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    });
                 }
             });
         }
