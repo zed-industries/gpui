@@ -10,8 +10,8 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    Coalesced, ForegroundSession, NotifyMode, PlatformDispatcher, Priority, RunnableVariant,
-    ThreadPriority, WakeStatus, profiler,
+    BackgroundExecutor, Coalesced, ForegroundSession, NotifyMode, PlatformDispatcher, Priority,
+    RunnableVariant, ThreadPriority, WakeStatus, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
 };
 
@@ -207,6 +207,18 @@ impl ThreadedDispatcher {
             idle,
             main_thread_id: thread::current().id(),
         }
+    }
+
+    /// Creates an executor for this dispatcher's background workers and timers.
+    ///
+    /// Use [`ForegroundExecutor::background_executor`](crate::ForegroundExecutor::background_executor)
+    /// instead where there is a foreground session, to share its scheduler.
+    pub fn background_executor(self: &Arc<Self>) -> BackgroundExecutor {
+        #[expect(
+            deprecated,
+            reason = "constructs a standalone background executor without a foreground session"
+        )]
+        BackgroundExecutor::new(self.clone())
     }
 
     /// Creates a [`ForegroundSession`] bound to this dispatcher's main thread.

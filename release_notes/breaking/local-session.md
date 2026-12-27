@@ -59,6 +59,13 @@ In tests and benchmarks:
   local sessions and provides `foreground()`, `run()`, `tick()`,
   `advance_clock()` and `block_on()`. It dereferences to `Arc<TestScheduler>`,
   which remains `Send + Sync` for background work, `clock()` and `rng()`.
+- `TestScheduler::once` and `TestScheduler::many` now pass a `TestDriver`. Change
+  helpers that take `&Arc<TestScheduler>` and create local executors or run tasks
+  to take `&TestDriver`, and pass `cx.driver()` instead of `cx.scheduler()`. Pass
+  `driver.scheduler().clone()` where an `Arc<TestScheduler>` is still needed.
+- Synchronous test code that called `Scheduler::block` needs a `TestDriver` or a
+  `LocalExecutor` to call `block_on()` on. Neither is `Send`, so pass one in
+  where the code only holds a `BackgroundExecutor`.
 - Replace `TestAppContext::builder().with_scheduler(cx.scheduler().clone())`
   with `TestAppContext::builder().with_driver(cx.driver().clone())` (or
   `cx.new_app_builder()` to share runtime ownership).
@@ -70,4 +77,6 @@ In tests and benchmarks:
   instead of `gpui_scheduler::Yield`.
 - `ThreadedDispatcher::foreground_session` creates a
   `ForegroundSession<Coalesced>` passed to `run_until_idle` and
-  `run_ready_main_tasks`.
+  `run_ready_main_tasks`. If you only need background work, replace
+  `ForegroundExecutor::new(dispatcher).background_executor()` with
+  `ThreadedDispatcher::background_executor()`.
