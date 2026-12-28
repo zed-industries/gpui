@@ -30,7 +30,6 @@ use gpui::{
 /// UI-thread consumer of the dispatcher's foreground tasks.
 pub(crate) struct ForegroundQueue {
     session: ForegroundSession<Coalesced>,
-    dispatcher: Arc<WindowsDispatcher>,
     executor: ForegroundExecutor,
 }
 
@@ -41,18 +40,11 @@ impl ForegroundQueue {
             platform_window_handle: hwnd.into(),
             validation_number,
         });
-        let session = ForegroundSession::with_wake(dispatcher.clone(), {
-            let dispatcher = dispatcher.clone();
-            move || {
-                dispatcher.post_wake().log_err();
-            }
+        let session = ForegroundSession::with_wake(dispatcher.clone(), move || {
+            dispatcher.post_wake().log_err();
         });
         let executor = session.executor();
-        Self {
-            session,
-            dispatcher,
-            executor,
-        }
+        Self { session, executor }
     }
 
     pub(crate) fn executor(&self) -> &ForegroundExecutor {
@@ -81,13 +73,7 @@ impl ForegroundQueue {
 
         log::debug!("foreground task timeout reached");
         pump_events();
-        match self.session.rearm_wake() {
-            WakeStatus::Rearmed => return,
-            WakeStatus::MoreWork => {}
-        }
-        if self.dispatcher.post_wake().is_err() {
-            self.session.reset_wake();
-        }
+        self.session.rearm_or_wake();
     }
 
     fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> bool {

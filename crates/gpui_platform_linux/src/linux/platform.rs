@@ -29,7 +29,7 @@ use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
     Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession, GraphicalEnvironment,
     HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, WakeStatus, WindowAppearance,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, WindowAppearance,
     WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -84,7 +84,6 @@ pub(crate) type LinuxTextSystem = cfg_select! {
 
 pub(crate) struct LinuxCommon {
     foreground_session: Rc<ForegroundSession<Coalesced>>,
-    main_ping: calloop::ping::Ping,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -134,17 +133,13 @@ impl LinuxCommon {
         let callbacks = PlatformHandlers::default();
 
         let dispatcher = Arc::new(LinuxDispatcher::new());
-        let foreground_session = Rc::new(ForegroundSession::with_wake(dispatcher, {
-            let main_ping = main_ping.clone();
-            move || {
-                main_ping.ping();
-            }
+        let foreground_session = Rc::new(ForegroundSession::with_wake(dispatcher, move || {
+            main_ping.ping();
         }));
         let foreground_executor = foreground_session.executor();
 
         let common = LinuxCommon {
             foreground_session,
-            main_ping,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -191,10 +186,7 @@ impl LinuxCommon {
         main_source: calloop::ping::PingSource,
         power_receiver: calloop::channel::Channel<SystemPowerEvent>,
     ) -> anyhow::Result<Vec<RegistrationToken>> {
-        let (session, main_ping) = {
-            let common = common.borrow();
-            (common.foreground_session.clone(), common.main_ping.clone())
-        };
+        let session = common.borrow().foreground_session.clone();
         let main_token = loop_handle
             .insert_source(main_source, {
                 let loop_handle = loop_handle.clone();
@@ -202,7 +194,6 @@ impl LinuxCommon {
                 move |(), &mut (), _| {
                     let common = common.clone();
                     let session = session.clone();
-                    let main_ping = main_ping.clone();
                     loop_handle.insert_idle(move |_| {
                         let pending = session.pending_turns();
                         for _ in 0..pending {
@@ -214,10 +205,7 @@ impl LinuxCommon {
                                 after_runnable();
                             }
                         }
-                        match session.rearm_wake() {
-                            WakeStatus::Rearmed => {}
-                            WakeStatus::MoreWork => main_ping.ping(),
-                        }
+                        session.rearm_or_wake();
                     });
                 }
             })

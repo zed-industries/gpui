@@ -2257,15 +2257,17 @@ fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
-    // If wake delivery failed while work remains, `reset_wake` lets the next enqueue wake again.
-    session.reset_wake();
+    // Yielding with work remaining fires `wake` once to schedule another slice.
+    session.rearm_or_wake();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
     while let Some(turn) = session.next_turn(TurnKind::Any) {
         turn.run();
     }
-    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+    session.rearm_or_wake();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 3);
@@ -2398,4 +2400,108 @@ fn polled_futures_are_dropped_where_they_were_pinned() {
             "{outcome:?} future was moved before its drop on {exit:?}"
         );
     }
+}
+
+#[test]
+fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
+    let (notify, turns) = flume::unbounded();
+    let session = LocalSession::new(scheduler(), move |dispatch| {
+        notify.send(dispatch).ok();
+    });
+    let executor = session.executor();
+
+    // 1. Parked untimed idle task cancelled via `drop(task)`.
+    let held = Arc::new(());
+    let held_in_task = held.clone();
+    let task = executor.spawn_when_idle(None, async move {
+        let _held = held_in_task;
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(
+        turns.try_recv(),
+        Ok(LocalDispatch::WhenIdle { timeout: None })
+    );
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert_eq!(Arc::strong_count(&held), 2);
+
+    drop(task);
+    assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
+    assert_eq!(session.pending_idle_turns(), 0);
+    session.next_turn(TurnKind::Normal).unwrap().run();
+    assert_eq!(Arc::strong_count(&held), 1);
+
+    // 2. Parked detached untimed idle task abandoned when its last waker drops off-thread.
+    let held = Arc::new(());
+    let held_in_task = held.clone();
+    let (waker_tx, waker_rx) = oneshot::channel();
+    let mut waker_tx = Some(waker_tx);
+    executor
+        .spawn_when_idle(
+            None,
+            std::future::poll_fn(move |cx| {
+                let _held = &held_in_task;
+                if let Some(tx) = waker_tx.take() {
+                    tx.send(cx.waker().clone()).unwrap();
+                }
+                Poll::<()>::Pending
+            }),
+        )
+        .detach();
+    assert_eq!(
+        turns.try_recv(),
+        Ok(LocalDispatch::WhenIdle { timeout: None })
+    );
+    session.next_turn(TurnKind::Idle).unwrap().run();
+    let waker = waker_rx.now_or_never().unwrap().unwrap();
+    assert_eq!(Arc::strong_count(&held), 2);
+
+    std::thread::spawn(move || drop(waker)).join().unwrap();
+    assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
+    assert_eq!(session.pending_idle_turns(), 0);
+    session.next_turn(TurnKind::Normal).unwrap().run();
+    assert_eq!(Arc::strong_count(&held), 1);
+
+    // 3. Unpolled queued idle tasks (untimed and timed) cancelled before idle time arrives.
+    let held_untimed = Arc::new(());
+    let held_untimed_in_task = held_untimed.clone();
+    let untimed = executor.spawn_when_idle(None, async move {
+        let _held = held_untimed_in_task;
+    });
+    let held_timed = Arc::new(());
+    let held_timed_in_task = held_timed.clone();
+    let timed = executor.spawn_when_idle(Some(Duration::from_secs(60)), async move {
+        let _held = held_timed_in_task;
+    });
+    turns.drain();
+    assert_eq!(session.pending_idle_turns(), 2);
+
+    drop(untimed);
+    drop(timed);
+    assert_eq!(
+        turns.drain().collect::<Vec<_>>(),
+        [LocalDispatch::Normal, LocalDispatch::Normal]
+    );
+    assert_eq!(session.pending_idle_turns(), 0);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
+    while let Some(turn) = session.next_turn(TurnKind::Normal) {
+        turn.run();
+    }
+    assert_eq!(Arc::strong_count(&held_untimed), 1);
+    assert_eq!(Arc::strong_count(&held_timed), 1);
+
+    // 4. An unrun `TurnKind::Idle` turn whose task is cancelled before the turn is dropped.
+    let held = Arc::new(());
+    let held_in_task = held.clone();
+    let task = executor.spawn_when_idle(None, async move {
+        let _held = held_in_task;
+    });
+    turns.drain();
+    let turn = session.next_turn(TurnKind::Idle).unwrap();
+    drop(task);
+    assert!(turns.is_empty());
+    drop(turn);
+    assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
+    assert_eq!(session.pending_idle_turns(), 0);
+    session.next_turn(TurnKind::Normal).unwrap().run();
+    assert_eq!(Arc::strong_count(&held), 1);
 }

@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     mem,
+    ptr::NonNull,
     rc::Rc,
     sync::{
         Arc, Weak,
@@ -126,6 +127,11 @@ pub(super) enum RearmWake {
     Unused,
 }
 
+pub(super) enum RearmOrWake {
+    Done(NotifyCall),
+    Unused,
+}
+
 /// Flattens lifecycle state and wake coalescing into one discriminant so
 /// [`Inbox::enqueue`] dispatches in a single branch and drops the notifier on close.
 enum Phase {
@@ -137,10 +143,8 @@ enum Phase {
     WakeArmed(WakeFn),
     /// A wake is already in flight; submissions only enqueue until [`Inbox::rearm_wake`].
     WakePending(WakeFn),
-    /// The next turn cancels every task; fires `wake()` on the next submission.
-    WakeClosingArmed(WakeFn),
     /// The next turn cancels every task; a wake is already in flight.
-    WakeClosingPending(WakeFn),
+    WakeClosing(WakeFn),
     /// `Inbox::close` is actively draining tasks and queued work.
     Draining,
     /// The session dropped its futures and rejects messages.
@@ -303,6 +307,42 @@ impl TurnQueue {
             NextIdleTurn::Empty
         }
     }
+
+    fn promote_idle_to_normal(&mut self, raw: NonNull<TaskHeader>) -> bool {
+        if let Some(index) = self
+            .idle_untimed
+            .iter()
+            .position(|(_, task)| task.ptr_eq(raw))
+        {
+            let (order, task) = self
+                .idle_untimed
+                .remove(index)
+                .expect("position returned a valid index");
+            self.insert_normal_ordered(order, task);
+            return true;
+        }
+        let timed_key = self
+            .idle_timed_by_deadline
+            .iter()
+            .find_map(|(&key, task)| task.ptr_eq(raw).then_some(key));
+        if let Some((deadline, order)) = timed_key {
+            let task = self
+                .idle_timed_by_deadline
+                .remove(&(deadline, order))
+                .expect("timed key came from map");
+            self.idle_timed_by_order.remove(&order);
+            self.insert_normal_ordered(order, task);
+            return true;
+        }
+        false
+    }
+
+    fn insert_normal_ordered(&mut self, order: i64, task: TaskRef) {
+        let index = self
+            .normal
+            .partition_point(|&(existing_order, _)| existing_order < order);
+        self.normal.insert(index, (order, task));
+    }
 }
 
 struct Queue {
@@ -383,9 +423,55 @@ impl Inbox {
 
     /// Returns a task whose turn didn't run, ahead of the work queued after
     /// it, and requests another turn. Drops it if the session is closed.
-    pub(super) fn put_back(&self, queued: QueuedTask) {
+    pub(super) fn put_back(&self, mut queued: QueuedTask) {
+        if queued.task.is_cancelled() {
+            queued.lane = Lane::Normal;
+        }
         let dispatch = queued.lane.dispatch(|| self.clock.now());
         self.enqueue(queued, dispatch, TurnQueue::push_front);
+    }
+
+    /// Moves an already-queued idle task to the normal lane so cancellation
+    /// runs without waiting for idle time.
+    pub(super) fn promote_to_normal(&self, raw: NonNull<TaskHeader>) {
+        let call = {
+            let mut queue = self.queue.lock();
+            let Queue {
+                messages,
+                handles: _,
+                phase,
+            } = &mut *queue;
+            match phase {
+                Phase::PerTurnOpen(notify) => {
+                    if messages.promote_idle_to_normal(raw) {
+                        NotifyCall::PerTurn(notify.clone(), LocalDispatch::Normal)
+                    } else {
+                        NotifyCall::None
+                    }
+                }
+                Phase::WakeArmed(_) => {
+                    if messages.promote_idle_to_normal(raw) {
+                        let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                            unreachable!();
+                        };
+                        let call = NotifyCall::Wake(wake.clone());
+                        *phase = Phase::WakePending(wake);
+                        call
+                    } else {
+                        NotifyCall::None
+                    }
+                }
+                Phase::WakePending(_) => {
+                    messages.promote_idle_to_normal(raw);
+                    NotifyCall::None
+                }
+                Phase::PerTurnClosing(_)
+                | Phase::WakeClosing(_)
+                | Phase::Draining
+                | Phase::Closed => NotifyCall::None,
+            }
+        };
+        call.fire();
     }
 
     #[inline]
@@ -407,7 +493,7 @@ impl Inbox {
                     insert(messages, queued);
                     Ok(NotifyCall::PerTurn(notify.clone(), notify_dispatch))
                 }
-                Phase::WakePending(_) | Phase::WakeClosingPending(_) | Phase::Draining => {
+                Phase::WakePending(_) | Phase::WakeClosing(_) | Phase::Draining => {
                     insert(messages, queued);
                     Ok(NotifyCall::None)
                 }
@@ -418,15 +504,6 @@ impl Inbox {
                     insert(messages, queued);
                     let call = NotifyCall::Wake(wake.clone());
                     *phase = Phase::WakePending(wake);
-                    Ok(call)
-                }
-                Phase::WakeClosingArmed(_) => {
-                    let Phase::WakeClosingArmed(wake) = mem::replace(phase, Phase::Draining) else {
-                        unreachable!();
-                    };
-                    insert(messages, queued);
-                    let call = NotifyCall::Wake(wake.clone());
-                    *phase = Phase::WakeClosingPending(wake);
                     Ok(call)
                 }
                 Phase::Closed => Err(queued),
@@ -444,9 +521,7 @@ impl Inbox {
             Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 queue.messages.pop(kind).map_or(Next::Empty, Next::Task)
             }
-            Phase::PerTurnClosing(_)
-            | Phase::WakeClosingArmed(_)
-            | Phase::WakeClosingPending(_) => Next::Closing,
+            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) => Next::Closing,
             Phase::Draining | Phase::Closed => Next::Closed,
         }
     }
@@ -469,9 +544,7 @@ impl Inbox {
             Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 queue.messages.len()
             }
-            Phase::PerTurnClosing(_)
-            | Phase::WakeClosingArmed(_)
-            | Phase::WakeClosingPending(_) => 1,
+            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) => 1,
             Phase::Draining | Phase::Closed => 0,
         }
     }
@@ -483,11 +556,7 @@ impl Inbox {
             Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 queue.messages.pending_idle_turns()
             }
-            Phase::PerTurnClosing(_)
-            | Phase::WakeClosingArmed(_)
-            | Phase::WakeClosingPending(_)
-            | Phase::Draining
-            | Phase::Closed => 0,
+            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) | Phase::Draining | Phase::Closed => 0,
         }
     }
 
@@ -498,11 +567,9 @@ impl Inbox {
             Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 queue.messages.next_idle_turn()
             }
-            Phase::PerTurnClosing(_)
-            | Phase::WakeClosingArmed(_)
-            | Phase::WakeClosingPending(_)
-            | Phase::Draining
-            | Phase::Closed => NextIdleTurn::Empty,
+            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) | Phase::Draining | Phase::Closed => {
+                NextIdleTurn::Empty
+            }
         }
     }
 
@@ -536,14 +603,7 @@ impl Inbox {
                 }
                 RearmWake::Rearmed
             }
-            Phase::WakeClosingPending(_) => RearmWake::MoreWork,
-            Phase::WakeClosingArmed(_) => {
-                let Phase::WakeClosingArmed(wake) = mem::replace(phase, Phase::Draining) else {
-                    unreachable!();
-                };
-                *phase = Phase::WakeClosingPending(wake);
-                RearmWake::MoreWork
-            }
+            Phase::WakeClosing(_) => RearmWake::MoreWork,
             Phase::Draining | Phase::Closed => RearmWake::Rearmed,
             Phase::PerTurnOpen(_) | Phase::PerTurnClosing(_) => {
                 unreachable!("rearm_wake is only callable on Coalesced sessions")
@@ -551,29 +611,45 @@ impl Inbox {
         }
     }
 
-    /// Clears the coalesced wake-in-flight flag even when work remains queued,
-    /// so a subsequent enqueue calls `wake` again after a failed wake delivery.
-    pub(super) fn reset_wake(&self) {
+    /// Re-arms a coalesced wake if no turns remain queued, or invokes `wake`
+    /// immediately to schedule another slice when turns remain.
+    pub(super) fn rearm_or_wake(&self, close_when_unused: bool) -> RearmOrWake {
         let mut queue = self.queue.lock();
-        match &queue.phase {
-            Phase::WakePending(_) => {
-                let Phase::WakePending(wake) = mem::replace(&mut queue.phase, Phase::Draining)
-                else {
-                    unreachable!();
-                };
-                queue.phase = Phase::WakeArmed(wake);
+        let Queue {
+            messages,
+            handles,
+            phase,
+        } = &mut *queue;
+        match phase {
+            Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                if !messages.is_empty() {
+                    let wake = match mem::replace(phase, Phase::Draining) {
+                        Phase::WakeArmed(wake) | Phase::WakePending(wake) => wake,
+                        Phase::PerTurnOpen(_)
+                        | Phase::PerTurnClosing(_)
+                        | Phase::WakeClosing(_)
+                        | Phase::Draining
+                        | Phase::Closed => unreachable!(),
+                    };
+                    let call = NotifyCall::Wake(wake.clone());
+                    *phase = Phase::WakePending(wake);
+                    return RearmOrWake::Done(call);
+                }
+                if close_when_unused && handles.strong_count() == 0 {
+                    return RearmOrWake::Unused;
+                }
+                if let Phase::WakePending(_) = phase {
+                    let Phase::WakePending(wake) = mem::replace(phase, Phase::Draining) else {
+                        unreachable!();
+                    };
+                    *phase = Phase::WakeArmed(wake);
+                }
+                RearmOrWake::Done(NotifyCall::None)
             }
-            Phase::WakeClosingPending(_) => {
-                let Phase::WakeClosingPending(wake) =
-                    mem::replace(&mut queue.phase, Phase::Draining)
-                else {
-                    unreachable!();
-                };
-                queue.phase = Phase::WakeClosingArmed(wake);
-            }
-            Phase::WakeArmed(_) | Phase::WakeClosingArmed(_) | Phase::Draining | Phase::Closed => {}
+            Phase::WakeClosing(wake) => RearmOrWake::Done(NotifyCall::Wake(wake.clone())),
+            Phase::Draining | Phase::Closed => RearmOrWake::Done(NotifyCall::None),
             Phase::PerTurnOpen(_) | Phase::PerTurnClosing(_) => {
-                unreachable!("reset_wake is only callable on Coalesced sessions")
+                unreachable!("rearm_or_wake is only callable on Coalesced sessions")
             }
         }
     }
@@ -596,21 +672,51 @@ impl Inbox {
             }
             Phase::WakeArmed(wake) => {
                 let call = NotifyCall::Wake(wake.clone());
-                queue.phase = Phase::WakeClosingPending(wake);
+                queue.phase = Phase::WakeClosing(wake);
                 call
             }
             Phase::WakePending(wake) => {
-                queue.phase = Phase::WakeClosingPending(wake);
+                queue.phase = Phase::WakeClosing(wake);
                 NotifyCall::None
             }
             same @ (Phase::PerTurnClosing(_)
-            | Phase::WakeClosingArmed(_)
-            | Phase::WakeClosingPending(_)
+            | Phase::WakeClosing(_)
             | Phase::Draining
             | Phase::Closed) => {
                 queue.phase = same;
                 NotifyCall::None
             }
+        }
+    }
+
+    fn notify_if_maybe_finished(&self) -> NotifyCall {
+        let mut queue = self.queue.lock();
+        let Queue {
+            messages,
+            handles,
+            phase,
+        } = &mut *queue;
+        let may_be_finished = handles.strong_count() == 0 && messages.is_empty();
+        if !may_be_finished {
+            return NotifyCall::None;
+        }
+        match phase {
+            Phase::PerTurnOpen(notify) => {
+                NotifyCall::PerTurn(notify.clone(), LocalDispatch::Normal)
+            }
+            Phase::WakeArmed(_) => {
+                let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                    unreachable!();
+                };
+                let call = NotifyCall::Wake(wake.clone());
+                *phase = Phase::WakePending(wake);
+                call
+            }
+            Phase::WakePending(_)
+            | Phase::PerTurnClosing(_)
+            | Phase::WakeClosing(_)
+            | Phase::Draining
+            | Phase::Closed => NotifyCall::None,
         }
     }
 
@@ -625,8 +731,7 @@ impl Inbox {
                 | Phase::PerTurnClosing(_)
                 | Phase::WakeArmed(_)
                 | Phase::WakePending(_)
-                | Phase::WakeClosingArmed(_)
-                | Phase::WakeClosingPending(_)) => notifier,
+                | Phase::WakeClosing(_)) => notifier,
                 Phase::Draining => return,
                 Phase::Closed => {
                     queue.phase = Phase::Closed;
@@ -684,36 +789,7 @@ struct HandleGuard(Arc<Inbox>);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        let call = {
-            let mut queue = self.0.queue.lock();
-            let may_be_finished = queue.handles.strong_count() == 0 && queue.messages.is_empty();
-            if may_be_finished {
-                match &mut queue.phase {
-                    Phase::PerTurnOpen(notify) => {
-                        NotifyCall::PerTurn(notify.clone(), LocalDispatch::Normal)
-                    }
-                    Phase::WakeArmed(_) => {
-                        let Phase::WakeArmed(wake) =
-                            mem::replace(&mut queue.phase, Phase::Draining)
-                        else {
-                            unreachable!();
-                        };
-                        let call = NotifyCall::Wake(wake.clone());
-                        queue.phase = Phase::WakePending(wake);
-                        call
-                    }
-                    Phase::WakePending(_)
-                    | Phase::PerTurnClosing(_)
-                    | Phase::WakeClosingArmed(_)
-                    | Phase::WakeClosingPending(_)
-                    | Phase::Draining
-                    | Phase::Closed => NotifyCall::None,
-                }
-            } else {
-                NotifyCall::None
-            }
-        };
-        call.fire();
+        self.0.notify_if_maybe_finished().fire();
     }
 }
 

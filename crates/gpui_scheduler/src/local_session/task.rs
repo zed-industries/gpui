@@ -310,7 +310,21 @@ unsafe impl Send for TaskRef {}
 
 impl TaskRef {
     #[inline]
+    pub(super) fn ptr_eq(&self, raw: NonNull<TaskHeader>) -> bool {
+        self.0 == raw
+    }
+
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
+        unsafe { self.0.as_ref() }.state.load(Acquire) & CANCELLED != 0
+    }
+
+    #[inline]
     pub(super) fn dispatch(&self) -> LocalDispatch {
+        if self.is_cancelled() {
+            return LocalDispatch::Normal;
+        }
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
         unsafe { self.0.as_ref() }.dispatch
     }
@@ -1297,8 +1311,20 @@ where
             return;
         }
 
-        // SAFETY: The CAS above set `DETACHED` and cleared `AWAITER` (`AcqRel`), transferring `SessionTask`'s `REF_ONE`.
-        unsafe { Self::release_detached_handle(raw, prev) };
+        let release_guard = mem::DropGuard::new((raw, prev), |(raw, prev)| {
+            // SAFETY: The CAS above set `DETACHED` and cleared `AWAITER` (`AcqRel`), transferring `SessionTask`'s `REF_ONE`.
+            unsafe { Self::release_detached_handle(raw, prev) };
+        });
+        if prev & (CLOSING_STAGE | FUTURE_GONE) == 0 {
+            match header.dispatch {
+                LocalDispatch::Normal => {}
+                LocalDispatch::WhenIdle { timeout: _ } => {
+                    let inbox = header.inbox.clone();
+                    inbox.promote_to_normal(raw);
+                }
+            }
+        }
+        drop(release_guard);
     }
 
     /// Reconstructs and drops `Box<TaskCell<S, F, T>>` once all lifetime tokens have reached 0.

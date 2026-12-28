@@ -84,13 +84,19 @@ unsafe impl Send for WebSessionSlot {}
 unsafe impl Sync for WebSessionSlot {}
 
 impl WebSessionSlot {
-    fn run_normal_turn(&self) {
+    fn run_normal_turn(self: &Arc<Self>, window: &web_sys::Window) {
         debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
         // SAFETY: Only called on `self.main_thread_id`; the borrow of `self.state`
         // ends before `turn_kind` polls user code.
-        let session = unsafe { (*self.state.get()).session.upgrade() };
+        let (session, had_idle_request) = unsafe {
+            let state = &*self.state.get();
+            (state.session.upgrade(), state.idle_request.is_some())
+        };
         if let Some(session) = session {
             session.turn_kind(TurnKind::Normal);
+            if had_idle_request {
+                self.sync_idle_callback(window);
+            }
         }
     }
 
@@ -687,8 +693,9 @@ fn schedule_foreground_turn(
 ) {
     match dispatch {
         LocalDispatch::Normal => {
+            let callback_window = window.clone();
             let callback = Closure::once_into_js(move || {
-                slot.run_normal_turn();
+                slot.run_normal_turn(&callback_window);
             });
             window
                 .set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), 0)

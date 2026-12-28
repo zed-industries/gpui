@@ -453,8 +453,9 @@ impl DedicatedExecutor {
     /// Creates a dedicated session that coalesces wake notifications.
     ///
     /// Send the [`SessionSeed`] to its thread, call [`SessionSeed::start`], and
-    /// drain turns until [`LocalSession::rearm_wake`] returns `true` before
-    /// parking. See [`LocalSession::with_wake`](crate::LocalSession::with_wake).
+    /// drain turns until [`LocalSession::rearm_wake`] returns
+    /// [`WakeStatus::Rearmed`](crate::WakeStatus::Rearmed) before parking. See
+    /// [`LocalSession::with_wake`](crate::LocalSession::with_wake).
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,

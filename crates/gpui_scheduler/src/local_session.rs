@@ -18,7 +18,7 @@ use crate::Instant;
 use crate::{
     LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
     local_session::{
-        inbox::{DroppedTasks, Inbox, Next, QueuedTask, RearmWake},
+        inbox::{DroppedTasks, Inbox, Next, QueuedTask, RearmOrWake, RearmWake},
         task::TaskHeader,
     },
 };
@@ -304,8 +304,9 @@ impl LocalSession<Coalesced> {
     ///
     /// `wake` is called only when work arrives while no wake is in flight. After
     /// draining turns, call [`Self::rearm_wake`] to re-arm `wake` atomically if
-    /// the inbox is empty. `wake` may be called from any thread, including while
-    /// a task is being polled, and must not block on the session.
+    /// the inbox is empty, or [`Self::rearm_or_wake`] when yielding back to an
+    /// event loop while work may remain. `wake` may be called from any thread,
+    /// including while a task is being polled, and must not block on the session.
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -320,13 +321,16 @@ impl LocalSession<Coalesced> {
         )
     }
 
-    /// Re-arms a coalesced wake notification if no turns remain queued.
-    pub fn rearm_wake(&self) -> WakeStatus {
-        let close_when_unused = match self.0.lifetime {
+    fn close_when_unused(&self) -> bool {
+        match self.0.lifetime {
             Lifetime::Owner => false,
             Lifetime::Work => Rc::strong_count(&self.0) == 1 && self.0.tasks.get().is_empty(),
-        };
-        match self.0.inbox.rearm_wake(close_when_unused) {
+        }
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued.
+    pub fn rearm_wake(&self) -> WakeStatus {
+        match self.0.inbox.rearm_wake(self.close_when_unused()) {
             RearmWake::Rearmed => WakeStatus::Rearmed,
             RearmWake::MoreWork => WakeStatus::MoreWork,
             RearmWake::Unused => {
@@ -336,10 +340,13 @@ impl LocalSession<Coalesced> {
         }
     }
 
-    /// Clears the coalesced wake-in-flight state even when work remains queued,
-    /// so a subsequent enqueue calls `wake` again after a failed wake delivery.
-    pub fn reset_wake(&self) {
-        self.0.inbox.reset_wake();
+    /// Re-arms a coalesced wake notification if no turns remain queued, or calls
+    /// `wake` to schedule another slice when work remains.
+    pub fn rearm_or_wake(&self) {
+        match self.0.inbox.rearm_or_wake(self.close_when_unused()) {
+            RearmOrWake::Done(call) => call.fire(),
+            RearmOrWake::Unused => self.close(),
+        }
     }
 }
 

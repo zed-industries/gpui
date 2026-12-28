@@ -35,8 +35,9 @@ poll each lane with `session.next_turn(TurnKind::Normal)` and
 earliest queued idle deadline). Event loops that drain turns after a single
 edge-triggered wake can use `LocalSession::with_wake(scheduler, wake)`
 (`LocalSession<Coalesced>`) and check `session.rearm_wake() == WakeStatus::Rearmed`
-before sleeping. Dropping or calling `session.close()` cancels all remaining
-local tasks on that thread.
+before sleeping, or call `session.rearm_or_wake()` when yielding with turns
+remaining. Dropping or calling `session.close()` cancels all remaining local
+tasks on that thread.
 
 If you implement `gpui_scheduler::Scheduler`, remove `schedule_local` and
 `block` (and if you implement `PlatformDispatcher`, remove

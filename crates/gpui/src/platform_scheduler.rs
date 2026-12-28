@@ -46,10 +46,10 @@ impl ForegroundSession<Coalesced> {
         self.session.rearm_wake()
     }
 
-    /// Clears the coalesced wake-in-flight state even when work remains queued,
-    /// so a subsequent enqueue calls `wake` again after a failed wake delivery.
-    pub fn reset_wake(&self) {
-        self.session.reset_wake();
+    /// Re-arms a coalesced wake notification if no turns remain queued, or calls
+    /// `wake` to schedule another slice when work remains.
+    pub fn rearm_or_wake(&self) {
+        self.session.rearm_or_wake();
     }
 }
 
