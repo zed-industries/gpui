@@ -13,10 +13,10 @@ fn fs_subpixel_sprite(input: MonoSpriteVarying) -> SubpixelSpriteFragmentOutput 
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var sample = textureSample(t_sprite, s_sprite, tile_position).rgb;
-    if (gamma_params.is_bgr != 0u) {
+    if (gamma_is_bgr() != 0u) {
         sample = sample.bgr;
     }
-    let alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, gamma_params.subpixel_enhanced_contrast, gamma_params.gamma_ratios);
+    let alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, gamma_subpixel_enhanced_contrast(), gamma_ratios());
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {

@@ -833,11 +833,27 @@ impl WgpuContext {
         self.backend
     }
 
+    /// Qualcomm Adreno 5xx Vulkan drivers (e.g. Adreno 540 on Snapdragon 835)
+    /// intermittently drop draws that read storage or uniform buffers, while
+    /// `Rgba32Uint` texture loads stay intact. Route both globals and instance
+    /// data through uint textures on these adapters.
+    pub fn uses_texture_globals(&self) -> bool {
+        Self::requires_texture_globals(&self.adapter)
+    }
+
+    pub(crate) fn requires_texture_globals(adapter: &wgpu::Adapter) -> bool {
+        let info = adapter.get_info();
+        info.backend == wgpu::Backend::Vulkan && is_adreno_5xx_adapter(&info.name)
+    }
+
     pub fn uses_texture_instance_data(&self) -> bool {
         Self::requires_texture_instance_data(&self.adapter)
     }
 
     fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
+        if Self::requires_texture_globals(adapter) {
+            return true;
+        }
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }
@@ -862,6 +878,10 @@ impl WgpuContext {
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
     }
+}
+
+fn is_adreno_5xx_adapter(name: &str) -> bool {
+    name.contains("Adreno (TM) 5")
 }
 
 fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
@@ -1097,5 +1117,17 @@ mod tests {
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
         );
+    }
+
+    #[test]
+    fn adreno_5xx_adapter_detection_matches_only_500_series() {
+        use super::is_adreno_5xx_adapter;
+        assert!(is_adreno_5xx_adapter("Adreno (TM) 540"));
+        assert!(is_adreno_5xx_adapter("Adreno (TM) 512"));
+        assert!(is_adreno_5xx_adapter("Adreno (TM) 530"));
+        assert!(!is_adreno_5xx_adapter("Adreno (TM) 650"));
+        assert!(!is_adreno_5xx_adapter("Adreno (TM) 740"));
+        assert!(!is_adreno_5xx_adapter("Mali-G715"));
+        assert!(!is_adreno_5xx_adapter("Apple M3"));
     }
 }
