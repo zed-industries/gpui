@@ -46,30 +46,17 @@ impl ObjectFit {
 
     /// Like [`Self::get_bounds`], with the size the image is displayed at.
     pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
-        // The ratio divisions below require positive, finite dimensions.
-        // Degenerate inputs (zero, negative, NaN, infinite) would produce NaN
-        // or infinite bounds, so return an empty rect at the bounds origin.
-        let image_width = f32::from(image_size.width);
-        let image_height = f32::from(image_size.height);
-        let bounds_width = f32::from(bounds.size.width);
-        let bounds_height = f32::from(bounds.size.height);
-        if image_width <= 0.0
-            || image_height <= 0.0
-            || bounds_width <= 0.0
-            || bounds_height <= 0.0
-            || !image_width.is_finite()
-            || !image_height.is_finite()
-            || !bounds_width.is_finite()
-            || !bounds_height.is_finite()
-        {
+        let image_ratio = image_size.width / image_size.height;
+        let bounds_ratio = bounds.size.width / bounds.size.height;
+
+        // Zero, negative, or non-finite dimensions make a ratio non-positive or non-finite.
+        let is_degenerate = |ratio: f32| !ratio.is_finite() || ratio <= 0.0;
+        if is_degenerate(image_ratio) || is_degenerate(bounds_ratio) {
             return Bounds {
                 origin: bounds.origin,
                 size: size(px(0.), px(0.)),
             };
         }
-
-        let image_ratio = image_size.width / image_size.height;
-        let bounds_ratio = bounds.size.width / bounds.size.height;
 
         match self {
             ObjectFit::Fill => bounds,
