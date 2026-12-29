@@ -17,15 +17,15 @@ use std::{
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
-/// Only macOS shows native views so far, where the view is an `NSView`.
-/// [`NativeView::new`] fails on every other platform.
-///
 /// The view is composited beneath the window's GPUI content and shows through
 /// wherever this handle is used as an element, so elements painted after it
 /// cover it like they would cover any other element. The view is treated as
 /// opaque, and is not affected by element opacity or transformations.
 ///
-/// Mouse input over the view goes to the view, and to nothing behind it,
+/// Use [`occlude`](InteractiveElement::occlude) to intercept input over the
+/// view. Some platforms pick the target before dispatching a mouse press.
+///
+/// On macOS mouse input over the view goes to the view, and to nothing behind it,
 /// wherever the view would be hovered as an element: wherever no element
 /// painted after it blocks the mouse, as one that calls
 /// [`occlude`](InteractiveElement::occlude) or
@@ -76,10 +76,14 @@ pub(crate) struct NativeViewState {
 impl NativeView {
     /// Attaches a platform view to the window.
     ///
+    /// Native views do not change GPUI's text rendering mode. On the web,
+    /// subpixel-antialiased text cannot blend correctly with the view beneath
+    /// the canvas. Give GPUI text over the view an opaque GPUI background
+    /// or use [`crate::TextRenderingMode::Grayscale`].
+    ///
     /// # Errors
     ///
-    /// Fails on platforms that cannot composite native views, which is every
-    /// platform but macOS for now.
+    /// Fails if the platform cannot attach the view.
     ///
     /// # Safety
     ///
@@ -246,6 +250,43 @@ impl Element for NativeViewElement {
 }
 
 impl Window {
+    pub(super) fn collect_native_view_hitboxes(&mut self) {
+        use crate::NativeViewHitbox;
+        use std::ops::ControlFlow;
+
+        let mut pending: smallvec::SmallVec<[_; 4]> = self
+            .rendered_frame
+            .scene
+            .native_views
+            .iter()
+            .map(|view| {
+                (
+                    view.hitbox_id,
+                    view.bounds.intersect(&view.content_mask.bounds),
+                )
+            })
+            .collect();
+        let mut geometry = std::mem::take(&mut self.rendered_frame.scene.native_view_hitboxes);
+        self.rendered_frame.records.hitboxes_rev(|hitbox| {
+            if hitbox.behavior == HitboxBehavior::Normal {
+                return ControlFlow::Continue(());
+            }
+            if let Some(index) = pending.iter().position(|(id, _)| *id == hitbox.id) {
+                geometry.push(NativeViewHitbox::View(pending.swap_remove(index).1));
+                if pending.is_empty() {
+                    return ControlFlow::Break(());
+                }
+            } else {
+                let bounds = self.snap_bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                if !bounds.is_empty() && pending.iter().any(|(_, view)| view.intersects(&bounds)) {
+                    geometry.push(NativeViewHitbox::Blocker(bounds));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        self.rendered_frame.scene.native_view_hitboxes = geometry;
+    }
+
     /// Tells the platform which native view, if any, the focused handle belongs to.
     pub(super) fn sync_native_view_focus(&mut self) {
         self.native_views.retain(|view| view.strong_count() > 0);
@@ -281,7 +322,7 @@ impl Window {
         });
     }
 
-    fn native_view_for_focus(&self, focus: FocusId) -> Option<NativeViewId> {
+    pub(super) fn native_view_for_focus(&self, focus: FocusId) -> Option<NativeViewId> {
         self.native_views
             .iter()
             .filter_map(Weak::upgrade)

@@ -1353,7 +1353,7 @@ pub enum DrawOutcome {
 }
 
 #[expect(missing_docs)]
-pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle + std::any::Any {
     // region: Shared
 
     /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
@@ -1513,6 +1513,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<Box<dyn std::any::Any>> {
         None
     }
+    /// Whether the platform needs native view input regions before events arrive.
+    fn needs_native_view_hitboxes(&self) -> bool {
+        false
+    }
+    /// How a visible native view blocks input to elements behind it.
+    fn native_view_hitbox_behavior(&self) -> crate::HitboxBehavior {
+        crate::HitboxBehavior::BlockMouse
+    }
     /// Gives keyboard input to the native view, or back to the window's own
     /// content for `None`.
     fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}
@@ -1526,6 +1534,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback invoked when the user moves keyboard input to
     /// a native view through the platform, such as by clicking in it.
     fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
+    /// Called when keyboard focus leaves the window's native views.
+    fn on_native_view_blurred(&self, _callback: Box<dyn FnMut()>) {}
     /// Registers the callback offered each key press before the native view
     /// that has keyboard input, which returns whether it used the key.
     ///

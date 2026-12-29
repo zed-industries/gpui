@@ -408,26 +408,8 @@ impl Render for HelloWeb {
 // Entry point
 // ---------------------------------------------------------------------------
 
-fn requested_backend() -> gpui_platform::WebBackendPreference {
-    let search = web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .unwrap_or_default();
-    if search
-        .trim_start_matches('?')
-        .split('&')
-        .any(|parameter| parameter == "backend=webgpu")
-    {
-        gpui_platform::WebBackendPreference::WebGpu
-    } else if search
-        .trim_start_matches('?')
-        .split('&')
-        .any(|parameter| parameter == "backend=webgl")
-    {
-        gpui_platform::WebBackendPreference::WebGl
-    } else {
-        gpui_platform::WebBackendPreference::Auto
-    }
-}
+mod backend;
+use backend::requested_backend;
 
 thread_local! {
     static APPLICATION: RefCell<Option<ApplicationHandle>> = RefCell::new(None);

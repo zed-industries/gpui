@@ -571,6 +571,17 @@ struct QuadVarying {
 }
 
 @vertex
+fn vs_native_view(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_native_view() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
+@vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
     let quad = load_quad(instance_id);
 
