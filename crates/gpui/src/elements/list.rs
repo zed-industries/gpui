@@ -2031,7 +2031,7 @@ mod test {
                 item_ix: 2,
                 offset_in_item: px(0.),
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let update = window.last_a11y_tree_update().unwrap();
             let nodes: gpui_util::collections::FxHashMap<_, _> =

@@ -1695,7 +1695,7 @@ mod tests {
             ..Default::default()
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             test(view.read(cx).clone(), window, cx);
         });
     }
@@ -1765,7 +1765,7 @@ mod tests {
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
             window.dispatch_mouse_move(links.at(1), cx);
             window.dispatch_mouse_move(inside, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
             window.dispatch_mouse_move(outside, cx);
             window.dispatch_mouse_move(outside, cx);
@@ -1786,7 +1786,7 @@ mod tests {
             assert_eq!(*links.clicks.borrow(), [0, 1]);
 
             down(window, cx, links.at(1), MouseButton::Left);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             up(window, cx, links.at(1), MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0, 1, 0]);
         });
@@ -1798,7 +1798,7 @@ mod tests {
             let first = links.at(1);
             for release in [links.at(7), links.at(11), point(px(5.), px(200.))] {
                 down(window, cx, first, MouseButton::Left);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 up(window, cx, release, MouseButton::Left);
                 up(window, cx, first, MouseButton::Left);
                 assert!(links.clicks.borrow().is_empty());
@@ -1814,7 +1814,7 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let first = links.at(1);
             down(window, cx, first, MouseButton::Right);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             up(window, cx, first, MouseButton::Right);
             up(window, cx, first, MouseButton::Left);
             assert!(links.clicks.borrow().is_empty());

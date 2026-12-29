@@ -494,7 +494,7 @@ mod tests {
                     image: image.clone(),
                     sizes: vec![size(px(32.), px(32.)), size(px(64.), px(64.))],
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;
                 assert_eq!(sprites.len(), 2);
                 assert_eq!(sprites[0].tile.bounds.size, image.size(0));
@@ -530,7 +530,7 @@ mod tests {
                 image,
                 sizes: vec![size(px(1280.), px(1280.))],
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         window.run_until_parked();
         window.update(|window, _| {
@@ -555,7 +555,7 @@ mod tests {
         });
         window.run_until_parked();
         window.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(1), DevicePixels(8192)));
         });
@@ -576,7 +576,7 @@ mod tests {
             window.run_until_parked();
             let mut tiles = || {
                 window.update(|window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     window
                         .rendered_frame
                         .scene
@@ -607,7 +607,7 @@ mod tests {
         });
         window.run_until_parked();
         window.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.has_image_atlas_entry(&image));
             window.drop_image(image.clone()).unwrap();
             assert!(window.has_image_atlas_entry(&image));
@@ -615,7 +615,7 @@ mod tests {
                 view.sizes.clear();
                 cx.notify();
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!window.has_image_atlas_entry(&image));
         });
     }
@@ -996,7 +996,7 @@ mod tests {
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale_factor);
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;
                 assert_eq!(sprites.len(), 16);
                 for sprite in sprites {

@@ -4061,7 +4061,7 @@ mod tests {
         assert!(matches!(configured.keyboard, Some(ElementBox::Arena(_))));
         assert!(matches!(configured.drag_drop, Some(ElementBox::Arena(_))));
 
-        scope.exit(&cx.element_arena).clear(cx);
+        drop(scope);
         let mut node = accesskit::Node::new(accesskit::Role::Button);
         outside.write_a11y_info(&mut node);
         assert_eq!(node.label(), Some("persistent"));
@@ -4099,7 +4099,7 @@ mod tests {
         ] {
             assert!(matches!(style, ElementBox::Arena(_)));
         }
-        scope.exit(&cx.element_arena).clear(cx);
+        drop(scope);
         assert!(matches!(
             outside.interactivity().hover_style,
             Some(ElementBox::Heap(_))
@@ -4140,7 +4140,7 @@ mod tests {
         }
 
         let (_, mut cx) = cx.add_window_view(|_, _| View);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
     }
 
     #[gpui::test]
@@ -4161,7 +4161,7 @@ mod tests {
         let clicks = Rc::new(Cell::new(0));
         let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
         let listeners = cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.rendered_frame.records.count_mouse_listeners()
         });
         let position = point(px(10.), px(10.));
@@ -4201,7 +4201,7 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window(|_, _| View(events.clone()));
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseDownEvent {
                     position: point(px(10.), px(10.)),
@@ -4286,7 +4286,7 @@ mod tests {
         });
         let window = AnyWindowHandle::from(window);
 
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(anonymous_paint_count.get(), 0);
         assert_eq!(stateful_width.get(), px(10.));
@@ -4359,7 +4359,7 @@ mod tests {
         let any_window = AnyWindowHandle::from(window);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
@@ -4371,7 +4371,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
 
@@ -4381,7 +4381,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
     }
@@ -4399,14 +4399,14 @@ mod tests {
         let any_window = AnyWindowHandle::from(window);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
 
         key_down(cx, any_window, "a");
-        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
     }
@@ -4529,7 +4529,7 @@ mod tests {
         let pointer_position = point(px(10.), px(10.));
 
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(pointer_position, cx);
         })
         .unwrap();
@@ -4542,12 +4542,12 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
 
         key_down(cx, any_window, "b");
-        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
 
@@ -4588,7 +4588,7 @@ mod tests {
         let mouse_position = point(px(10.), px(10.));
 
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(mouse_position, cx);
         })
         .unwrap();
@@ -4606,7 +4606,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4622,7 +4622,7 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4953,7 +4953,7 @@ mod tests {
         fn paints(cx: &mut VisualTestContext, color: crate::Hsla) -> bool {
             cx.update(|window, cx| {
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window
                     .painted_quads()
                     .iter()
@@ -5107,12 +5107,12 @@ mod tests {
         for offset in [-25.4, -25.4, 0.] {
             outer.set_offset(point(px(0.), px(offset)));
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 anchor.scroll_to(window, cx);
             });
             platform.simulate_frame_request(Default::default());
             cx.run_until_parked();
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
             assert_eq!(inner.bounds().top(), px(50. + offset.round()));
             assert_eq!(inner.offset().y, px(-95.));
             assert_eq!(target.get(), inner.bounds().top());
@@ -5198,7 +5198,7 @@ mod tests {
                     .to_platform_input(),
                     cx,
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         assert!(matches!(
@@ -5252,7 +5252,7 @@ mod tests {
 
         test_app
             .update_window(any_window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
 
@@ -5282,7 +5282,7 @@ mod tests {
 
         test_app
             .update_window(any_window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
 
@@ -5420,7 +5420,7 @@ mod tests {
                     .downcast::<TooltipOwner>()
                     .unwrap()
                     .update(cx, |owner, _| owner.clip_height = Some(px(5.)));
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         assert!(active_tooltip.borrow().is_none());
@@ -5435,7 +5435,7 @@ mod tests {
                     .downcast::<TooltipOwner>()
                     .unwrap()
                     .update(cx, |owner, _| owner.hoverable = true);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             })
             .unwrap();
@@ -5452,13 +5452,13 @@ mod tests {
                     .downcast::<TooltipOwner>()
                     .unwrap()
                     .update(cx, |owner, _| owner.target_top = px(100.));
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
-            .update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .update_window(any_window, |_, window, cx| window.draw(cx))
             .unwrap();
         assert!(active_tooltip.borrow().is_none());
     }
@@ -5549,7 +5549,7 @@ mod tests {
 
         test_app
             .update_window(any_window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
 
@@ -5566,7 +5566,7 @@ mod tests {
                 let _receiver =
                     window.prompt(crate::PromptLevel::Warning, "message", None, &["Ok"], cx);
                 assert!(window.has_active_prompt());
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
 
@@ -5592,7 +5592,7 @@ mod tests {
 
         test_app
             .update_window(any_window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let started = TouchEvent {
                     id: TouchId(1),
                     phase: TouchPhase::Started,
@@ -5631,7 +5631,7 @@ mod tests {
             }
         });
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             for (id, samples) in [
                 (
                     TouchId(1),
@@ -5831,7 +5831,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
     }
@@ -5883,7 +5883,7 @@ mod tests {
             let (mut cx, window, clicks, _focus_a, _focus_b) = setup_keyboard_activation_test();
 
             cx.update_window(window, |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let position = point(px(10.), px(10.));
                 window.dispatch_mouse_move(position, cx);
                 window.dispatch_event(
@@ -6129,7 +6129,7 @@ mod tests {
                 }
             })
             .into();
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window, |_, window, cx| window.draw(cx))
             .unwrap();
 
         // Focus the *second* group's container, then advance like Tab would.
@@ -6172,7 +6172,7 @@ mod tests {
 
         cx.update(|window, cx| {
             let [second, skipped, first] = view.read(cx).0.clone();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             for expected in [&first, &second, &first] {
                 window.focus_next(cx);
@@ -6749,7 +6749,7 @@ mod tests {
                 group_width,
             }
         }));
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window, |_, window, cx| window.draw(cx))
             .unwrap();
 
         let press = |cx: &mut TestAppContext, position: Point<Pixels>| {
@@ -6765,7 +6765,7 @@ mod tests {
                     .to_platform_input(),
                     cx,
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         };
@@ -6781,7 +6781,7 @@ mod tests {
                     .to_platform_input(),
                     cx,
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         };
@@ -6825,7 +6825,7 @@ mod tests {
     #[gpui::test]
     fn grid_cols_max_content_sizes_columns_to_their_content(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| ContentSizedGrid);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
 
         let mut bounds = |selector: &'static str| {

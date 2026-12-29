@@ -1559,7 +1559,7 @@ mod tests {
             cx.platform()
                 .expect_window(window.into())
                 .simulate_scale_factor_change(scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }

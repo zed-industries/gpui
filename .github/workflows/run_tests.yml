@@ -117,6 +117,7 @@ jobs:
           arena::tests::
           app::test::
           window::tests::nested_window_draw_defers_arena_clear
+          window::tests::escaped_element_is_invalidated_when_draw_
 
   dependencies_and_licenses:
     needs: changes

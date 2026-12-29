@@ -2849,7 +2849,7 @@ mod tests {
                     }
                 })));
                 // A synchronous GPUI draw, unlike WM_PAINT, does not hold DrawCoordinator.
-                cx.update_window(outer.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                cx.update_window(outer.into(), |_, window, cx| window.draw(cx))?;
                 anyhow::ensure!(task.take().is_none() && !rendered.get());
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
