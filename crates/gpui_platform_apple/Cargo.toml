@@ -18,6 +18,11 @@ workspace = true
 path = "src/gpui_platform_apple.rs"
 doctest = false
 
+[[test]]
+name = "foreground_session"
+path = "tests/foreground_session.rs"
+harness = false
+
 [features]
 default = []
 font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
