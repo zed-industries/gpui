@@ -892,6 +892,8 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
 /// opaque alpha mode for windows with an alpha channel, and always reports one on Wayland.
 ///
 /// Fixed by <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/27605>.
+/// Remove this workaround once GPUI drops support for systems with an older Mesa, such as
+/// Ubuntu 22.04 and Debian 12.
 #[cfg(not(target_family = "wasm"))]
 fn presents_nothing(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>) -> bool {
     is_old_software_vulkan(&adapter.get_info())
