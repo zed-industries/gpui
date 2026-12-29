@@ -1,7 +1,5 @@
 use crate::BackgroundExecutor;
 #[cfg(not(target_family = "wasm"))]
-use crate::ForegroundExecutor;
-#[cfg(not(target_family = "wasm"))]
 use gpui_scheduler::TestDriver;
 use gpui_scheduler::{SharedRng, TestScheduler};
 #[cfg(not(target_family = "wasm"))]
@@ -68,7 +66,7 @@ impl TestBackgroundExecutorExt for BackgroundExecutor {
 
     fn allow_parking(&self) {
         scheduler(self).allow_parking();
-        if std::env::var("GPUI_RUN_UNTIL_PARKED_LOG").ok().as_deref() == Some("1") {
+        if gpui_util::env_flag("GPUI_RUN_UNTIL_PARKED_LOG") {
             log::warn!("[gpui::executor] allow_parking: enabled");
         }
     }
@@ -87,21 +85,6 @@ impl TestBackgroundExecutorExt for BackgroundExecutor {
 
     fn set_num_cpus(&self, count: usize) {
         scheduler(self).set_num_cpus(count);
-    }
-}
-
-/// Runs async tests on a foreground executor.
-#[cfg(not(target_family = "wasm"))]
-pub trait TestForegroundExecutorExt {
-    /// Block on a test while allowing tasks spawned in its own session to run.
-    #[track_caller]
-    fn block_test<R>(&self, future: impl Future<Output = R>) -> R;
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl TestForegroundExecutorExt for ForegroundExecutor {
-    fn block_test<R>(&self, future: impl Future<Output = R>) -> R {
-        self.as_ref().block_test(future)
     }
 }
 

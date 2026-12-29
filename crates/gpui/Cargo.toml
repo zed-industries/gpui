@@ -40,7 +40,13 @@ test-support = [
     "dep:futures-concurrency",
     "dep:postage",
 ]
-bench-support = ["headless-renderer", "profiler", "dep:criterion", "dep:bench_metrics"]
+bench-support = [
+    "headless-renderer",
+    "profiler",
+    "gpui_scheduler/bench-support",
+    "dep:criterion",
+    "dep:bench_metrics",
+]
 # Preserve the published feature name while consumers migrate to `bench-support`.
 bench = ["bench-support"]
 inspector = ["gpui_macros/inspector"]

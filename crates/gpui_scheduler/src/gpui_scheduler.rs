@@ -4,6 +4,8 @@
 mod clock;
 mod executor;
 mod local_session;
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+mod seeds;
 #[cfg(any(test, feature = "test-support"))]
 mod test_clock;
 #[cfg(any(test, feature = "test-support"))]
@@ -19,10 +21,17 @@ pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, LocalExecutor,
     SendLocalExecutor, Task,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use local_session::SessionId;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use local_session::SessionId;
 pub use local_session::{
-    Coalesced, LocalSession, NextIdleTurn, NotifyMode, PerTurn, SessionSeed, Turn, TurnKind,
-    WakeStatus,
+    Coalesced, LocalSession, NextIdleTurn, NotifyMode, PerTurn, TurnKind, WakeStatus,
 };
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use seeds::{calculate_seeds, env_seed};
+#[cfg(any(test, feature = "test-support"))]
+pub use seeds::{default_seed, print_seed_progress};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
@@ -30,13 +39,11 @@ pub use test_scheduler::{SharedRng, TestDriver, TestRuntime, TestScheduler, Test
 
 use futures::channel::oneshot;
 use std::{
+    any::Any,
     future::Future,
     panic::Location,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -105,18 +112,6 @@ pub enum ThreadPriority {
     Utility,
 }
 
-impl From<Priority> for ThreadPriority {
-    fn from(priority: Priority) -> Self {
-        match priority {
-            #[allow(deprecated)]
-            Priority::RealtimeAudio => Self::High,
-            Priority::High => Self::UserInteractive,
-            Priority::Medium => Self::Normal,
-            Priority::Low => Self::Utility,
-        }
-    }
-}
-
 /// The moment a task was spawned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpawnTime(Instant);
@@ -178,7 +173,7 @@ pub trait Scheduler: Send + Sync {
 
     /// Acquires an optional platform guard held while parking a thread with a
     /// timeout, such as raised OS timer resolution on Windows.
-    fn prepare_timed_park(&self) -> Option<Box<dyn std::any::Any>> {
+    fn prepare_timed_park(&self) -> Option<ParkGuard> {
         None
     }
 
@@ -223,6 +218,23 @@ impl dyn Scheduler {
     }
 }
 
+/// Opaque RAII guard returned by [`Scheduler::prepare_timed_park`] and held
+/// while a thread is parked with a timeout.
+#[derive(Debug)]
+#[must_use = "dropping the guard releases timed-park preparation"]
+pub struct ParkGuard {
+    _guard: Box<dyn Any>,
+}
+
+impl ParkGuard {
+    /// Wraps `guard` so it is dropped when the timed park finishes.
+    pub fn new(guard: impl Any) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
 /// Options for dedicated work, set through [`DedicatedBuilder`].
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -232,17 +244,6 @@ pub struct DedicatedOptions {
     pub name: Option<String>,
     /// The scheduling priority of the dedicated thread.
     pub priority: ThreadPriority,
-}
-
-/// Identifies a [`LocalSession`] within the process.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SessionId(u64);
-
-impl SessionId {
-    fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Relaxed))
-    }
 }
 
 /// A delay registered when the timer is created, not when it is first polled.
@@ -258,7 +259,7 @@ impl Timer {
     }
 
     /// Creates a timer that completes when the sender signals or is dropped.
-    pub fn new(rx: oneshot::Receiver<()>) -> Self {
+    pub(crate) fn new(rx: oneshot::Receiver<()>) -> Self {
         Self(Some(rx))
     }
 

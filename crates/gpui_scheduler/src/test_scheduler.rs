@@ -2,10 +2,12 @@ use crate::{
     BackgroundExecutor, Clock, DedicatedExecutor, DedicatedOptions, Instant, LocalDispatch,
     LocalExecutor, LocalSession, Priority, RunnableMeta, Scheduler, SessionId, TestClock, Timer,
     local_session::{Lifetime, SessionHost, UnstartedSession},
+    seeds::{calculate_seeds, default_seed, print_seed_progress},
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
 use futures::channel::oneshot;
+use gpui_util::env_flag;
 use indexmap::IndexMap;
 use parking_lot::{Mutex, MutexGuard};
 use rand::{
@@ -18,7 +20,6 @@ use std::{
     any::type_name_of_val,
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet, VecDeque},
-    env,
     fmt::Write,
     future::Future,
     mem,
@@ -35,6 +36,7 @@ use std::{
 };
 
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
+const DEBUG_SCHEDULER_VAR_NAME: &str = "DEBUG_SCHEDULER";
 
 /// Owns a test's tasks and cancels them when dropped.
 ///
@@ -57,6 +59,44 @@ impl TestRuntime {
                 sessions: RefCell::default(),
             })),
         }
+    }
+
+    /// Run a test once using the `SEED` environment variable (defaulting to 0).
+    pub fn once<R>(f: impl AsyncFnOnce(TestDriver) -> R) -> R {
+        Self::with_seed(default_seed(), f)
+    }
+
+    /// Run a test multiple times with sequential seeds starting from the `SEED`
+    /// environment variable (defaulting to 0). `ITERATIONS` overrides
+    /// `default_iterations`.
+    pub fn many<R>(default_iterations: usize, mut f: impl AsyncFnMut(TestDriver) -> R) -> Vec<R> {
+        let print_progress = print_seed_progress();
+        let (seeds, _) = calculate_seeds(default_iterations as u64, &[]);
+
+        seeds
+            .map(|seed| {
+                let mut unwind_safe_f = std::panic::AssertUnwindSafe(&mut f);
+                if print_progress {
+                    eprintln!("Running seed: {seed}");
+                }
+                match std::panic::catch_unwind(move || Self::with_seed(seed, &mut *unwind_safe_f)) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("\x1b[31mFailing Seed: {seed}\x1b[0m");
+                        std::panic::resume_unwind(error);
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(TestDriver) -> R) -> R {
+        let runtime = Self::new(TestSchedulerConfig::with_seed(seed));
+        let driver = runtime.driver();
+        let result = driver.block_on(f(driver.clone()));
+        driver.run(); // Ensure spawned tasks finish up before returning in tests
+        runtime.finish();
+        result
     }
 
     /// Runs the tasks and creates local executors.
@@ -95,57 +135,28 @@ impl Drop for TestRuntime {
 /// A deterministic scheduler, shared by the executors of a test.
 ///
 /// Any thread can hold it, submit work to it and read its clock. Only a
-/// [`TestDriver`] runs that work. Create one with [`Self::once`], [`Self::many`]
-/// or [`TestRuntime::new`].
+/// [`TestDriver`] runs that work. Create one with [`TestRuntime::once`],
+/// [`TestRuntime::many`] or [`TestRuntime::new`].
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
     state: Arc<Mutex<SchedulerState>>,
     thread: Thread,
+    log_clock: bool,
 }
 
 impl TestScheduler {
-    /// Run a test once with default configuration (seed 0)
+    /// Run a test once using the `SEED` environment variable (defaulting to 0).
+    #[deprecated(since = "0.4.0", note = "use `TestRuntime::once` instead")]
     pub fn once<R>(f: impl AsyncFnOnce(TestDriver) -> R) -> R {
-        Self::with_seed(0, f)
+        TestRuntime::once(f)
     }
 
-    /// Run a test multiple times with sequential seeds (0, 1, 2, ...)
-    pub fn many<R>(default_iterations: usize, mut f: impl AsyncFnMut(TestDriver) -> R) -> Vec<R> {
-        let num_iterations = std::env::var("ITERATIONS")
-            .map(|iterations| iterations.parse().unwrap())
-            .unwrap_or(default_iterations);
-
-        let seed = std::env::var("SEED")
-            .map(|seed| seed.parse().unwrap())
-            .unwrap_or(0);
-
-        let interactive = !std::env::var("SCHEDULER_NONINTERACTIVE").is_ok();
-
-        (seed..seed + num_iterations as u64)
-            .map(|seed| {
-                let mut unwind_safe_f = std::panic::AssertUnwindSafe(&mut f);
-                if interactive {
-                    eprintln!("Running seed: {seed}");
-                }
-                match std::panic::catch_unwind(move || Self::with_seed(seed, &mut *unwind_safe_f)) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        eprintln!("\x1b[31mFailing Seed: {seed}\x1b[0m");
-                        std::panic::resume_unwind(error);
-                    }
-                }
-            })
-            .collect()
-    }
-
-    fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(TestDriver) -> R) -> R {
-        // Declared first to drop after the test future.
-        let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
-        let driver = runtime.driver();
-        let result = driver.block_on(f(driver.clone()));
-        driver.run(); // Ensure spawned tasks finish up before returning in tests
-        result
+    /// Run a test multiple times with sequential seeds starting from the `SEED`
+    /// environment variable (defaulting to 0).
+    #[deprecated(since = "0.4.0", note = "use `TestRuntime::many` instead")]
+    pub fn many<R>(default_iterations: usize, f: impl AsyncFnMut(TestDriver) -> R) -> Vec<R> {
+        TestRuntime::many(default_iterations, f)
     }
 
     fn new(config: TestSchedulerConfig) -> Self {
@@ -168,11 +179,12 @@ impl TestScheduler {
                 num_cpus_override: None,
                 non_determinism_error: None,
                 phase: Phase::Running,
-                parking_allowed_once: false,
+                parking_allowed_once: config.allow_parking,
                 unparked: false,
             })),
             clock: Arc::new(TestClock::new()),
             thread: thread::current(),
+            log_clock: config.log_clock,
         }
     }
 
@@ -198,10 +210,6 @@ impl TestScheduler {
         self.state.lock().allow_parking = false;
     }
 
-    pub fn parking_allowed(&self) -> bool {
-        self.state.lock().allow_parking
-    }
-
     /// Runs subsequent `spawn_blocking` closures on the native blocking pool.
     /// The rest of the scheduler stays single-threaded. While a worker is
     /// outstanding, the scheduler may park to wait for its result.
@@ -217,18 +225,9 @@ impl TestScheduler {
         self.state.lock().blocking.enabled = false;
     }
 
-    pub fn is_main_thread(&self) -> bool {
-        self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
-    }
-
     /// Override the CPU count for every session. Zero restores the default of four.
     pub fn set_num_cpus(&self, count: usize) {
         self.state.lock().num_cpus_override = std::num::NonZeroUsize::new(count);
-    }
-
-    /// The configured CPU count, if overridden.
-    pub fn num_cpus_override(&self) -> Option<usize> {
-        self.state.lock().num_cpus_override.map(|count| count.get())
     }
 
     /// Create a background executor for this scheduler
@@ -306,15 +305,6 @@ impl TestScheduler {
         self.thread.unpark();
     }
 
-    pub fn advance_clock_to_next_timer(&self) -> bool {
-        if let Some(timer) = self.state.lock().timers.first() {
-            self.clock.advance(timer.expiration - self.clock.now());
-            true
-        } else {
-            false
-        }
-    }
-
     /// Lets a session request turns from any thread.
     fn turn_requests(
         self: &Arc<Self>,
@@ -345,7 +335,7 @@ struct DriverState {
 }
 
 impl Deref for TestDriver {
-    type Target = Arc<TestScheduler>;
+    type Target = TestScheduler;
 
     fn deref(&self) -> &Self::Target {
         &self.0.scheduler
@@ -368,7 +358,7 @@ impl SessionHost for WeakDriver {
     fn block(
         &self,
         _scheduler: &dyn Scheduler,
-        session_id: Option<SessionId>,
+        session_id: SessionId,
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
@@ -379,7 +369,7 @@ impl SessionHost for WeakDriver {
                 sessions: RefCell::default(),
             })),
         };
-        driver.block(session_id, future, timeout);
+        driver.block(Some(session_id), future, timeout);
     }
 }
 
@@ -387,6 +377,11 @@ impl TestDriver {
     /// The part of the scheduler that other threads can use.
     pub fn scheduler(&self) -> &Arc<TestScheduler> {
         &self.0.scheduler
+    }
+
+    /// Creates a background executor for this scheduler.
+    pub fn background(&self) -> BackgroundExecutor {
+        self.0.scheduler.background()
     }
 
     /// Creates a local executor with a session of its own.
@@ -397,7 +392,7 @@ impl TestDriver {
             self.0.scheduler.clone(),
             self.session_host(),
             Lifetime::Work,
-            self.turn_requests(session_id),
+            self.0.scheduler.turn_requests(session_id),
         ));
         let executor = session.executor();
         let phase = self.state.lock().phase;
@@ -533,7 +528,7 @@ impl TestDriver {
 
         if elapsed_count > 0 {
             let runnables_after = self.state.lock().runnables.len();
-            if std::env::var("DEBUG_SCHEDULER").is_ok() {
+            if self.log_clock {
                 eprintln!(
                     "[scheduler] Expired {} timers at {:?}, runnables: {} -> {}",
                     elapsed_count,
@@ -790,11 +785,19 @@ impl TestDriver {
         }
     }
 
+    pub fn advance_clock_to_next_timer(&self) -> bool {
+        if let Some(timer) = self.state.lock().timers.first() {
+            self.clock.advance(timer.expiration - self.clock.now());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn advance_clock(&self, duration: Duration) {
-        let debug = std::env::var("DEBUG_SCHEDULER").is_ok();
         let start = self.clock.now();
         let next_now = start + duration;
-        if debug {
+        if self.log_clock {
             let timer_count = self.state.lock().timers.len();
             eprintln!(
                 "[scheduler] advance_clock({:?}) from {:?}, {} pending timers",
@@ -807,7 +810,7 @@ impl TestDriver {
                 && timer.expiration <= next_now
             {
                 let advance_to = timer.expiration;
-                if debug {
+                if self.log_clock {
                     eprintln!(
                         "[scheduler] Advancing clock {:?} -> {:?} for timer",
                         self.clock.now(),
@@ -820,7 +823,7 @@ impl TestDriver {
             }
         }
         self.clock.advance(next_now - self.clock.now());
-        if debug {
+        if self.log_clock {
             eprintln!(
                 "[scheduler] advance_clock done, now at {:?}",
                 self.clock.now()
@@ -940,11 +943,14 @@ fn assert_correct_thread(expected: &Thread, state: &mut SchedulerState) {
 
 impl Scheduler for TestScheduler {
     fn is_main_thread(&self) -> bool {
-        self.is_main_thread()
+        self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
     }
 
     fn num_cpus(&self) -> usize {
-        self.num_cpus_override().unwrap_or(4)
+        self.state
+            .lock()
+            .num_cpus_override
+            .map_or(4, |count| count.get())
     }
 
     fn schedule_background_with_priority(
@@ -1031,11 +1037,17 @@ impl Scheduler for TestScheduler {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct TestSchedulerConfig {
     pub seed: u64,
     pub randomize_order: bool,
     pub allow_parking: bool,
+    /// Record where pending tasks were last polled, to print when parking is
+    /// forbidden. Defaults to the `PENDING_TRACES` environment variable.
     pub capture_pending_traces: bool,
+    /// Print clock advances and expired timers. Defaults to the `DEBUG_SCHEDULER`
+    /// environment variable.
+    pub log_clock: bool,
     pub timeout_ticks: RangeInclusive<usize>,
 }
 
@@ -1054,8 +1066,8 @@ impl Default for TestSchedulerConfig {
             seed: 0,
             randomize_order: true,
             allow_parking: false,
-            capture_pending_traces: env::var(PENDING_TRACES_VAR_NAME)
-                .map_or(false, |var| var == "1" || var == "true"),
+            capture_pending_traces: env_flag(PENDING_TRACES_VAR_NAME),
+            log_clock: env_flag(DEBUG_SCHEDULER_VAR_NAME),
             timeout_ticks: 1..=1000,
         }
     }

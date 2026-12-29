@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    BackgroundExecutor, Coalesced, ForegroundSession, NotifyMode, PlatformDispatcher, Priority,
+    BackgroundExecutor, Coalesced, ForegroundSession, PlatformDispatcher, Priority,
     RunnableVariant, ThreadPriority, WakeStatus, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
 };
@@ -320,15 +320,15 @@ impl ThreadedDispatcher {
     /// Runs up to the initial queue length of main-thread tasks in `session`.
     ///
     /// Returns whether any ran. This snapshots the count, not task identities.
-    pub fn run_ready_main_tasks<M: NotifyMode>(&self, session: &ForegroundSession<M>) -> bool {
+    pub fn run_ready_main_tasks(&self, session: &ForegroundSession<Coalesced>) -> bool {
         self.run_ready_main_tasks_with(session, || true, || {})
     }
 
     /// Runs a count-bounded ready turn, checking `should_continue` before every poll.
     /// Calls `after_poll` after each turn returns.
-    pub(crate) fn run_ready_main_tasks_with<M: NotifyMode>(
+    pub(crate) fn run_ready_main_tasks_with(
         &self,
-        session: &ForegroundSession<M>,
+        session: &ForegroundSession<Coalesced>,
         mut should_continue: impl FnMut() -> bool,
         mut after_poll: impl FnMut(),
     ) -> bool {
@@ -413,7 +413,7 @@ impl ThreadedDispatcher {
     /// timer runnables are queued or running, and no armed timer is due. Timers
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
     #[cfg(any(test, feature = "bench-support"))]
-    pub(crate) fn is_idle<M: NotifyMode>(&self, session: &ForegroundSession<M>) -> bool {
+    pub(crate) fn is_idle(&self, session: &ForegroundSession<Coalesced>) -> bool {
         !session.has_pending_turns() && !self.has_due_timer() && *self.idle.inflight.lock() == 0
     }
 

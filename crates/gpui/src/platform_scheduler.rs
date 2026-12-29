@@ -1,8 +1,8 @@
 use crate::{ForegroundExecutor, PlatformDispatcher, RunnableMeta};
 use gpui_scheduler::{
     Clock, Coalesced, DedicatedExecutor, DedicatedOptions, Instant, LocalDispatch, LocalSession,
-    NextIdleTurn, NotifyMode, PerTurn, Priority, Runnable, Scheduler, SystemTime, Timer, TurnKind,
-    WakeStatus,
+    NextIdleTurn, NotifyMode, ParkGuard, PerTurn, Priority, Runnable, Scheduler, SystemTime, Timer,
+    TurnKind, WakeStatus,
 };
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -26,6 +26,23 @@ impl ForegroundSession<PerTurn> {
     ) -> Self {
         let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher));
         Self::from_session(LocalSession::new(scheduler, notify))
+    }
+
+    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
+    /// in this session's inbox.
+    pub fn pending_idle_turns(&self) -> usize {
+        self.session.pending_idle_turns()
+    }
+
+    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
+    /// session's inbox on the scheduler's [`Clock`].
+    pub fn next_idle_turn(&self) -> NextIdleTurn {
+        self.session.next_idle_turn()
+    }
+
+    /// Runs at most one queued turn matching `kind`, returning whether one ran.
+    pub fn turn_kind(&self, kind: TurnKind) -> bool {
+        self.session.turn_kind_with(kind, profile_turn)
     }
 }
 
@@ -76,43 +93,22 @@ impl<M: NotifyMode> ForegroundSession<M> {
         self.pending_turns() > 0
     }
 
-    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
-    /// in this session's inbox.
-    pub fn pending_idle_turns(&self) -> usize {
-        self.session.pending_idle_turns()
-    }
-
-    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
-    /// session's inbox on the scheduler's [`Clock`].
-    pub fn next_idle_turn(&self) -> NextIdleTurn {
-        self.session.next_idle_turn()
-    }
-
     /// Runs at most one queued turn of any kind, returning whether one ran.
     pub fn turn(&self) -> bool {
-        self.turn_kind(TurnKind::Any)
-    }
-
-    /// Runs at most one queued turn matching `kind`, returning whether one ran.
-    pub fn turn_kind(&self, kind: TurnKind) -> bool {
-        let Some(turn) = self.session.next_turn(kind) else {
-            return false;
-        };
-        let metadata = turn.metadata();
-        let spawned = metadata.spawned();
-        let location = metadata.location();
-        crate::profiler::update_running_task(spawned, location);
-        let _save_timing = gpui_util::defer(|| {
-            crate::profiler::save_task_timing();
-        });
-        turn.run();
-        true
+        self.session.turn_with(profile_turn)
     }
 
     /// Cancels every task without polling it and rejects new ones.
     pub fn close(&self) {
         self.session.close();
     }
+}
+
+fn profile_turn(metadata: RunnableMeta) -> impl Drop {
+    crate::profiler::update_running_task(metadata.spawned(), metadata.location());
+    gpui_util::defer(|| {
+        crate::profiler::save_task_timing();
+    })
 }
 
 impl<M: NotifyMode> Drop for ForegroundSession<M> {
@@ -152,8 +148,8 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.idle_time_remaining()
     }
 
-    fn prepare_timed_park(&self) -> Option<Box<dyn std::any::Any>> {
-        Some(Box::new(self.dispatcher.increase_timer_resolution()))
+    fn prepare_timed_park(&self) -> Option<ParkGuard> {
+        self.dispatcher.increase_timer_resolution()
     }
 
     fn schedule_background_with_priority(
@@ -254,13 +250,16 @@ mod tests {
             std::thread::Builder::new().name(name).spawn(body)?;
             Ok(())
         }
-        fn increase_timer_resolution(&self) -> crate::TimerResolutionGuard {
+        fn increase_timer_resolution(&self) -> Option<ParkGuard> {
             use std::sync::atomic::Ordering::SeqCst;
             self.timer_resolution_acquires.fetch_add(1, SeqCst);
             let releases = self.timer_resolution_releases.clone();
-            gpui_util::defer(Box::new(move || {
-                releases.fetch_add(1, SeqCst);
-            }))
+            Some(ParkGuard::new(std::mem::DropGuard::new(
+                releases,
+                |releases| {
+                    releases.fetch_add(1, SeqCst);
+                },
+            )))
         }
     }
 
@@ -483,7 +482,7 @@ mod tests {
         let dedicated = background
             .dedicated()
             .name("named-executor")
-            .priority(Priority::High)
+            .priority(ThreadPriority::UserInteractive)
             .executor();
         let name = futures::executor::block_on(
             dedicated.spawn(async { std::thread::current().name().map(str::to_owned) }),
@@ -726,6 +725,30 @@ mod tests {
         );
         assert_eq!(dispatcher.timer_resolution_acquires.load(SeqCst), 1);
         assert_eq!(dispatcher.timer_resolution_releases.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn default_dispatcher_has_no_timed_park_guard() {
+        struct DefaultDispatcher;
+
+        impl PlatformDispatcher for DefaultDispatcher {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, _runnable: RunnableVariant, _priority: Priority) {}
+            fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {}
+            fn spawn_dedicated_thread(
+                &self,
+                _name: String,
+                _priority: ThreadPriority,
+                _body: Box<dyn FnOnce() + Send>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let scheduler = PlatformScheduler::new(Arc::new(DefaultDispatcher));
+        assert!(scheduler.prepare_timed_park().is_none());
     }
 
     #[cfg(feature = "profiler")]

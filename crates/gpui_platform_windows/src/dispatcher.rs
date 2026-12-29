@@ -24,7 +24,7 @@ use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
     Coalesced, ForegroundExecutor, ForegroundSession, PlatformDispatcher, Priority,
-    RunnableVariant, ThreadPriority, TimerResolutionGuard, WakeStatus,
+    RunnableVariant, ThreadPriority, WakeStatus, scheduler::ParkGuard,
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
@@ -206,13 +206,24 @@ impl PlatformDispatcher for WindowsDispatcher {
         Ok(())
     }
 
-    fn increase_timer_resolution(&self) -> TimerResolutionGuard {
+    fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+        struct WindowsTimerResolution;
+
+        impl Drop for WindowsTimerResolution {
+            fn drop(&mut self) {
+                // SAFETY: Paired with the `timeBeginPeriod(1)` call that created `Self`.
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+        }
+
+        // SAFETY: `timeBeginPeriod(1)` is paired with `timeEndPeriod(1)` in
+        // `WindowsTimerResolution::drop`.
         unsafe {
             timeBeginPeriod(1);
         }
-        gpui_util::defer(Box::new(|| unsafe {
-            timeEndPeriod(1);
-        }))
+        Some(ParkGuard::new(WindowsTimerResolution))
     }
 }
 

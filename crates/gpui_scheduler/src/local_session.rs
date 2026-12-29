@@ -13,21 +13,49 @@ pub(crate) use inbox::SessionHandle;
 pub use inbox::{NextIdleTurn, TurnKind, WakeStatus};
 pub(crate) use task::{PanicTarget, SessionTask};
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::Clock;
 #[cfg(not(target_family = "wasm"))]
 use crate::Instant;
 use crate::{
-    Clock, LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
+    LocalDispatch, LocalExecutor, RunnableMeta, Scheduler,
     local_session::{
-        inbox::{DroppedTasks, Inbox, Next, QueuedTask, RearmOrWake, RearmWake},
+        inbox::{DroppedTasks, Inbox, Next, PopKind, RearmOrWake, RearmWake},
         task::TaskHeader,
     },
 };
 use std::{
-    cell::Cell, future::Future, marker::PhantomData, mem::DropGuard, ptr::NonNull, rc::Rc,
-    sync::Arc,
+    cell::Cell,
+    future::Future,
+    marker::PhantomData,
+    mem::DropGuard,
+    ptr::NonNull,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 #[cfg(not(target_family = "wasm"))]
 use std::{pin::Pin, task::Context, time::Duration};
+
+/// Identifies a [`LocalSession`] within the process.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "re-exported publicly only under test-support"
+    )
+)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Relaxed))
+    }
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -55,6 +83,7 @@ pub(crate) struct UnstartedSession<M: NotifyMode = PerTurn> {
     _mode: PhantomData<fn() -> M>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl UnstartedSession<PerTurn> {
     pub(crate) fn new(
         clock: Arc<dyn Clock>,
@@ -65,11 +94,8 @@ impl UnstartedSession<PerTurn> {
 }
 
 impl UnstartedSession<Coalesced> {
-    fn with_wake(
-        clock: Arc<dyn Clock>,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> (SessionHandle, Self) {
-        Self::from_inbox(Inbox::with_wake(clock, wake))
+    fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> (SessionHandle, Self) {
+        Self::from_inbox(Inbox::with_wake(wake))
     }
 }
 
@@ -94,20 +120,18 @@ impl<M: NotifyMode> UnstartedSession<M> {
     }
 }
 
-/// A dedicated session that hasn't reached its thread yet, created alongside a
-/// [`DedicatedExecutor`](crate::DedicatedExecutor) by
-/// [`DedicatedExecutor::with_notify`](crate::DedicatedExecutor::with_notify) or
-/// [`DedicatedExecutor::with_wake`](crate::DedicatedExecutor::with_wake).
+/// A dedicated session that hasn't reached its thread yet.
 ///
 /// It already accepts work, which waits for [`Self::start`]. Dropping the seed
 /// cancels that work.
 #[must_use = "dropping the seed cancels the session's work"]
-pub struct SessionSeed<M: NotifyMode = PerTurn> {
+pub(crate) struct SessionSeed<M: NotifyMode = PerTurn> {
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
     unstarted: UnstartedSession<M>,
 }
 
+#[cfg(test)]
 impl SessionSeed<PerTurn> {
     pub(crate) fn new(
         session_id: SessionId,
@@ -132,7 +156,7 @@ impl SessionSeed<Coalesced> {
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> (SessionHandle, Self) {
-        let (handle, unstarted) = UnstartedSession::with_wake(scheduler.clock(), wake);
+        let (handle, unstarted) = UnstartedSession::with_wake(wake);
         (
             handle,
             Self {
@@ -145,7 +169,7 @@ impl SessionSeed<Coalesced> {
 }
 
 impl<M: NotifyMode> SessionSeed<M> {
-    pub fn session_id(&self) -> SessionId {
+    pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
     }
 
@@ -154,7 +178,7 @@ impl<M: NotifyMode> SessionSeed<M> {
     ///
     /// The session closes at the end of the turn that leaves it without tasks,
     /// executors and other ways to submit work.
-    pub fn start(self) -> LocalSession<M> {
+    pub(crate) fn start(self) -> LocalSession<M> {
         self.unstarted
             .start(self.session_id, self.scheduler, Box::new(ThreadHost))
     }
@@ -175,13 +199,12 @@ pub(crate) trait SessionHost {
     /// [`LocalSession::turn`] instead of propagating to the task's awaiter.
     fn unwinds_panics(&self) -> bool;
 
-    /// Blocks `session_id` (or all sessions if `None`) until `future` completes
-    /// or `timeout` elapses.
+    /// Blocks `session_id` until `future` completes or `timeout` elapses.
     #[cfg(not(target_family = "wasm"))]
     fn block(
         &self,
         scheduler: &dyn Scheduler,
-        session_id: Option<SessionId>,
+        session_id: SessionId,
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     );
@@ -199,7 +222,7 @@ impl SessionHost for ThreadHost {
     fn block(
         &self,
         scheduler: &dyn Scheduler,
-        _session_id: Option<SessionId>,
+        _session_id: SessionId,
         mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
@@ -293,6 +316,10 @@ impl TaskList {
 
 /// The part of a session that its executors share.
 pub(crate) struct SessionState {
+    #[cfg_attr(
+        all(target_family = "wasm", not(any(test, feature = "test-support"))),
+        expect(dead_code)
+    )]
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
     host: Box<dyn SessionHost>,
@@ -334,6 +361,36 @@ impl LocalSession<PerTurn> {
         let inbox = Inbox::new(scheduler.clock(), notify);
         Self::from_inbox(session_id, scheduler, host, lifetime, inbox)
     }
+
+    /// Takes at most one queued turn matching `kind`, returning whether one ran.
+    #[inline]
+    pub fn turn_kind(&self, kind: TurnKind) -> bool {
+        self.run_turn(kind.into(), |_| {})
+    }
+
+    /// Takes at most one queued turn matching `kind`, invoking `around` with
+    /// the task's metadata before polling it and dropping the returned guard
+    /// right after the poll finishes. Returns whether a turn ran.
+    #[inline]
+    pub fn turn_kind_with<G>(
+        &self,
+        kind: TurnKind,
+        around: impl FnOnce(RunnableMeta) -> G,
+    ) -> bool {
+        self.run_turn(kind.into(), around)
+    }
+
+    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
+    /// in this session's inbox.
+    pub fn pending_idle_turns(&self) -> usize {
+        self.0.inbox.pending_idle_turns()
+    }
+
+    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
+    /// session's inbox on the scheduler's [`Clock`].
+    pub fn next_idle_turn(&self) -> NextIdleTurn {
+        self.0.inbox.next_idle_turn()
+    }
 }
 
 impl LocalSession<Coalesced> {
@@ -348,7 +405,7 @@ impl LocalSession<Coalesced> {
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let inbox = Inbox::with_wake(scheduler.clock(), wake);
+        let inbox = Inbox::with_wake(wake);
         Self::from_inbox(
             SessionId::next(),
             scheduler,
@@ -416,46 +473,50 @@ impl<M: NotifyMode> LocalSession<M> {
         LocalExecutor::new(self.0.clone())
     }
 
-    /// Takes a turn of any kind, which polls at most one task.
+    /// Takes at most one queued turn of any kind, returning whether one ran.
     #[inline]
-    pub fn turn(&self) {
-        if let Some(turn) = self.next_turn(TurnKind::Any) {
-            turn.run();
-        }
+    pub fn turn(&self) -> bool {
+        self.run_turn(PopKind::Any, |_| {})
     }
 
-    /// Takes the next work of the given kind without running it yet, so that a
-    /// profiler can see what is about to run. Turns can be nested in a poll.
-    ///
-    /// Threads with idle time request [`TurnKind::Normal`] and
-    /// [`TurnKind::Idle`] to match the policy of each notification. Others
-    /// request [`TurnKind::Any`].
+    /// Takes at most one queued turn of any kind, invoking `around` with the
+    /// task's metadata before polling it and dropping the returned guard right
+    /// after the poll finishes. Returns whether a turn ran.
     #[inline]
-    pub fn next_turn(&self, kind: TurnKind) -> Option<Turn<'_>> {
+    pub fn turn_with<G>(&self, around: impl FnOnce(RunnableMeta) -> G) -> bool {
+        self.run_turn(PopKind::Any, around)
+    }
+
+    #[inline]
+    fn run_turn<G>(&self, kind: PopKind, around: impl FnOnce(RunnableMeta) -> G) -> bool {
         match self.0.inbox.next(kind) {
-            Next::Task(queued) => return Some(Turn::new(&self.0, queued)),
-            Next::Empty => self.0.end_turn(),
-            Next::Closing => self.close(),
-            Next::Closed => {}
+            Next::Task(task) => {
+                // Keep `SessionState`'s strong count elevated while the turn
+                // runs so re-entrant turns or executor drops don't close a
+                // `Lifetime::Work` session before this poll finishes.
+                let state = self.0.clone();
+                let guard = around(task.metadata());
+                task.run(&state);
+                drop(guard);
+                drop(state);
+                self.0.end_turn();
+                true
+            }
+            Next::Empty => {
+                self.0.end_turn();
+                false
+            }
+            Next::Closing => {
+                self.close();
+                false
+            }
+            Next::Closed => false,
         }
-        None
     }
 
     /// Returns the number of turns currently queued in this session's inbox.
     pub fn pending_turns(&self) -> usize {
         self.0.inbox.len()
-    }
-
-    /// Returns the number of [`LocalDispatch::WhenIdle`] turns currently queued
-    /// in this session's inbox.
-    pub fn pending_idle_turns(&self) -> usize {
-        self.0.inbox.pending_idle_turns()
-    }
-
-    /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
-    /// session's inbox on the scheduler's [`Clock`].
-    pub fn next_idle_turn(&self) -> NextIdleTurn {
-        self.0.inbox.next_idle_turn()
     }
 
     /// Returns whether the session has been closed.
@@ -476,47 +537,6 @@ impl<M: NotifyMode> LocalSession<M> {
     }
 }
 
-/// Work that a session is about to do. Borrows the session, so it can only run
-/// on its thread.
-///
-/// Dropping it without running it puts the work back and requests another turn.
-#[must_use = "dropping a turn puts its work back"]
-pub struct Turn<'a> {
-    session: &'a Rc<SessionState>,
-    /// The reference keeps the session from closing for lack of work.
-    work: DropGuard<PendingWork, fn(PendingWork)>,
-}
-
-type PendingWork = (Rc<SessionState>, QueuedTask);
-
-impl<'a> Turn<'a> {
-    #[inline]
-    fn new(session: &'a Rc<SessionState>, queued: QueuedTask) -> Self {
-        Self {
-            session,
-            work: DropGuard::new((session.clone(), queued), |(state, queued)| {
-                state.inbox.put_back(queued);
-            }),
-        }
-    }
-
-    /// Describes the task that this turn is for.
-    pub fn metadata(&self) -> &RunnableMeta {
-        let (_, queued) = &*self.work;
-        queued.task.metadata()
-    }
-
-    /// Polls the task, or drops it if it was cancelled or can't be woken anymore.
-    #[inline]
-    pub fn run(self) {
-        let Self { session, work } = self;
-        let (state, queued) = DropGuard::dismiss(work);
-        queued.task.run(&state);
-        drop(state);
-        session.end_turn();
-    }
-}
-
 impl<M: NotifyMode> Drop for LocalSession<M> {
     fn drop(&mut self) {
         self.close();
@@ -524,6 +544,7 @@ impl<M: NotifyMode> Drop for LocalSession<M> {
 }
 
 impl SessionState {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn session_id(&self) -> SessionId {
         self.session_id
     }
@@ -542,17 +563,8 @@ impl SessionState {
         future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
-        self.host.block(
-            self.scheduler.as_ref(),
-            Some(self.session_id),
-            future,
-            timeout,
-        );
-    }
-
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    pub(crate) fn block_all(&self, future: Pin<&mut dyn Future<Output = ()>>) {
-        self.host.block(self.scheduler.as_ref(), None, future, None);
+        self.host
+            .block(self.scheduler.as_ref(), self.session_id, future, timeout);
     }
 
     pub(crate) fn handle(&self) -> SessionHandle {

@@ -11,11 +11,10 @@ the free `spawn_dedicated_thread` helpers. `spawn_thread` receives a name, a
 `ThreadPriority` and a body. It must start the body on a new thread without
 blocking the caller. On the web, create a worker there; `wasm-threads` alone no
 longer creates workers.
-For a custom event loop on another thread, use
-`DedicatedExecutor::with_notify(scheduler, notify)` to obtain a
-`(DedicatedExecutor, SessionSeed)`, move the `SessionSeed` onto that thread,
-call `seed.start()`, and run one `session.turn()` per `notify`. Dropping the
-seed or the thread body before it runs cancels the queued work.
+Dropping the thread body before it runs cancels the queued work. For a custom
+event loop on another thread, create a `LocalSession` there, run one
+`session.turn()` per `notify`, and submit work from other threads through
+`session.executor().to_send()`.
 
 The `gpui_scheduler` feature `wasm-threads` is deprecated and has no effect.
 Remove it from your dependency features. `gpui_platform_web` still uses

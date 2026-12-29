@@ -103,7 +103,7 @@ impl TestAppBuilder {
         let (driver, runtime, fn_name) = match self.schedule {
             TestSchedule::Standalone(seed) => {
                 let runtime =
-                    crate::test::new_runtime(seed.unwrap_or_else(crate::test::default_seed));
+                    crate::test::new_runtime(seed.unwrap_or_else(gpui_scheduler::default_seed));
                 (runtime.driver().clone(), Some(Rc::new(runtime)), None)
             }
             TestSchedule::Shared {

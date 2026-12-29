@@ -63,7 +63,7 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        let runtime = Rc::new(crate::test::new_runtime(crate::test::default_seed()));
+        let runtime = Rc::new(crate::test::new_runtime(gpui_scheduler::default_seed()));
         let platform = Rc::new(VisualTestPlatform::new(
             platform,
             runtime.driver().foreground().into(),

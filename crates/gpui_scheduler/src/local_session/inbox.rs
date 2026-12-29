@@ -34,11 +34,6 @@ cfg_select! {
     }
 }
 
-pub(super) struct QueuedTask {
-    pub(super) task: TaskRef,
-    lane: Lane,
-}
-
 #[derive(Clone, Copy)]
 enum Lane {
     Normal,
@@ -57,27 +52,34 @@ impl Lane {
             },
         }
     }
-
-    /// The policy for another turn, which waits no longer than the first one.
-    fn dispatch(self, now: impl FnOnce() -> Instant) -> LocalDispatch {
-        match self {
-            Self::Normal => LocalDispatch::Normal,
-            Self::Idle { deadline } => LocalDispatch::WhenIdle {
-                timeout: deadline.map(|deadline| deadline.saturating_duration_since(now())),
-            },
-        }
-    }
 }
 
-/// Which work [`LocalSession::next_turn`] takes.
+/// Which work [`LocalSession::turn_kind`] takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnKind {
-    /// Everything in the order it was queued, for threads without idle time.
+    /// Work queued with [`LocalDispatch::Normal`], in order.
+    Normal,
+    /// Work queued with [`LocalDispatch::WhenIdle`], earliest timeout first.
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PopKind {
+    /// Everything in the order it was queued.
     Any,
     /// Work queued with [`LocalDispatch::Normal`], in order.
     Normal,
     /// Work queued with [`LocalDispatch::WhenIdle`], earliest timeout first.
     Idle,
+}
+
+impl From<TurnKind> for PopKind {
+    fn from(kind: TurnKind) -> Self {
+        match kind {
+            TurnKind::Normal => Self::Normal,
+            TurnKind::Idle => Self::Idle,
+        }
+    }
 }
 
 /// Earliest idle work queued in a [`LocalSession`].
@@ -157,20 +159,18 @@ const _: () = {
 
 #[derive(Default)]
 struct TurnQueue {
-    normal: VecDeque<(i64, TaskRef)>,
-    idle_untimed: VecDeque<(i64, TaskRef)>,
-    idle_timed_by_deadline: BTreeMap<(Instant, i64), TaskRef>,
-    idle_timed_by_order: BTreeMap<i64, Instant>,
-    next_back: i64,
-    next_front: i64,
+    normal: VecDeque<(u64, TaskRef)>,
+    idle_untimed: VecDeque<(u64, TaskRef)>,
+    idle_timed_by_deadline: BTreeMap<(Instant, u64), TaskRef>,
+    idle_timed_by_order: BTreeMap<u64, Instant>,
+    next_order: u64,
 }
 
 impl TurnQueue {
     #[inline]
-    fn push_back(&mut self, queued: QueuedTask) {
-        let QueuedTask { task, lane } = queued;
-        let order = self.next_back;
-        self.next_back += 1;
+    fn push_back(&mut self, task: TaskRef, lane: Lane) {
+        let order = self.next_order;
+        self.next_order += 1;
         match lane {
             Lane::Normal => self.normal.push_back((order, task)),
             Lane::Idle { deadline: None } => self.idle_untimed.push_back((order, task)),
@@ -183,50 +183,20 @@ impl TurnQueue {
         }
     }
 
-    fn push_front(&mut self, queued: QueuedTask) {
-        let QueuedTask { task, lane } = queued;
-        self.next_front -= 1;
-        let order = self.next_front;
-        match lane {
-            Lane::Normal => self.normal.push_front((order, task)),
-            Lane::Idle { deadline: None } => self.idle_untimed.push_front((order, task)),
-            Lane::Idle {
-                deadline: Some(deadline),
-            } => {
-                self.idle_timed_by_deadline.insert((deadline, order), task);
-                self.idle_timed_by_order.insert(order, deadline);
-            }
-        }
-    }
-
     #[inline]
-    fn pop(&mut self, kind: TurnKind) -> Option<QueuedTask> {
+    fn pop(&mut self, kind: PopKind) -> Option<TaskRef> {
         match kind {
-            TurnKind::Normal => self.normal.pop_front().map(|(_, task)| QueuedTask {
-                task,
-                lane: Lane::Normal,
-            }),
-            TurnKind::Idle => {
-                if let Some(((deadline, order), task)) = self.idle_timed_by_deadline.pop_first() {
+            PopKind::Normal => self.normal.pop_front().map(|(_, task)| task),
+            PopKind::Idle => {
+                if let Some(((_, order), task)) = self.idle_timed_by_deadline.pop_first() {
                     self.idle_timed_by_order.remove(&order);
-                    return Some(QueuedTask {
-                        task,
-                        lane: Lane::Idle {
-                            deadline: Some(deadline),
-                        },
-                    });
+                    return Some(task);
                 }
-                self.idle_untimed.pop_front().map(|(_, task)| QueuedTask {
-                    task,
-                    lane: Lane::Idle { deadline: None },
-                })
+                self.idle_untimed.pop_front().map(|(_, task)| task)
             }
-            TurnKind::Any => {
+            PopKind::Any => {
                 if self.idle_untimed.is_empty() && self.idle_timed_by_deadline.is_empty() {
-                    return self.normal.pop_front().map(|(_, task)| QueuedTask {
-                        task,
-                        lane: Lane::Normal,
-                    });
+                    return self.normal.pop_front().map(|(_, task)| task);
                 }
                 self.pop_any_mixed()
             }
@@ -234,7 +204,7 @@ impl TurnQueue {
     }
 
     #[cold]
-    fn pop_any_mixed(&mut self) -> Option<QueuedTask> {
+    fn pop_any_mixed(&mut self) -> Option<TaskRef> {
         #[derive(Clone, Copy)]
         enum Winner {
             Normal,
@@ -242,7 +212,7 @@ impl TurnQueue {
             IdleTimed,
         }
 
-        let mut best: Option<(i64, Winner)> = None;
+        let mut best: Option<(u64, Winner)> = None;
         if let Some(&(order, _)) = self.normal.front() {
             best = Some((order, Winner::Normal));
         }
@@ -259,23 +229,11 @@ impl TurnQueue {
 
         let (_, winner) = best?;
         match winner {
-            Winner::Normal => self.normal.pop_front().map(|(_, task)| QueuedTask {
-                task,
-                lane: Lane::Normal,
-            }),
-            Winner::IdleUntimed => self.idle_untimed.pop_front().map(|(_, task)| QueuedTask {
-                task,
-                lane: Lane::Idle { deadline: None },
-            }),
+            Winner::Normal => self.normal.pop_front().map(|(_, task)| task),
+            Winner::IdleUntimed => self.idle_untimed.pop_front().map(|(_, task)| task),
             Winner::IdleTimed => {
                 let (order, deadline) = self.idle_timed_by_order.pop_first()?;
-                let task = self.idle_timed_by_deadline.remove(&(deadline, order))?;
-                Some(QueuedTask {
-                    task,
-                    lane: Lane::Idle {
-                        deadline: Some(deadline),
-                    },
-                })
+                self.idle_timed_by_deadline.remove(&(deadline, order))
             }
         }
     }
@@ -337,7 +295,7 @@ impl TurnQueue {
         false
     }
 
-    fn insert_normal_ordered(&mut self, order: i64, task: TaskRef) {
+    fn insert_normal_ordered(&mut self, order: u64, task: TaskRef) {
         let index = self
             .normal
             .partition_point(|&(existing_order, _)| existing_order < order);
@@ -354,7 +312,7 @@ struct Queue {
 
 /// What a session finds when it looks for work.
 pub(super) enum Next {
-    Task(QueuedTask),
+    Task(TaskRef),
     Empty,
     /// Every task must be cancelled.
     Closing,
@@ -367,7 +325,10 @@ pub(super) enum Next {
 /// and the notifier can re-enter the inbox.
 pub(super) struct Inbox {
     queue: Mutex<Queue>,
-    clock: Arc<dyn Clock>,
+    /// Present only for `PerTurn` sessions, which split normal and idle lanes
+    /// and order timed idle turns by deadline. `Coalesced` sessions treat all
+    /// turns as FIFO and skip idle-lane indexing.
+    clock: Option<Arc<dyn Clock>>,
     accepts_output: AtomicBool,
     closed: AtomicBool,
 }
@@ -379,19 +340,16 @@ impl Inbox {
         clock: Arc<dyn Clock>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::with_phase(clock, Phase::PerTurnOpen(Arc::new(notify)))
+        Self::with_phase(Some(clock), Phase::PerTurnOpen(Arc::new(notify)))
     }
 
     /// Creates an open inbox that calls `wake` only when transitioning from
     /// idle to having pending work, until [`Self::rearm_wake`] re-arms it.
-    pub(super) fn with_wake(
-        clock: Arc<dyn Clock>,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> Arc<Self> {
-        Self::with_phase(clock, Phase::WakeArmed(Arc::new(wake)))
+    pub(super) fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Self::with_phase(None, Phase::WakeArmed(Arc::new(wake)))
     }
 
-    fn with_phase(clock: Arc<dyn Clock>, phase: Phase) -> Arc<Self> {
+    fn with_phase(clock: Option<Arc<dyn Clock>>, phase: Phase) -> Arc<Self> {
         Arc::new(Self {
             queue: Mutex::new(Queue {
                 messages: TurnQueue::default(),
@@ -416,24 +374,54 @@ impl Inbox {
 
     /// Queues a task and requests a turn for it, or drops the queued token if closed.
     pub(super) fn push(&self, task: TaskRef) {
-        let dispatch = task.dispatch();
-        let lane = Lane::from_dispatch(dispatch, || self.clock.now());
-        self.enqueue(QueuedTask { task, lane }, dispatch, TurnQueue::push_back);
-    }
-
-    /// Returns a task whose turn didn't run, ahead of the work queued after
-    /// it, and requests another turn. Drops it if the session is closed.
-    pub(super) fn put_back(&self, mut queued: QueuedTask) {
-        if queued.task.needs_normal_teardown() {
-            queued.lane = Lane::Normal;
+        let (dispatch, lane) = match &self.clock {
+            Some(clock) => {
+                let dispatch = task.dispatch();
+                let lane = Lane::from_dispatch(dispatch, || clock.now());
+                (dispatch, lane)
+            }
+            None => (LocalDispatch::Normal, Lane::Normal),
+        };
+        let action = {
+            let mut queue = self.queue.lock();
+            let Queue {
+                messages,
+                handles: _,
+                phase,
+            } = &mut *queue;
+            match phase {
+                Phase::PerTurnOpen(notify) | Phase::PerTurnClosing(notify) => {
+                    messages.push_back(task, lane);
+                    Ok(NotifyCall::PerTurn(notify.clone(), dispatch))
+                }
+                Phase::WakePending(_) | Phase::WakeClosing(_) | Phase::Draining => {
+                    messages.push_back(task, lane);
+                    Ok(NotifyCall::None)
+                }
+                Phase::WakeArmed(_) => {
+                    let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
+                        unreachable!();
+                    };
+                    messages.push_back(task, lane);
+                    let call = NotifyCall::Wake(wake.clone());
+                    *phase = Phase::WakePending(wake);
+                    Ok(call)
+                }
+                Phase::Closed => Err(task),
+            }
+        };
+        match action {
+            Ok(call) => call.fire(),
+            Err(task) => drop(task),
         }
-        let dispatch = queued.lane.dispatch(|| self.clock.now());
-        self.enqueue(queued, dispatch, TurnQueue::push_front);
     }
 
     /// Moves an already-queued idle task to the normal lane so cancellation
     /// runs without waiting for idle time.
     pub(super) fn promote_to_normal(&self, raw: NonNull<TaskHeader>) {
+        if self.clock.is_none() {
+            return;
+        }
         let call = {
             let mut queue = self.queue.lock();
             let Queue {
@@ -449,73 +437,16 @@ impl Inbox {
                         NotifyCall::None
                     }
                 }
-                Phase::WakeArmed(_) => {
-                    if messages.promote_idle_to_normal(raw) {
-                        let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
-                            unreachable!();
-                        };
-                        let call = NotifyCall::Wake(wake.clone());
-                        *phase = Phase::WakePending(wake);
-                        call
-                    } else {
-                        NotifyCall::None
-                    }
+                Phase::PerTurnClosing(_) | Phase::Draining | Phase::Closed => NotifyCall::None,
+                Phase::WakeArmed(_) | Phase::WakePending(_) | Phase::WakeClosing(_) => {
+                    unreachable!("coalesced sessions do not split idle lanes")
                 }
-                Phase::WakePending(_) => {
-                    messages.promote_idle_to_normal(raw);
-                    NotifyCall::None
-                }
-                Phase::PerTurnClosing(_)
-                | Phase::WakeClosing(_)
-                | Phase::Draining
-                | Phase::Closed => NotifyCall::None,
             }
         };
         call.fire();
     }
 
-    #[inline]
-    fn enqueue(
-        &self,
-        queued: QueuedTask,
-        notify_dispatch: LocalDispatch,
-        insert: impl Fn(&mut TurnQueue, QueuedTask),
-    ) {
-        let action = {
-            let mut queue = self.queue.lock();
-            let Queue {
-                messages,
-                handles: _,
-                phase,
-            } = &mut *queue;
-            match phase {
-                Phase::PerTurnOpen(notify) | Phase::PerTurnClosing(notify) => {
-                    insert(messages, queued);
-                    Ok(NotifyCall::PerTurn(notify.clone(), notify_dispatch))
-                }
-                Phase::WakePending(_) | Phase::WakeClosing(_) | Phase::Draining => {
-                    insert(messages, queued);
-                    Ok(NotifyCall::None)
-                }
-                Phase::WakeArmed(_) => {
-                    let Phase::WakeArmed(wake) = mem::replace(phase, Phase::Draining) else {
-                        unreachable!();
-                    };
-                    insert(messages, queued);
-                    let call = NotifyCall::Wake(wake.clone());
-                    *phase = Phase::WakePending(wake);
-                    Ok(call)
-                }
-                Phase::Closed => Err(queued),
-            }
-        };
-        match action {
-            Ok(call) => call.fire(),
-            Err(queued) => drop(queued),
-        }
-    }
-
-    pub(super) fn next(&self, kind: TurnKind) -> Next {
+    pub(super) fn next(&self, kind: PopKind) -> Next {
         let mut queue = self.queue.lock();
         match &queue.phase {
             Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
@@ -553,10 +484,11 @@ impl Inbox {
     pub(super) fn pending_idle_turns(&self) -> usize {
         let queue = self.queue.lock();
         match &queue.phase {
-            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
-                queue.messages.pending_idle_turns()
+            Phase::PerTurnOpen(_) => queue.messages.pending_idle_turns(),
+            Phase::PerTurnClosing(_) | Phase::Draining | Phase::Closed => 0,
+            Phase::WakeArmed(_) | Phase::WakePending(_) | Phase::WakeClosing(_) => {
+                unreachable!("pending_idle_turns is only callable on PerTurn sessions")
             }
-            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) | Phase::Draining | Phase::Closed => 0,
         }
     }
 
@@ -564,11 +496,10 @@ impl Inbox {
     pub(super) fn next_idle_turn(&self) -> NextIdleTurn {
         let queue = self.queue.lock();
         match &queue.phase {
-            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
-                queue.messages.next_idle_turn()
-            }
-            Phase::PerTurnClosing(_) | Phase::WakeClosing(_) | Phase::Draining | Phase::Closed => {
-                NextIdleTurn::Empty
+            Phase::PerTurnOpen(_) => queue.messages.next_idle_turn(),
+            Phase::PerTurnClosing(_) | Phase::Draining | Phase::Closed => NextIdleTurn::Empty,
+            Phase::WakeArmed(_) | Phase::WakePending(_) | Phase::WakeClosing(_) => {
+                unreachable!("next_idle_turn is only callable on PerTurn sessions")
             }
         }
     }

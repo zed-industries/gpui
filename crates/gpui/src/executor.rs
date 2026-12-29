@@ -83,6 +83,12 @@ impl AsRef<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
     }
 }
 
+impl From<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
+    fn from(inner: gpui_scheduler::BackgroundExecutor) -> Self {
+        Self { inner }
+    }
+}
+
 impl From<BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
     fn from(executor: BackgroundExecutor) -> Self {
         executor.inner
@@ -136,7 +142,7 @@ impl BackgroundExecutor {
     /// For a single task or a named thread, use [`Self::dedicated`] instead.
     #[track_caller]
     pub fn dedicated_executor(&self) -> DedicatedExecutor {
-        DedicatedExecutor::new(&self.inner)
+        self.inner.dedicated().executor()
     }
 
     /// Clones the background executor for use with libraries that depend on `gpui_scheduler`.
@@ -263,9 +269,7 @@ impl ForegroundExecutor {
 
     /// Returns a background executor that shares this executor's scheduler.
     pub fn background_executor(&self) -> BackgroundExecutor {
-        BackgroundExecutor {
-            inner: gpui_scheduler::BackgroundExecutor::new(self.scheduler().clone()),
-        }
+        self.inner.background().into()
     }
 
     /// Creates a thread-safe handle that submits `Send` futures to this foreground executor.

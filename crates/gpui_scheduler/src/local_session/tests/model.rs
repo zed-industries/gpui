@@ -15,10 +15,11 @@
 
 use crate::{
     Clock, Coalesced, Instant, LocalDispatch, LocalExecutor, LocalSession, NextIdleTurn, PerTurn,
-    Scheduler, SessionId, SessionSeed, TestClock, TestRuntime, WakeStatus,
+    Scheduler, SessionId, TestClock, TestRuntime, WakeStatus,
     local_session::{
-        Lifetime, PanicTarget, SessionHandle, SessionState, SessionTask, ThreadHost, Turn,
-        TurnKind, inbox::Inbox,
+        Lifetime, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask, ThreadHost,
+        TurnKind,
+        inbox::{Inbox, PopKind},
     },
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
@@ -60,6 +61,8 @@ enum Event {
     AwaiterWoken(TaskId),
     /// What polling a task's handle returned.
     HandlePolled(TaskId, HandlePoll),
+    /// What [`LocalSession::turn`] or [`LocalSession::turn_kind`] returned.
+    TurnRan(bool),
     /// A task's panic left the turn that polled it.
     TurnUnwound,
 }
@@ -112,9 +115,7 @@ enum Op {
     Start,
     /// Remote tasks are spawned through the session, or else the test's handle.
     Spawn(SpawnKind, Script),
-    Turn(TurnKind),
-    /// Takes a turn and drops it without running it.
-    DropTurn(TurnKind),
+    Turn(PopKind),
     Waker(Index, WakerOp),
     PollTask(Index),
     DropTask(Index),
@@ -355,9 +356,8 @@ impl Model {
                     self.spawn(*kind, script.clone());
                 }
             }
-            Op::Turn(kind) if self.session => self.turn(*kind, true),
-            Op::DropTurn(kind) if self.session => self.turn(*kind, false),
-            Op::Turn(_) | Op::DropTurn(_) => {}
+            Op::Turn(kind) if self.session => self.turn(*kind),
+            Op::Turn(_) => {}
             Op::Waker(index, op) => {
                 if let Some(id) = pick(index, self.tasks_where(|task| task.wakers > 0)) {
                     self.waker(id, *op);
@@ -411,26 +411,29 @@ impl Model {
         };
         self.request_turn(dispatch);
         self.tasks[id].queued = true;
-        let lane = match dispatch {
-            LocalDispatch::Normal => Lane::Normal,
-            LocalDispatch::WhenIdle { timeout } => Lane::Idle {
-                deadline: timeout.map(|timeout| self.now + timeout),
+        let lane = match self.notify_style {
+            NotifyStyle::PerTurn => match dispatch {
+                LocalDispatch::Normal => Lane::Normal,
+                LocalDispatch::WhenIdle { timeout } => Lane::Idle {
+                    deadline: timeout.map(|timeout| self.now + timeout),
+                },
             },
+            NotifyStyle::Coalesced => Lane::Normal,
         };
         self.queue.push_back((id, lane));
     }
 
-    fn pop(&mut self, kind: TurnKind) -> Option<(TaskId, Lane)> {
+    fn pop(&mut self, kind: PopKind) -> Option<(TaskId, Lane)> {
         let lanes = self.queue.iter().map(|(_, lane)| *lane).enumerate();
         let index = match kind {
-            TurnKind::Any => 0,
-            TurnKind::Normal => lanes
+            PopKind::Any => 0,
+            PopKind::Normal => lanes
                 .filter_map(|(index, lane)| match lane {
                     Lane::Normal => Some(index),
                     Lane::Idle { deadline: _ } => None,
                 })
                 .next()?,
-            TurnKind::Idle => {
+            PopKind::Idle => {
                 let (index, _) = lanes
                     .filter_map(|(index, lane)| match lane {
                         Lane::Normal => None,
@@ -546,32 +549,28 @@ impl Model {
         self.tasks[id].handle = true;
     }
 
-    fn turn(&mut self, kind: TurnKind, run: bool) {
+    fn turn(&mut self, kind: PopKind) {
+        let kind = match self.notify_style {
+            NotifyStyle::PerTurn => kind,
+            NotifyStyle::Coalesced => PopKind::Any,
+        };
         match self.phase {
             Phase::Open => {}
-            Phase::CancelRequested => return self.close(),
-            Phase::Closing | Phase::Closed => return,
+            Phase::CancelRequested => {
+                self.close();
+                self.events.push(Event::TurnRan(false));
+                return;
+            }
+            Phase::Closing | Phase::Closed => {
+                self.events.push(Event::TurnRan(false));
+                return;
+            }
         }
-        let Some((id, lane)) = self.pop(kind) else {
-            return self.end_turn();
-        };
-        if !run {
-            let task = &self.tasks[id];
-            let lane = if task.cancelled && task.is_live() {
-                Lane::Normal
-            } else {
-                lane
-            };
-            let dispatch = match lane {
-                Lane::Normal => LocalDispatch::Normal,
-                Lane::Idle { deadline } => LocalDispatch::WhenIdle {
-                    timeout: deadline.map(|deadline| deadline.saturating_sub(self.now)),
-                },
-            };
-            self.queue.push_front((id, lane));
-            self.request_turn(dispatch);
+        let Some((id, _lane)) = self.pop(kind) else {
+            self.end_turn();
+            self.events.push(Event::TurnRan(false));
             return;
-        }
+        };
         self.tasks[id].queued = false;
         self.running_turns += 1;
         let unwound = self.run(id);
@@ -580,6 +579,7 @@ impl Model {
             self.events.push(Event::TurnUnwound);
         } else {
             self.end_turn();
+            self.events.push(Event::TurnRan(true));
         }
     }
 
@@ -1121,10 +1121,12 @@ impl EnvSession {
         }
     }
 
-    fn next_turn(&self, kind: TurnKind) -> Option<Turn<'_>> {
-        match self {
-            Self::PerTurn(session) => session.next_turn(kind),
-            Self::Coalesced(session) => session.next_turn(kind),
+    fn turn(&self, kind: PopKind) -> bool {
+        match (self, kind) {
+            (Self::PerTurn(session), PopKind::Any) => session.turn(),
+            (Self::PerTurn(session), PopKind::Normal) => session.turn_kind(TurnKind::Normal),
+            (Self::PerTurn(session), PopKind::Idle) => session.turn_kind(TurnKind::Idle),
+            (Self::Coalesced(session), _) => session.turn(),
         }
     }
 
@@ -1132,20 +1134,6 @@ impl EnvSession {
         match self {
             Self::PerTurn(session) => session.pending_turns(),
             Self::Coalesced(session) => session.pending_turns(),
-        }
-    }
-
-    fn pending_idle_turns(&self) -> usize {
-        match self {
-            Self::PerTurn(session) => session.pending_idle_turns(),
-            Self::Coalesced(session) => session.pending_idle_turns(),
-        }
-    }
-
-    fn next_idle_turn(&self) -> NextIdleTurn {
-        match self {
-            Self::PerTurn(session) => session.next_idle_turn(),
-            Self::Coalesced(session) => session.next_idle_turn(),
         }
     }
 
@@ -1223,7 +1211,7 @@ impl Env {
                     record(Event::Woken);
                 };
                 let owned = |lifetime, wake| {
-                    let inbox = Inbox::with_wake(scheduler.clock(), wake);
+                    let inbox = Inbox::with_wake(wake);
                     let host = Box::new(ThreadHost);
                     EnvSession::Coalesced(LocalSession::from_inbox(
                         session_id,
@@ -1299,8 +1287,7 @@ impl Env {
                 }
             }
             Op::Spawn(kind, script) => self.spawn(*kind, script.clone()),
-            Op::Turn(kind) => self.turn(*kind, true),
-            Op::DropTurn(kind) => self.turn(*kind, false),
+            Op::Turn(kind) => self.turn(*kind),
             Op::Waker(index, op) => {
                 if let Some(id) = pick(index, self.tasks_with_wakers()) {
                     self.waker(id, *op);
@@ -1412,19 +1399,12 @@ impl Env {
         self.tasks.borrow_mut()[id] = Some(task);
     }
 
-    fn turn(&self, kind: TurnKind, run: bool) {
-        let Some(turn) = self
-            .session
-            .get()
-            .and_then(|session| session.next_turn(kind))
-        else {
+    fn turn(&self, kind: PopKind) {
+        let Some(session) = self.session.get() else {
             return;
         };
-        if !run {
-            return drop(turn);
-        }
-        match panic::catch_unwind(AssertUnwindSafe(|| Turn::run(turn))) {
-            Ok(()) => {}
+        match panic::catch_unwind(AssertUnwindSafe(|| session.turn(kind))) {
+            Ok(ran) => record(Event::TurnRan(ran)),
             Err(payload) if payload.is::<ScriptedPanic>() => record(Event::TurnUnwound),
             Err(payload) => panic::resume_unwind(payload),
         }
@@ -1489,32 +1469,34 @@ fn verify(model: &mut Model, env: &Env) -> Result<(), TestCaseError> {
             Phase::CancelRequested => 1,
             Phase::Closing | Phase::Closed => 0,
         };
-        let (pending_idle_turns, next_idle_turn) = match model.phase {
-            Phase::Open => {
-                let idle_deadlines: Vec<Option<Duration>> = model
-                    .queue
-                    .iter()
-                    .filter_map(|(_, lane)| match lane {
-                        Lane::Normal => None,
-                        Lane::Idle { deadline } => Some(*deadline),
-                    })
-                    .collect();
-                let next_idle = match idle_deadlines.iter().flatten().min() {
-                    Some(earliest) => NextIdleTurn::Deadline(env.epoch + *earliest),
-                    None if !idle_deadlines.is_empty() => NextIdleTurn::Untimed,
-                    None => NextIdleTurn::Empty,
-                };
-                (idle_deadlines.len(), next_idle)
-            }
-            Phase::CancelRequested | Phase::Closing | Phase::Closed => (0, NextIdleTurn::Empty),
-        };
         prop_assert_eq!(state.tasks.get().len, model.started.len());
         prop_assert_eq!(state.is_closed(), closed);
         prop_assert_eq!(state.inbox.is_closed(), closed);
         prop_assert_eq!(session.is_finished(), closed || out_of_work);
         prop_assert_eq!(session.pending_turns(), pending_turns);
-        prop_assert_eq!(session.pending_idle_turns(), pending_idle_turns);
-        prop_assert_eq!(session.next_idle_turn(), next_idle_turn);
+        if let EnvSession::PerTurn(per_turn) = session {
+            let (pending_idle_turns, next_idle_turn) = match model.phase {
+                Phase::Open => {
+                    let idle_deadlines: Vec<Option<Duration>> = model
+                        .queue
+                        .iter()
+                        .filter_map(|(_, lane)| match lane {
+                            Lane::Normal => None,
+                            Lane::Idle { deadline } => Some(*deadline),
+                        })
+                        .collect();
+                    let next_idle = match idle_deadlines.iter().flatten().min() {
+                        Some(earliest) => NextIdleTurn::Deadline(env.epoch + *earliest),
+                        None if !idle_deadlines.is_empty() => NextIdleTurn::Untimed,
+                        None => NextIdleTurn::Empty,
+                    };
+                    (idle_deadlines.len(), next_idle)
+                }
+                Phase::CancelRequested | Phase::Closing | Phase::Closed => (0, NextIdleTurn::Empty),
+            };
+            prop_assert_eq!(per_turn.pending_idle_turns(), pending_idle_turns);
+            prop_assert_eq!(per_turn.next_idle_turn(), next_idle_turn);
+        }
     }
     prop_assert_eq!(env.handle.borrow().is_some(), model.handle);
     prop_assert_eq!(env.executor.borrow().is_some(), model.executor);
@@ -1630,11 +1612,11 @@ fn op(nesting: u32) -> BoxedStrategy<Op> {
         2 => dispatch().prop_map(SpawnKind::Local),
         1 => any::<bool>().prop_map(|panic_to_awaiter| SpawnKind::Remote { panic_to_awaiter }),
     ];
-    let turn_kind = || {
+    let pop_kind = || {
         prop_oneof![
-            2 => Just(TurnKind::Any),
-            1 => Just(TurnKind::Normal),
-            1 => Just(TurnKind::Idle),
+            2 => Just(PopKind::Any),
+            1 => Just(PopKind::Normal),
+            1 => Just(PopKind::Idle),
         ]
     };
     let waker_op = prop_oneof![
@@ -1645,8 +1627,7 @@ fn op(nesting: u32) -> BoxedStrategy<Op> {
     ];
     prop_oneof![
         10 => (spawn_kind, script(nesting)).prop_map(|(kind, script)| Op::Spawn(kind, script)),
-        16 => turn_kind().prop_map(Op::Turn),
-        3 => turn_kind().prop_map(Op::DropTurn),
+        16 => pop_kind().prop_map(Op::Turn),
         10 => (any::<Index>(), waker_op).prop_map(|(task, op)| Op::Waker(task, op)),
         5 => any::<Index>().prop_map(Op::PollTask),
         4 => any::<Index>().prop_map(Op::DropTask),

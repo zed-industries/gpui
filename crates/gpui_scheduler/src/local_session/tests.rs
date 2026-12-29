@@ -1,7 +1,7 @@
 mod model;
 
 use super::*;
-use crate::{Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler};
+use crate::{Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime};
 use futures::{FutureExt, channel::oneshot};
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use std::{
@@ -15,7 +15,6 @@ use std::{
 assert_not_impl_any!(LocalSession: Send, Sync);
 assert_not_impl_any!(LocalSession<Coalesced>: Send, Sync);
 assert_not_impl_any!(SessionState: Send, Sync);
-assert_not_impl_any!(Turn<'static>: Send, Sync);
 assert_not_impl_any!(LocalExecutor: Send, Sync);
 assert_impl_all!(SessionSeed: Send);
 assert_impl_all!(SessionSeed<Coalesced>: Send);
@@ -183,96 +182,85 @@ fn turns_match_the_policy_of_their_notification() {
         ]
     );
 
-    let turn = |kind| session.next_turn(kind).map(Turn::run).is_some();
-    assert!(turn(TurnKind::Normal));
+    assert!(session.turn_kind(TurnKind::Normal));
     assert!(normal.is_ready());
-    assert!(!turn(TurnKind::Normal));
+    assert!(!session.turn_kind(TurnKind::Normal));
 
     // The task that waits for the shortest time parks, then wakes as idle work.
-    assert!(turn(TurnKind::Idle));
+    assert!(session.turn_kind(TurnKind::Idle));
     assert!(!in_an_hour.is_ready() && !in_a_day.is_ready() && !whenever.is_ready());
     wake.send(()).unwrap();
     assert_eq!(turns.try_recv(), Ok(requested(hour)));
-    assert!(turn(TurnKind::Idle));
+    assert!(session.turn_kind(TurnKind::Idle));
     assert!(in_an_hour.is_ready() && !in_a_day.is_ready());
 
     // Threads without idle time keep the submission order.
-    assert!(turn(TurnKind::Any));
+    assert!(session.turn());
     assert!(whenever.is_ready() && !in_a_day.is_ready());
-    assert!(turn(TurnKind::Any));
+    assert!(session.turn());
     assert!(in_a_day.is_ready());
-    assert!(!turn(TurnKind::Any));
+    assert!(!session.turn());
 }
 
 #[test]
-fn dropping_a_turn_puts_its_work_back() {
-    let (notify, turns) = flume::unbounded();
-    let session = LocalSession::new(scheduler(), move |dispatch| {
-        notify.send(dispatch).ok();
-    });
-    let executor = session.executor();
-    let order = Rc::new(RefCell::new(Vec::new()));
-    let record = |name| {
-        let order = order.clone();
-        async move { order.borrow_mut().push(name) }
-    };
-    let first = executor.spawn(record("first"));
-    let second = executor.spawn(record("second"));
-    let hour = Duration::from_secs(60 * 60);
-    let idle = executor.spawn_when_idle(Some(hour), record("idle"));
-    turns.drain();
-
-    drop(session.next_turn(TurnKind::Any).unwrap());
-    assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
-    drop(session.next_turn(TurnKind::Idle).unwrap());
-    let Ok(LocalDispatch::WhenIdle { timeout }) = turns.try_recv() else {
-        panic!("idle work must request an idle turn");
-    };
-    assert!(timeout.unwrap() <= hour);
-
-    for _ in 0..2 {
-        session.next_turn(TurnKind::Normal).unwrap().run();
-    }
-    assert!(first.is_ready() && second.is_ready() && !idle.is_ready());
-    session.next_turn(TurnKind::Idle).unwrap().run();
-    assert_eq!(*order.borrow(), ["first", "second", "idle"]);
-}
-
-#[test]
-fn work_put_back_after_the_session_closed_is_dropped() {
-    let session = LocalSession::new(scheduler(), |_| {});
-    let task = session.executor().spawn(async {});
-    let turn = session.next_turn(TurnKind::Any).unwrap();
-    session.close();
-    drop(turn);
-    assert!(session.next_turn(TurnKind::Any).is_none());
-    assert_eq!(task.fallible().now_or_never(), Some(None));
-}
-
-#[test]
-fn running_a_turn_after_the_session_closed_drops_its_work() {
+fn closing_during_turn_with_hook_drops_the_task_without_polling() {
     let session = LocalSession::new(scheduler(), |_| {});
     let sender = session.executor().to_send();
     let task = sender.spawn(std::future::pending::<()>());
-    let turn = session.next_turn(TurnKind::Any).unwrap();
-    session.close();
-    turn.run();
+    assert!(session.turn_with(|_| {
+        session.close();
+    }));
     assert!(session.0.tasks.get().is_empty());
     assert_eq!(task.fallible().now_or_never(), Some(None));
 }
 
 #[test]
-fn session_stays_open_while_a_turn_is_held() {
-    let (handle, seed) = SessionSeed::new(SessionId::next(), scheduler(), |_| {});
-    let task = handle.spawn(PanicTarget::Session, |_| async {});
-    drop(handle);
-    let session = seed.start();
-    let turn = session.next_turn(TurnKind::Any).unwrap();
-    assert!(session.next_turn(TurnKind::Any).is_none());
-    assert!(!session.0.inbox.is_closed());
-    turn.run();
-    assert!(task.is_finished());
-    assert!(session.0.inbox.is_closed());
+fn turn_with_wraps_polls_with_metadata_and_drops_guard_on_unwind() {
+    let session = LocalSession::new(scheduler(), |_| {});
+    let executor = session.executor();
+    let events = Rc::new(RefCell::new(Vec::new()));
+
+    // Empty session never invokes `around`.
+    let hook_called = Cell::new(false);
+    assert!(!session.turn_with(|_| hook_called.set(true)));
+    assert!(!hook_called.get());
+
+    // Normal poll: `around` runs before the poll, and its guard drops after.
+    let events_for_task = events.clone();
+    let line = line!();
+    executor
+        .spawn(async move {
+            events_for_task.borrow_mut().push("poll");
+        })
+        .detach();
+    let ran = session.turn_with(|meta| {
+        assert_eq!(meta.location().file(), file!());
+        assert_eq!(meta.location().line(), line + 2);
+        events.borrow_mut().push("enter");
+        let events = events.clone();
+        DropGuard::new((), move |()| events.borrow_mut().push("exit"))
+    });
+    assert!(ran);
+    assert_eq!(*events.borrow(), ["enter", "poll", "exit"]);
+    events.borrow_mut().clear();
+
+    // Panicking poll: guard still drops on unwind.
+    let events_for_panic = events.clone();
+    executor
+        .spawn_when_idle(None, async move {
+            events_for_panic.borrow_mut().push("panic");
+            panic!("turn_with unwind");
+        })
+        .detach();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        session.turn_kind_with(TurnKind::Idle, |_| {
+            events.borrow_mut().push("enter-idle");
+            let events = events.clone();
+            DropGuard::new((), move |()| events.borrow_mut().push("exit-idle"))
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(*events.borrow(), ["enter-idle", "panic", "exit-idle"]);
 }
 
 #[test]
@@ -286,16 +274,17 @@ fn turns_know_where_their_task_was_spawned() {
     sender.spawn(async {}).detach();
     dedicated.spawn(async {}).detach();
     for offset in 1..=4 {
-        let turn = session.next_turn(TurnKind::Any).unwrap();
-        assert_eq!(turn.metadata().location().file(), file!());
-        assert_eq!(turn.metadata().location().line(), line + offset);
-        turn.run();
+        assert!(session.turn_with(|meta| {
+            assert_eq!(meta.location().file(), file!());
+            assert_eq!(meta.location().line(), line + offset);
+        }));
     }
+    assert!(!session.turn());
 }
 
 #[test]
 fn simulated_sessions_end_with_their_work() {
-    TestScheduler::once(async |driver| {
+    TestRuntime::once(async |driver| {
         for ix in 0..3 {
             let task = driver
                 .background()
@@ -857,7 +846,7 @@ fn notify_panics_do_not_leak_or_corrupt_tasks() {
     session.turn();
     assert_eq!(Arc::strong_count(&cancel_res), 1);
 
-    // 4. `notify` panics during `waker.wake_by_ref()`, `waker.wake()`, and `Turn` drop (`put_back`).
+    // 4. `notify` panics during `waker.wake_by_ref()` and `waker.wake()`.
     let wake_res = Arc::new(());
     let wake_clone = wake_res.clone();
     let (waker_tx, waker_rx) = std::sync::mpsc::channel();
@@ -876,11 +865,6 @@ fn notify_panics_do_not_leak_or_corrupt_tasks() {
 
     fail_notify.store(true, SeqCst);
     assert!(panic::catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())).is_err());
-    fail_notify.store(false, SeqCst);
-
-    let turn = session.next_turn(TurnKind::Any).unwrap();
-    fail_notify.store(true, SeqCst);
-    assert!(panic::catch_unwind(AssertUnwindSafe(|| drop(turn))).is_err());
     fail_notify.store(false, SeqCst);
 
     session.turn();
@@ -2078,7 +2062,7 @@ fn unwind_during_session_or_seed_drop_finishes_draining_tasks_and_closing_inbox(
 }
 
 #[test]
-fn idle_turn_deadlines_and_put_back_follow_scheduler_clock() {
+fn idle_turn_deadlines_follow_scheduler_clock() {
     for seeded in [false, true] {
         let runtime = TestRuntime::new(Default::default());
         let clock = runtime.scheduler().clock();
@@ -2110,46 +2094,27 @@ fn idle_turn_deadlines_and_put_back_follow_scheduler_clock() {
         // `woken` at t=8s has deadline t=12s; run its first poll so it parks.
         turns.drain();
 
-        // Put back `early` at t=8s: remaining timeout must be exactly 2s.
-        drop(session.next_turn(TurnKind::Idle).unwrap());
-        assert_eq!(
-            turns.try_recv(),
-            Ok(LocalDispatch::WhenIdle {
-                timeout: Some(Duration::from_secs(2)),
-            })
-        );
-
-        // Advance past `early`'s t=10s deadline to t=11s; put-back saturates to 0s.
-        clock.advance(Duration::from_secs(3));
-        drop(session.next_turn(TurnKind::Idle).unwrap());
-        assert_eq!(
-            turns.try_recv(),
-            Ok(LocalDispatch::WhenIdle {
-                timeout: Some(Duration::ZERO),
-            })
-        );
-
         // Drain in deadline order: `early` (t=10s), `woken` poll 1 (t=12s, parks), `later` (t=13s).
-        session.next_turn(TurnKind::Idle).unwrap().run();
+        assert!(session.turn_kind(TurnKind::Idle));
         assert_eq!(early.now_or_never(), Some("early"));
         assert!(!later.is_ready() && !woken.is_ready());
 
-        session.next_turn(TurnKind::Idle).unwrap().run();
+        assert!(session.turn_kind(TurnKind::Idle));
         assert!(!later.is_ready() && !woken.is_ready());
 
         // Advance to t=20s; wake `woken` off-thread (new deadline t=24s) after spawning `sooner` (deadline t=22s).
-        clock.advance(Duration::from_secs(9));
+        clock.advance(Duration::from_secs(12));
         let sooner = executor.spawn_when_idle(Some(Duration::from_secs(2)), async { "sooner" });
         std::thread::spawn(move || wake_tx.send(()).unwrap())
             .join()
             .unwrap();
 
-        session.next_turn(TurnKind::Idle).unwrap().run();
+        assert!(session.turn_kind(TurnKind::Idle));
         assert_eq!(later.now_or_never(), Some("later"));
-        session.next_turn(TurnKind::Idle).unwrap().run();
+        assert!(session.turn_kind(TurnKind::Idle));
         assert_eq!(sooner.now_or_never(), Some("sooner"));
         assert!(!woken.is_ready());
-        session.next_turn(TurnKind::Idle).unwrap().run();
+        assert!(session.turn_kind(TurnKind::Idle));
         assert_eq!(woken.now_or_never(), Some("woken"));
     }
 }
@@ -2186,21 +2151,21 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
         NextIdleTurn::Deadline(start + Duration::from_millis(10))
     );
 
-    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(session.pending_idle_turns(), 2);
     assert_eq!(
         session.next_idle_turn(),
         NextIdleTurn::Deadline(start + Duration::from_millis(50))
     );
 
-    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(session.pending_idle_turns(), 1);
     assert_eq!(session.next_idle_turn(), NextIdleTurn::Untimed);
 
-    // Equal deadlines tie-break in FIFO order, and `TurnKind::Any` preserves submission order
-    // across normal, untimed-idle, and timed-idle buckets (with put-back turns staying ahead).
-    session.next_turn(TurnKind::Any).unwrap().run();
-    session.next_turn(TurnKind::Any).unwrap().run();
+    // Equal deadlines tie-break in FIFO order, and `turn()` preserves submission order
+    // across normal, untimed-idle, and timed-idle buckets.
+    assert!(session.turn());
+    assert!(session.turn());
     assert_eq!(session.pending_idle_turns(), 0);
 
     let log = Rc::new(RefCell::new(Vec::new()));
@@ -2214,8 +2179,8 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
     executor
         .spawn_when_idle(Some(Duration::from_millis(20)), push("timed-2"))
         .detach();
-    session.next_turn(TurnKind::Idle).unwrap().run();
-    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Idle));
+    assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(*log.borrow(), ["timed-1", "timed-2"]);
     log.borrow_mut().clear();
 
@@ -2224,10 +2189,7 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
         .detach();
     executor.spawn(push("any-normal")).detach();
     executor.spawn_when_idle(None, push("any-untimed")).detach();
-    drop(session.next_turn(TurnKind::Idle).unwrap());
-    while let Some(turn) = session.next_turn(TurnKind::Any) {
-        turn.run();
-    }
+    while session.turn() {}
     assert_eq!(*log.borrow(), ["any-timed", "any-normal", "any-untimed"]);
 
     session.close();
@@ -2254,7 +2216,7 @@ fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     // Draining only one turn leaves three queued, so `rearm_wake` keeps the wake coalesced.
-    session.turn();
+    assert!(session.turn());
     assert_eq!(session.rearm_wake(), WakeStatus::MoreWork);
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
@@ -2265,15 +2227,13 @@ fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
-    while let Some(turn) = session.next_turn(TurnKind::Any) {
-        turn.run();
-    }
+    while session.turn() {}
     session.rearm_or_wake();
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
     executor.spawn(async {}).detach();
     assert_eq!(wakes.load(Ordering::SeqCst), 3);
-    session.turn();
+    assert!(session.turn());
     assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
 
     // verify dedicated `with_wake` closes when its last handle drops and `rearm_wake` checks unused state.
@@ -2423,13 +2383,13 @@ fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
         turns.try_recv(),
         Ok(LocalDispatch::WhenIdle { timeout: None })
     );
-    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(Arc::strong_count(&held), 2);
 
     drop(task);
     assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
     assert_eq!(session.pending_idle_turns(), 0);
-    session.next_turn(TurnKind::Normal).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Normal));
     assert_eq!(Arc::strong_count(&held), 1);
 
     // 2. Parked detached untimed idle task abandoned when its last waker drops off-thread.
@@ -2453,14 +2413,14 @@ fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
         turns.try_recv(),
         Ok(LocalDispatch::WhenIdle { timeout: None })
     );
-    session.next_turn(TurnKind::Idle).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Idle));
     let waker = waker_rx.now_or_never().unwrap().unwrap();
     assert_eq!(Arc::strong_count(&held), 2);
 
     std::thread::spawn(move || drop(waker)).join().unwrap();
     assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
     assert_eq!(session.pending_idle_turns(), 0);
-    session.next_turn(TurnKind::Normal).unwrap().run();
+    assert!(session.turn_kind(TurnKind::Normal));
     assert_eq!(Arc::strong_count(&held), 1);
 
     // 3. Unpolled queued idle tasks (untimed and timed) cancelled before idle time arrives.
@@ -2485,27 +2445,9 @@ fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
     );
     assert_eq!(session.pending_idle_turns(), 0);
     assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
-    while let Some(turn) = session.next_turn(TurnKind::Normal) {
-        turn.run();
-    }
+    while session.turn_kind(TurnKind::Normal) {}
     assert_eq!(Arc::strong_count(&held_untimed), 1);
     assert_eq!(Arc::strong_count(&held_timed), 1);
-
-    // 4. An unrun `TurnKind::Idle` turn whose task is cancelled before the turn is dropped.
-    let held = Arc::new(());
-    let held_in_task = held.clone();
-    let task = executor.spawn_when_idle(None, async move {
-        let _held = held_in_task;
-    });
-    turns.drain();
-    let turn = session.next_turn(TurnKind::Idle).unwrap();
-    drop(task);
-    assert!(turns.is_empty());
-    drop(turn);
-    assert_eq!(turns.try_recv(), Ok(LocalDispatch::Normal));
-    assert_eq!(session.pending_idle_turns(), 0);
-    session.next_turn(TurnKind::Normal).unwrap().run();
-    assert_eq!(Arc::strong_count(&held), 1);
 }
 
 #[test]
@@ -2579,18 +2521,19 @@ fn dropping_the_last_local_executor_outside_a_turn_closes_work_sessions() {
     assert!(!session.is_closed());
     assert!(!turns_rx.is_disconnected());
 
-    // Holding a second clone or an unrun `Turn` keeps the session open when one executor drops.
+    // Holding a second clone or a live turn keeps the session open when one executor drops.
     let second_executor = first_executor.clone();
     drop(first_executor);
     assert!(!session.is_closed());
     assert!(!turns_rx.is_disconnected());
 
     let follow_up = second_executor.spawn(async { 11 });
-    let held_turn = session.next_turn(TurnKind::Any).unwrap();
     let third_executor = second_executor.clone();
-    drop(second_executor);
-    assert!(!session.is_closed());
-    held_turn.run();
+    let ran = session.turn_with(|_| {
+        drop(second_executor);
+        assert!(!session.is_closed());
+    });
+    assert!(ran);
     assert_eq!(follow_up.now_or_never(), Some(11));
     while turns_rx.try_recv().is_ok() {
         session.turn();

@@ -36,11 +36,16 @@ impl LocalExecutor {
     /// Creates a thread-safe handle that submits `Send` futures to this executor's session.
     pub fn to_send(&self) -> SendLocalExecutor {
         SendLocalExecutor {
-            _scheduler: self.scheduler().clone(),
             session: self.session.handle(),
         }
     }
 
+    /// Returns a background executor that shares this executor's scheduler.
+    pub fn background(&self) -> BackgroundExecutor {
+        BackgroundExecutor::new(self.scheduler().clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn session_id(&self) -> SessionId {
         self.session.session_id()
     }
@@ -123,23 +128,6 @@ impl LocalExecutor {
         }
     }
 
-    /// Blocks until `future` completes while allowing tasks spawned on this
-    /// executor's own session to run under [`TestScheduler`](crate::TestScheduler).
-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-    pub fn block_test<Fut: Future>(&self, future: Fut) -> Fut::Output {
-        use std::cell::Cell;
-
-        let output = Cell::new(None);
-        let future = async {
-            output.set(Some(future.await));
-        };
-        let mut future = std::pin::pin!(future);
-
-        self.session.block_all(future.as_mut());
-
-        output.take().expect("block_test future did not complete")
-    }
-
     /// Starts a timer now. A zero duration is immediately ready.
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
@@ -150,27 +138,9 @@ impl LocalExecutor {
         self.scheduler().clock().now()
     }
 
-    /// Spawn a closure on a fresh session pinned to its own [`LocalExecutor`].
-    /// The closure runs on a new OS thread under `PlatformScheduler`, or on
-    /// the test scheduler's loop under `TestScheduler`.
-    ///
-    /// The returned `Task` represents the dedicated work: dropping it cancels
-    /// the dedicated closure, `.await`ing it yields the closure's return
-    /// value, `.detach()`ing it lets the dedicated work run independently of
-    /// the caller.
-    #[track_caller]
-    pub fn spawn_dedicated<F, Fut>(&self, f: F) -> Task<Fut::Output>
-    where
-        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
-        Fut: Future + 'static,
-        Fut::Output: Send + 'static,
-    {
-        self.dedicated().spawn(f)
-    }
-
-    /// Returns a builder for dedicated work, which can name the thread it runs on.
-    pub fn dedicated(&self) -> DedicatedBuilder {
-        DedicatedBuilder::new(self.scheduler().clone())
+    /// Returns UTC wall-clock time, using the virtual clock in tests.
+    pub fn utc_now(&self) -> SystemTime {
+        self.scheduler().clock().utc_now()
     }
 }
 
@@ -182,10 +152,10 @@ impl Drop for LocalExecutor {
 
 /// Submits `Send` futures from any thread to a [`LocalExecutor`]'s session.
 ///
-/// Retains the scheduler and the session independently of the original executor.
+/// Keeps the session open independently of the original executor; once the
+/// session closes, submitted tasks are cancelled immediately.
 #[derive(Clone)]
 pub struct SendLocalExecutor {
-    _scheduler: Arc<dyn Scheduler>,
     session: SessionHandle,
 }
 
@@ -205,8 +175,8 @@ impl SendLocalExecutor {
 
 /// Configures dedicated work before spawning it, like [`std::thread::Builder`].
 ///
-/// Returned by [`LocalExecutor::dedicated`] and [`BackgroundExecutor::dedicated`].
-/// [`spawn`](Self::spawn) behaves like `spawn_dedicated` on those executors.
+/// Returned by [`BackgroundExecutor::dedicated`]. [`spawn`](Self::spawn)
+/// behaves like [`BackgroundExecutor::spawn_dedicated`].
 #[must_use = "dedicated work only starts when `spawn` or `executor` is called"]
 pub struct DedicatedBuilder {
     scheduler: Arc<dyn Scheduler>,
@@ -230,12 +200,8 @@ impl DedicatedBuilder {
     }
 
     /// Sets the scheduling priority of the dedicated thread.
-    ///
-    /// Prefer [`ThreadPriority`]. For compatibility, [`Priority::High`] and
-    /// [`Priority::Low`] map to [`ThreadPriority::UserInteractive`] and
-    /// [`ThreadPriority::Utility`], respectively.
-    pub fn priority(mut self, priority: impl Into<ThreadPriority>) -> Self {
-        self.options.priority = priority.into();
+    pub fn priority(mut self, priority: ThreadPriority) -> Self {
+        self.options.priority = priority;
         self
     }
 
@@ -437,21 +403,8 @@ pub struct DedicatedExecutor {
 }
 
 impl DedicatedExecutor {
-    /// Starts a dedicated session on `executor` and returns a handle that
-    /// spawns futures onto it. Under `TestScheduler` the session runs on the
-    /// deterministic test loop; no real thread is created.
-    #[track_caller]
-    pub fn new(executor: &BackgroundExecutor) -> Self {
-        executor.dedicated().executor()
-    }
-
-    /// Creates a session for a custom event loop on another thread. Send the seed
-    /// there and start it, then give the session one turn for each `notify`. The
-    /// session drops `notify` when it is done, so a channel it sends to closes.
-    /// See [`LocalSession::new`] for what `notify` may do.
-    ///
-    /// [`LocalSession::new`]: crate::LocalSession::new
-    pub fn with_notify(
+    #[cfg(test)]
+    pub(crate) fn with_notify(
         scheduler: Arc<dyn Scheduler>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> (Self, SessionSeed) {
@@ -462,13 +415,7 @@ impl DedicatedExecutor {
         (executor, seed)
     }
 
-    /// Creates a dedicated session that coalesces wake notifications.
-    ///
-    /// Send the [`SessionSeed`] to its thread, call [`SessionSeed::start`], and
-    /// drain turns until [`LocalSession::rearm_wake`] returns
-    /// [`WakeStatus::Rearmed`](crate::WakeStatus::Rearmed) before parking. See
-    /// [`LocalSession::with_wake`](crate::LocalSession::with_wake).
-    pub fn with_wake(
+    pub(crate) fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> (Self, SessionSeed<crate::Coalesced>) {
@@ -520,9 +467,7 @@ impl DedicatedExecutor {
                 let _ = worker.set(std::thread::current());
                 let session = seed.start();
                 while !session.is_closed() {
-                    while let Some(turn) = session.next_turn(crate::TurnKind::Any) {
-                        turn.run();
-                    }
+                    while session.turn() {}
                     match session.rearm_wake() {
                         crate::WakeStatus::Rearmed if !session.is_closed() => std::thread::park(),
                         crate::WakeStatus::Rearmed | crate::WakeStatus::MoreWork => {}
@@ -638,6 +583,15 @@ impl<T> FallibleTask<T> {
     /// Creates a new fallible task that will resolve with the value.
     pub fn ready(val: T) -> Self {
         FallibleTask(FallibleTaskState::Ready(Some(val)))
+    }
+
+    /// Returns whether this task has completed or been cancelled.
+    pub fn is_ready(&self) -> bool {
+        match &self.0 {
+            FallibleTaskState::Ready(_) => true,
+            FallibleTaskState::Spawned(task) => task.is_finished(),
+            FallibleTaskState::Session(task) => task.is_finished(),
+        }
     }
 
     /// Detaching a task runs it to completion in the background.

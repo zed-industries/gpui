@@ -29,7 +29,7 @@ use std::{
 
 /// `Stage` holds a `Send` factory closure and has not been adopted by `SessionState` yet.
 const UNSTARTED: u64 = 1 << 0;
-/// A `TaskRef` is currently in `Inbox` (or held by an unrun `Turn`).
+/// A `TaskRef` is currently in `Inbox`.
 const QUEUED: u64 = 1 << 1;
 /// Cancelled by `SessionTask` drop, abandonment, or session close.
 const CANCELLED: u64 = 1 << 2;
@@ -298,7 +298,7 @@ impl TaskHeader {
     }
 }
 
-/// An owned `QUEUED` token stored in [`Inbox`] or an unrun [`crate::Turn`].
+/// An owned `QUEUED` token stored in [`Inbox`].
 ///
 /// Dropping it without calling [`Self::run`] clears `QUEUED`, drops any
 /// unstarted `Send` factory, and releases the queued reference.
@@ -315,7 +315,7 @@ impl TaskRef {
     }
 
     #[inline]
-    pub(super) fn needs_normal_teardown(&self) -> bool {
+    fn needs_normal_teardown(&self) -> bool {
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
         let state = unsafe { self.0.as_ref() }.state.load(Acquire);
         state & CANCELLED != 0 && state & (CLOSING_STAGE | FUTURE_GONE) == 0
@@ -330,15 +330,15 @@ impl TaskRef {
         unsafe { self.0.as_ref() }.dispatch
     }
 
-    pub(super) fn metadata(&self) -> &RunnableMeta {
+    pub(super) fn metadata(&self) -> RunnableMeta {
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
-        &unsafe { self.0.as_ref() }.metadata
+        unsafe { self.0.as_ref() }.metadata
     }
 
     pub(super) fn run(self, session: &Rc<SessionState>) {
         let this = mem::ManuallyDrop::new(self);
         let raw = this.0;
-        // SAFETY: `Turn::run` executes on `session`'s thread and transfers ownership of `self`'s queued `REF_ONE`.
+        // SAFETY: `LocalSession::run_turn` executes on `session`'s thread and transfers ownership of `self`'s queued `REF_ONE`.
         unsafe { (raw.as_ref().vtable.run)(raw, session) };
     }
 }

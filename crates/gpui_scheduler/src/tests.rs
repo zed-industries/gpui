@@ -23,7 +23,7 @@ use std::{
 #[test]
 #[allow(deprecated)]
 fn realtime_priority_stays_on_the_test_scheduler() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let task = scheduler
             .background()
             .spawn_with_priority(Priority::RealtimeAudio, async {
@@ -36,7 +36,7 @@ fn realtime_priority_stays_on_the_test_scheduler() {
 
 #[test]
 fn test_foreground_executor_spawn() {
-    let result = TestScheduler::once(async |scheduler| {
+    let result = TestRuntime::once(async |scheduler| {
         let task = scheduler.foreground().spawn(async move { 42 });
         task.await
     });
@@ -102,10 +102,10 @@ fn test_send_local_executor_worker_submission_and_wakeup() {
 }
 
 #[test]
-fn test_send_local_executor_retains_scheduler() {
+fn test_send_local_executor_keeps_session_open_without_retaining_scheduler() {
     let runtime = TestRuntime::new(TestSchedulerConfig::default());
     let scheduler = runtime.driver().clone();
-    let weak_scheduler = Arc::downgrade(&scheduler);
+    let weak_scheduler = Arc::downgrade(scheduler.scheduler());
     let executor = scheduler.foreground();
     let send_executor = executor.to_send();
     let executor_clone = send_executor.clone();
@@ -123,14 +123,16 @@ fn test_send_local_executor_retains_scheduler() {
     runtime.driver().run();
     assert_eq!(block_on(task), 42);
     drop(runtime);
-    assert!(weak_scheduler.upgrade().is_some());
-    drop(executor);
     assert!(weak_scheduler.upgrade().is_none());
+    assert_eq!(
+        executor.spawn(async { 7 }).fallible().now_or_never(),
+        Some(None)
+    );
 }
 
 #[test]
 fn test_background_executor_spawn() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let task = scheduler.background().spawn(async move { 42 });
         let result = task.await;
         assert_eq!(result, 42);
@@ -139,7 +141,7 @@ fn test_background_executor_spawn() {
 
 #[test]
 fn test_background_executor_spawn_blocking() {
-    TestScheduler::many(20, async |scheduler| {
+    TestRuntime::many(20, async |scheduler| {
         let caller = std::thread::current().id();
         let (send, receive) = std::sync::mpsc::channel();
         let task = scheduler.background().spawn_blocking(move || {
@@ -303,7 +305,7 @@ fn unreachable_detached_submission_releases_its_executor() {
 #[test]
 #[should_panic(expected = "dedicated root")]
 fn detached_dedicated_root_panics_fail_the_test() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         scheduler
             .background()
             .spawn_dedicated(|_| async {
@@ -328,7 +330,7 @@ fn detached_dedicated_submission_panics_fail_the_test() {
 #[test]
 #[should_panic(expected = "unobserved submission")]
 fn simulated_dedicated_panics_fail_before_late_detach() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let dedicated = scheduler.background().dedicated().executor();
         let task = dedicated.spawn(async { panic!("unobserved submission") });
         scheduler.run();
@@ -475,8 +477,8 @@ fn dedicated_task_that_drops_its_executor_is_cancelled_after_the_current_poll() 
 
 #[test]
 fn test_dedicated_executor_spawn() {
-    TestScheduler::once(async |scheduler| {
-        let dedicated = DedicatedExecutor::new(&scheduler.background());
+    TestRuntime::once(async |scheduler| {
+        let dedicated = scheduler.background().dedicated().executor();
         let task = dedicated.spawn(async move { 42 });
         assert_eq!(task.await, 42);
     });
@@ -486,7 +488,7 @@ fn test_dedicated_executor_spawn() {
 fn cancelling_a_parked_dedicated_root_does_not_retain_the_test_scheduler() {
     let runtime = TestRuntime::new(Default::default());
     let scheduler = runtime.driver().clone();
-    let weak = Arc::downgrade(&scheduler);
+    let weak = Arc::downgrade(scheduler.scheduler());
     let task = scheduler.background().spawn_dedicated(|_| async {
         let value = Rc::new(42);
         future::pending::<()>().await;
@@ -502,7 +504,7 @@ fn cancelling_a_parked_dedicated_root_does_not_retain_the_test_scheduler() {
 #[test]
 fn unpolled_dedicated_roots_do_not_retain_the_test_scheduler() {
     let runtime = TestRuntime::new(Default::default());
-    let weak = Arc::downgrade(runtime.driver());
+    let weak = Arc::downgrade(runtime.scheduler());
     let background = runtime.driver().background();
     let run = || async { panic!("cancelled work must not start") };
     background.spawn_dedicated(move |_| run()).detach();
@@ -516,7 +518,7 @@ fn unpolled_dedicated_roots_do_not_retain_the_test_scheduler() {
 fn test_scheduler_drops_with_stalled_detached_foreground_task() {
     let runtime = TestRuntime::new(TestSchedulerConfig::default());
     let scheduler = runtime.driver().clone();
-    let weak_scheduler = Arc::downgrade(&scheduler);
+    let weak_scheduler = Arc::downgrade(scheduler.scheduler());
     let (sender, receiver) = oneshot::channel::<()>();
 
     scheduler
@@ -537,7 +539,7 @@ fn test_scheduler_drops_with_stalled_detached_foreground_task() {
 fn test_scheduler_drops_with_stalled_detached_background_task() {
     let runtime = TestRuntime::new(TestSchedulerConfig::default());
     let scheduler = runtime.driver().clone();
-    let weak_scheduler = Arc::downgrade(&scheduler);
+    let weak_scheduler = Arc::downgrade(scheduler.scheduler());
     let (sender, receiver) = oneshot::channel::<()>();
 
     scheduler
@@ -558,7 +560,7 @@ fn test_scheduler_drops_with_stalled_detached_background_task() {
 fn test_foreground_ordering() {
     let mut traces = HashSet::new();
 
-    TestScheduler::many(if cfg!(miri) { 5 } else { 100 }, async |scheduler| {
+    TestRuntime::many(if cfg!(miri) { 5 } else { 100 }, async |scheduler| {
         #[derive(Hash, PartialEq, Eq)]
         struct TraceEntry {
             session: usize,
@@ -635,7 +637,7 @@ fn zero_duration_timers_are_ready_without_scheduling() {
 
 #[test]
 fn test_timer_ordering() {
-    TestScheduler::many(1, async |scheduler| {
+    TestRuntime::many(1, async |scheduler| {
         let background = scheduler.background();
         let futures = FuturesUnordered::new();
         futures.push(
@@ -665,7 +667,7 @@ fn test_timer_ordering() {
 
 #[test]
 fn test_foreground_task_can_hold_mut_borrow_across_await() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let foreground = scheduler.foreground();
         let (sender, mut receiver) = mpsc::unbounded::<()>();
 
@@ -683,7 +685,7 @@ fn test_foreground_task_can_hold_mut_borrow_across_await() {
 
 #[test]
 fn test_send_from_bg_to_fg() {
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let foreground = scheduler.foreground();
         let background = scheduler.background();
 
@@ -833,14 +835,14 @@ fn test_block_with_parking() {
 #[test]
 fn test_helper_methods() {
     // Test the once method
-    let result = TestScheduler::once(async |scheduler: TestDriver| {
+    let result = TestRuntime::once(async |scheduler: TestDriver| {
         let background = scheduler.background();
         background.spawn(async { 42 }).await
     });
     assert_eq!(result, 42);
 
     // Test the many method
-    let results = TestScheduler::many(3, async |scheduler: TestDriver| {
+    let results = TestRuntime::many(3, async |scheduler: TestDriver| {
         let background = scheduler.background();
         background.spawn(async { 10 }).await
     });
@@ -874,7 +876,7 @@ fn test_many_with_arbitrary_seed() {
 #[test]
 fn test_block_with_timeout() {
     // Test case: future completes within timeout
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         let foreground = scheduler.foreground();
         let future = future::ready(42);
         let output = foreground.block_with_timeout(Duration::from_millis(100), future);
@@ -882,7 +884,7 @@ fn test_block_with_timeout() {
     });
 
     // Test case: future times out
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         // Make timeout behavior deterministic by forcing the timeout tick budget to be exactly 0.
         // This prevents `block_with_timeout` from making progress via extra scheduler stepping and
         // accidentally completing work that we expect to time out.
@@ -896,7 +898,7 @@ fn test_block_with_timeout() {
 
     // Test case: future makes progress via timer but still times out
     let mut results = BTreeSet::new();
-    TestScheduler::many(if cfg!(miri) { 5 } else { 100 }, async |scheduler| {
+    TestRuntime::many(if cfg!(miri) { 5 } else { 100 }, async |scheduler| {
         // Keep the existing probabilistic behavior here (do not force 0 ticks), since this subtest
         // is explicitly checking that some seeds/timeouts can complete while others can time out.
         let task = scheduler.background().spawn(async move {
@@ -921,7 +923,7 @@ fn test_block_with_timeout() {
     // A timed-out future must not be cancelled. The returned future should still be
     // pollable to completion later. We also want to ensure time only advances when we
     // explicitly advance it (not by yielding).
-    TestScheduler::once(async |scheduler| {
+    TestRuntime::once(async |scheduler| {
         // Force immediate timeout: the timeout tick budget is 0 so we will not step or
         // advance timers inside `block_with_timeout`.
         scheduler.set_timeout_ticks(0..=0);
@@ -1016,7 +1018,7 @@ fn test_block_with_timeout_does_not_deadlock_with_off_thread_scheduling() {
 #[test]
 fn test_block_does_not_progress_same_session_foreground() {
     let mut task2_made_progress_once = false;
-    TestScheduler::many(if cfg!(miri) { 5 } else { 1000 }, async |scheduler| {
+    TestRuntime::many(if cfg!(miri) { 5 } else { 1000 }, async |scheduler| {
         let foreground1 = scheduler.foreground();
         let foreground2 = scheduler.foreground();
 
@@ -1291,7 +1293,7 @@ fn test_background_priority_scheduling() {
 
 #[test]
 fn test_spawn_dedicated_basic_round_trip() {
-    let result = TestScheduler::once(async |scheduler| {
+    let result = TestRuntime::once(async |scheduler| {
         scheduler
             .background()
             .spawn_dedicated(|_executor| async { 42 })
@@ -1302,7 +1304,7 @@ fn test_spawn_dedicated_basic_round_trip() {
 
 #[test]
 fn test_dedicated_builder_runs_named_work_on_the_test_loop() {
-    let result = TestScheduler::once(async |scheduler| {
+    let result = TestRuntime::once(async |scheduler| {
         scheduler
             .background()
             .dedicated()
@@ -1315,7 +1317,7 @@ fn test_dedicated_builder_runs_named_work_on_the_test_loop() {
 
 #[test]
 fn test_spawn_dedicated_not_send_future() {
-    let result = TestScheduler::once(async |scheduler| {
+    let result = TestRuntime::once(async |scheduler| {
         scheduler
             .background()
             .spawn_dedicated(|_executor| async move {
@@ -1336,7 +1338,7 @@ fn test_spawn_dedicated_not_send_future() {
 fn test_spawn_dedicated_send_closure_captures() {
     use parking_lot::Mutex;
 
-    let observed = TestScheduler::once(async |scheduler| {
+    let observed = TestRuntime::once(async |scheduler| {
         let shared = Arc::new(Mutex::new(0_i32));
         let shared_for_closure = shared.clone();
         let returned = scheduler
@@ -1358,7 +1360,7 @@ fn test_spawn_dedicated_send_closure_captures() {
 
 #[test]
 fn test_spawn_dedicated_inner_spawn_local() {
-    let result = TestScheduler::once(async |scheduler| {
+    let result = TestRuntime::once(async |scheduler| {
         scheduler
             .background()
             .spawn_dedicated(|executor| async move {
@@ -1381,7 +1383,7 @@ fn test_spawn_dedicated_inner_spawn_local() {
 fn test_spawn_dedicated_determinism_under_many() {
     use parking_lot::Mutex;
 
-    let outcomes = TestScheduler::many(if cfg!(miri) { 4 } else { 20 }, async |scheduler| {
+    let outcomes = TestRuntime::many(if cfg!(miri) { 4 } else { 20 }, async |scheduler| {
         let trace = Arc::new(Mutex::new(Vec::<u32>::new()));
 
         let background = scheduler.background();
@@ -1408,7 +1410,7 @@ fn test_spawn_dedicated_determinism_under_many() {
 
     // Re-running with the same seed should produce the same trace. Run a
     // second pass with identical seeds and compare to the first.
-    let outcomes_replay = TestScheduler::many(if cfg!(miri) { 4 } else { 20 }, async |scheduler| {
+    let outcomes_replay = TestRuntime::many(if cfg!(miri) { 4 } else { 20 }, async |scheduler| {
         let trace = Arc::new(Mutex::new(Vec::<u32>::new()));
 
         let background = scheduler.background();
@@ -1456,7 +1458,7 @@ fn test_spawn_dedicated_determinism_under_many() {
 fn test_spawn_dedicated_dropping_task_cancels_future() {
     use parking_lot::Mutex;
 
-    let counter_after = TestScheduler::once(async |scheduler| {
+    let counter_after = TestRuntime::once(async |scheduler| {
         let counter = Arc::new(Mutex::new(0_u32));
         let (resume_tx, resume_rx) = oneshot::channel::<()>();
 
@@ -1497,7 +1499,7 @@ fn test_spawn_dedicated_dropping_task_cancels_future() {
 fn test_spawn_dedicated_detached_child_runs_after_root_completes() {
     use parking_lot::Mutex;
 
-    let child_ran = TestScheduler::once(async |scheduler| {
+    let child_ran = TestRuntime::once(async |scheduler| {
         let child_ran = Arc::new(Mutex::new(false));
 
         let task = {
@@ -1614,7 +1616,7 @@ impl OuterTask {
                 .spawn_dedicated(move |_| future)
                 .detach(),
             Self::DedicatedExecutor => {
-                let executor = DedicatedExecutor::new(&scheduler.background());
+                let executor = scheduler.background().dedicated().executor();
                 executor.spawn(future).detach();
                 return Some(executor);
             }
@@ -1655,7 +1657,7 @@ fn teardown_reclaims_parked_tasks_before_late_wakes() {
         for wake_on_other_thread in [false, true] {
             let runtime = TestRuntime::new(TestSchedulerConfig::default());
             let scheduler = runtime.driver().clone();
-            let weak_scheduler = Arc::downgrade(&scheduler);
+            let weak_scheduler = Arc::downgrade(scheduler.scheduler());
             let probe = DropProbe::new();
             let (wake, dedicated) = park_nested_tasks(&scheduler, outer, &probe);
 
@@ -1692,14 +1694,14 @@ fn every_test_exit_reclaims_parked_tasks() {
 
     let exits: [(&str, fn(&DropProbe) -> oneshot::Sender<()>); 3] = [
         ("once", |probe| {
-            TestScheduler::once(async |scheduler| {
+            TestRuntime::once(async |scheduler| {
                 park_nested_tasks(&scheduler, OuterTask::Background, probe).0
             })
         }),
         ("unwinding", |probe| {
             let mut wake = None;
             unwind(|| {
-                TestScheduler::once(async |scheduler| {
+                TestRuntime::once(async |scheduler| {
                     wake = Some(park_nested_tasks(&scheduler, OuterTask::Background, probe).0);
                     panic!("expected test failure");
                 })
@@ -1889,7 +1891,7 @@ fn local_tasks_are_cancelled_before_other_threads_can_own_the_scheduler() {
     ];
     for spawn in spawns {
         let runtime = TestRuntime::new(TestSchedulerConfig::default());
-        let weak_scheduler = Arc::downgrade(runtime.driver());
+        let weak_scheduler = Arc::downgrade(runtime.scheduler());
         let background = runtime.driver().background();
         let probe = DropProbe::new();
         spawn(runtime.driver(), probe.share());
@@ -2332,4 +2334,238 @@ fn unstarted_dedicated_sessions_do_not_retain_the_test_scheduler() {
     let task = dedicated.spawn(async { 42 });
     runtime.driver().run();
     assert_eq!(task.now_or_never(), Some(42));
+}
+
+#[test]
+#[should_panic(expected = "Your test is not deterministic")]
+fn once_detects_nondeterministic_activity_on_finish() {
+    TestRuntime::once(async |driver| {
+        let send = driver.foreground().to_send();
+        std::thread::spawn(move || {
+            send.spawn(async {}).detach();
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+#[test]
+fn config_allow_parking_permits_external_thread_wakes_on_finish() {
+    let runtime = TestRuntime::new(TestSchedulerConfig {
+        allow_parking: true,
+        ..Default::default()
+    });
+    let send = runtime.driver().foreground().to_send();
+    std::thread::spawn(move || {
+        send.spawn(async {}).detach();
+    })
+    .join()
+    .unwrap();
+    runtime.finish();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn prepare_timed_park_guard_is_acquired_once_and_held_across_reparks() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ParkGuardScheduler {
+        clock: Arc<TestClock>,
+        acquires: AtomicUsize,
+        releases: Arc<AtomicUsize>,
+        on_acquire: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Scheduler for ParkGuardScheduler {
+        fn is_main_thread(&self) -> bool {
+            true
+        }
+
+        fn num_cpus(&self) -> usize {
+            1
+        }
+
+        fn prepare_timed_park(&self) -> Option<ParkGuard> {
+            self.acquires.fetch_add(1, SeqCst);
+            let _ = self.on_acquire.send(());
+            let releases = self.releases.clone();
+            Some(ParkGuard::new(mem::DropGuard::new(releases, |releases| {
+                releases.fetch_add(1, SeqCst);
+            })))
+        }
+
+        fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
+            unimplemented!()
+        }
+
+        fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
+            unimplemented!()
+        }
+
+        fn timer(&self, _: Duration) -> Timer {
+            unimplemented!()
+        }
+
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.clock.clone()
+        }
+
+        fn start_dedicated_session(self: Arc<Self>, _: DedicatedOptions) -> DedicatedExecutor {
+            unimplemented!()
+        }
+    }
+
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let scheduler = Arc::new(ParkGuardScheduler {
+        clock: Arc::new(TestClock::new()),
+        acquires: AtomicUsize::new(0),
+        releases: releases.clone(),
+        on_acquire: acquired_tx,
+    });
+    let session = LocalSession::new(scheduler.clone(), |_| {});
+    let local = session.executor();
+
+    assert_eq!(
+        local
+            .block_with_timeout(Duration::from_secs(1), async { 1 })
+            .ok(),
+        Some(1)
+    );
+    assert_eq!(scheduler.acquires.load(SeqCst), 0);
+    assert_eq!(releases.load(SeqCst), 0);
+
+    // Untimed `block_on` must not acquire a timed-park guard even when parking.
+    let (untimed_waker_tx, untimed_waker_rx) = std::sync::mpsc::channel::<std::task::Waker>();
+    let untimed_waker_thread = std::thread::spawn(move || {
+        let waker = untimed_waker_rx.recv().unwrap();
+        waker.wake();
+    });
+    let mut untimed_polls = 0usize;
+    let untimed_result = local.block_on(future::poll_fn(|cx| {
+        untimed_polls += 1;
+        if untimed_polls == 1 {
+            untimed_waker_tx.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        } else {
+            Poll::Ready(2)
+        }
+    }));
+    untimed_waker_thread.join().unwrap();
+    assert_eq!(untimed_result, 2);
+    assert_eq!(scheduler.acquires.load(SeqCst), 0);
+    assert_eq!(releases.load(SeqCst), 0);
+
+    // Timed `block_with_timeout` acquires the guard once on the first park,
+    // keeps it alive across subsequent polls, and drops it upon returning.
+    let (waker_tx, waker_rx) = std::sync::mpsc::channel::<std::task::Waker>();
+    let waker_thread = std::thread::spawn(move || {
+        let first_waker = waker_rx.recv().unwrap();
+        acquired_rx.recv().unwrap();
+        first_waker.wake();
+        let second_waker = waker_rx.recv().unwrap();
+        second_waker.wake();
+    });
+    let mut timed_polls = 0usize;
+    let timed_result = local
+        .block_with_timeout(
+            Duration::from_secs(5),
+            future::poll_fn(|cx| {
+                timed_polls += 1;
+                match timed_polls {
+                    1 => {
+                        waker_tx.send(cx.waker().clone()).unwrap();
+                        Poll::Pending
+                    }
+                    2 => {
+                        assert_eq!(scheduler.acquires.load(SeqCst), 1);
+                        assert_eq!(releases.load(SeqCst), 0);
+                        waker_tx.send(cx.waker().clone()).unwrap();
+                        Poll::Pending
+                    }
+                    _ => {
+                        assert_eq!(scheduler.acquires.load(SeqCst), 1);
+                        assert_eq!(releases.load(SeqCst), 0);
+                        Poll::Ready(3)
+                    }
+                }
+            }),
+        )
+        .ok();
+    waker_thread.join().unwrap();
+    assert_eq!(timed_result, Some(3));
+    assert_eq!(scheduler.acquires.load(SeqCst), 1);
+    assert_eq!(releases.load(SeqCst), 1);
+}
+
+#[test]
+fn local_executor_background_and_utc_now_share_scheduler() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver();
+    let local = driver.foreground();
+    let background = local.background();
+
+    assert!(Arc::ptr_eq(local.scheduler(), background.scheduler()));
+    assert_eq!(local.utc_now(), background.utc_now());
+
+    driver.clock().set_utc_now(crate::SystemTime::UNIX_EPOCH);
+    driver.advance_clock(Duration::from_secs(42));
+    assert_eq!(
+        local.utc_now(),
+        crate::SystemTime::UNIX_EPOCH + Duration::from_secs(42)
+    );
+
+    let task = background.spawn(async { 99 });
+    driver.run();
+    assert_eq!(task.now_or_never(), Some(99));
+}
+
+#[test]
+fn fallible_task_is_ready_tracks_completion_and_cancellation() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver();
+    let local = driver.foreground();
+    let background = driver.background();
+
+    let ready = FallibleTask::ready(1);
+    assert!(ready.is_ready());
+    assert_eq!(ready.now_or_never(), Some(Some(1)));
+
+    let (bg_tx, bg_rx) = oneshot::channel::<i32>();
+    let bg_task = background
+        .spawn(async move { bg_rx.await.unwrap() })
+        .fallible();
+    assert!(!bg_task.is_ready());
+    driver.run();
+    assert!(!bg_task.is_ready());
+    bg_tx.send(2).unwrap();
+    driver.run();
+    assert!(bg_task.is_ready());
+    assert_eq!(bg_task.now_or_never(), Some(Some(2)));
+
+    let (local_tx, local_rx) = oneshot::channel::<i32>();
+    let local_task = local
+        .spawn(async move { local_rx.await.unwrap() })
+        .fallible();
+    assert!(!local_task.is_ready());
+    driver.run();
+    assert!(!local_task.is_ready());
+    local_tx.send(3).unwrap();
+    driver.run();
+    assert!(local_task.is_ready());
+    assert_eq!(local_task.now_or_never(), Some(Some(3)));
+
+    let dedicated = background.dedicated().executor();
+    let cancelled = dedicated
+        .spawn(async {
+            future::pending::<()>().await;
+            4
+        })
+        .fallible();
+    driver.run();
+    assert!(!cancelled.is_ready());
+    drop(dedicated);
+    driver.run();
+    assert!(cancelled.is_ready());
+    assert_eq!(cancelled.now_or_never(), Some(None));
 }
