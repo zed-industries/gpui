@@ -656,7 +656,7 @@ impl WgpuContext {
                     );
                     if presents_nothing(&adapter, surface) {
                         log::warn!(
-                            "{} cannot draw into this window, which will stay black. \
+                            "{} cannot draw into this window, which may stay black. \
                              Install Mesa's OpenGL driver (libEGL), or Mesa 24.0.2 or later.",
                             info.driver_info
                         );
