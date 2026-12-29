@@ -350,3 +350,43 @@ fn returning_from_the_title_bar_to_the_last_client_position_reports_a_move() -> 
     assert_eq!(positions, expected);
     Ok(())
 }
+
+#[test]
+fn crossing_the_title_bar_keeps_tracking_the_pointer() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let exits = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let exits = Rc::new(Cell::new(0));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let exits = exits.clone();
+            move |event| {
+                if matches!(event, PlatformInput::MouseExited(_)) {
+                    exits.update(|count| count + 1);
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let title_bar = (WM_NCMOUSEMOVE, HTCAPTION, WM_NCMOUSELEAVE);
+        let content = (WM_MOUSEMOVE, 0, WM_MOUSELEAVE);
+        [(content, title_bar), (title_bar, content)].map(|(from, to)| {
+            let send = |message, hit: u32| {
+                // SAFETY: The HWND belongs to this UI thread and the messages
+                // carry only scalar values.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(hit as usize)), None) };
+                exits.take()
+            };
+            let (from_move, from_hit, from_leave) = from;
+            let (to_move, to_hit, to_leave) = to;
+            // Windows reports leaving the old area after the first move in the new one.
+            [
+                send(from_move, from_hit),
+                send(to_move, to_hit),
+                send(from_leave, 0),
+                send(to_leave, 0),
+            ]
+        })
+    })?;
+    assert_eq!(exits, [[0, 0, 0, 1]; 2]);
+    Ok(())
+}
