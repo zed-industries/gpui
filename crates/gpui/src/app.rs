@@ -314,6 +314,8 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
+        // Declared before `handle` so that a panic in `run` drops it after the app. Windows
+        // left open then still have the display connection their renderers were made with.
         let platform = self.platform.clone();
         let handle = ApplicationHandle {
             cell: App::from_config(self),
