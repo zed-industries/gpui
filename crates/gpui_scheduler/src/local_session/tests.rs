@@ -79,9 +79,15 @@ fn wake_handled_by_a_nested_turn_polls_the_task_again() {
 #[test]
 fn session_finishes_with_its_last_handle_and_executor() {
     let (notify, turns) = flume::unbounded();
-    let session = LocalSession::new(scheduler(), move |dispatch| {
-        notify.send(dispatch).ok();
-    });
+    let session = LocalSession::with_host(
+        SessionId::next(),
+        scheduler(),
+        Box::new(ThreadHost),
+        Lifetime::Work,
+        move |dispatch| {
+            notify.send(dispatch).ok();
+        },
+    );
     assert!(session.is_finished());
     let executor = session.executor();
     let handle = executor.to_send();
@@ -94,6 +100,35 @@ fn session_finishes_with_its_last_handle_and_executor() {
     assert!(!session.is_finished());
     drop(executor);
     assert!(session.is_finished());
+}
+
+#[test]
+fn owned_session_is_not_notified_when_its_last_handle_drops() {
+    let (notify, turns) = flume::unbounded();
+    let session = LocalSession::new(scheduler(), move |dispatch| {
+        notify.send(dispatch).ok();
+    });
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let coalesced = LocalSession::with_wake(scheduler(), {
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    drop(session.executor().to_send());
+    drop(coalesced.executor().to_send());
+    assert!(turns.is_empty());
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!session.is_closed());
+
+    // The sessions still take work afterwards.
+    session.executor().to_send().spawn(async {}).detach();
+    coalesced.executor().to_send().spawn(async {}).detach();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(session.turn());
+    assert!(coalesced.turn());
 }
 
 #[test]
@@ -261,6 +296,48 @@ fn turn_with_wraps_polls_with_metadata_and_drops_guard_on_unwind() {
     }));
     assert!(result.is_err());
     assert_eq!(*events.borrow(), ["enter-idle", "panic", "exit-idle"]);
+}
+
+#[test]
+fn task_stays_queued_when_the_turn_with_hook_panics() {
+    let (notify, turns) = flume::unbounded();
+    let session = LocalSession::new(scheduler(), move |dispatch| {
+        notify.send(dispatch).ok();
+    });
+    let coalesced = LocalSession::with_wake(scheduler(), || {});
+
+    // A local task that was already polled, and one whose factory has yet to run.
+    let (wake_tx, wake_rx) = oneshot::channel::<()>();
+    let local = session.executor().spawn(async move {
+        wake_rx.await.ok();
+        "local"
+    });
+    assert!(session.turn());
+    wake_tx.send(()).unwrap();
+    let remote = session.executor().to_send().spawn(async { "remote" });
+    let idle = coalesced.executor().spawn_when_idle(None, async { "idle" });
+    assert_eq!(turns.drain().count(), 3);
+
+    for _ in 0..2 {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            session.turn_with(|_| panic!("hook panicked"))
+        }));
+        assert!(result.is_err());
+    }
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        coalesced.turn_with(|_| panic!("hook panicked"))
+    }));
+    assert!(result.is_err());
+
+    // Each task is queued again, with a turn requested for it.
+    assert_eq!(turns.drain().count(), 2);
+    assert_eq!(session.pending_turns(), 2);
+    assert_eq!(coalesced.pending_turns(), 1);
+    while session.turn() {}
+    assert!(coalesced.turn());
+    assert_eq!(local.now_or_never(), Some("local"));
+    assert_eq!(remote.now_or_never(), Some("remote"));
+    assert_eq!(idle.now_or_never(), Some("idle"));
 }
 
 #[test]
@@ -2253,6 +2330,58 @@ fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
     dedicated_session.turn();
     assert!(dedicated_session.is_closed());
     drop(send_exec);
+}
+
+#[test]
+fn coalesced_sessions_take_idle_work_behind_normal_work_without_starving_it() {
+    use std::{cell::RefCell, time::Duration};
+
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let executor = session.executor();
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let record = |name: &'static str| {
+        let order = order.clone();
+        async move { order.borrow_mut().push(name) }
+    };
+
+    // Idle work queued first, with and without a timeout, still waits for normal work.
+    executor.spawn_when_idle(None, record("idle 1")).detach();
+    executor
+        .spawn_when_idle(Some(Duration::ZERO), record("idle 2"))
+        .detach();
+    for name in ["normal 1", "normal 2", "normal 3", "normal 4", "normal 5"] {
+        executor.spawn(record(name)).detach();
+    }
+    while session.turn() {}
+    assert_eq!(
+        *order.borrow(),
+        [
+            "normal 1", "normal 2", "normal 3", "idle 1", "normal 4", "normal 5", "idle 2"
+        ]
+    );
+
+    // Idle work runs right away when nothing else is queued.
+    order.borrow_mut().clear();
+    executor.spawn_when_idle(None, record("idle 3")).detach();
+    assert!(session.turn());
+    assert_eq!(*order.borrow(), ["idle 3"]);
+
+    // Cancelling queued idle work tears it down in order with normal work.
+    order.borrow_mut().clear();
+    let held = Rc::new(());
+    let cancelled = executor.spawn_when_idle(None, {
+        let held = held.clone();
+        async move { drop(held) }
+    });
+    executor.spawn_when_idle(None, record("idle 4")).detach();
+    executor.spawn(record("normal 6")).detach();
+    drop(cancelled);
+    assert!(session.turn());
+    assert_eq!(Rc::strong_count(&held), 1);
+    assert!(order.borrow().is_empty());
+    while session.turn() {}
+    assert_eq!(*order.borrow(), ["normal 6", "idle 4"]);
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
 }
 
 #[test]

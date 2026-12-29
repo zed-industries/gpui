@@ -981,7 +981,9 @@ impl<T: 'static> PartialOrd for WeakEntity<T> {
 
 /// Controls whether backtraces are captured when entity handles are created.
 ///
-/// Set the `LEAK_BACKTRACE` environment variable to `1` to enable backtrace capture. This helps identify where leaked handles were allocated.
+/// Set the `LEAK_BACKTRACE` environment variable to enable backtrace capture
+/// (any value except an empty one, `0` and `false`). This helps identify where
+/// leaked handles were allocated.
 #[cfg(any(test, gpui_leak_detection))]
 static LEAK_BACKTRACE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| gpui_util::env_flag("LEAK_BACKTRACE"));

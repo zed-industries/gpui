@@ -201,6 +201,10 @@ enum Phase {
     Closed,
 }
 
+/// Written out, not derived from the priority weights, so that changing the
+/// ratio is a decision.
+const NORMAL_TURNS_PER_IDLE_TURN: u32 = 3;
+
 #[derive(Clone, Copy)]
 enum Lane {
     Normal,
@@ -258,6 +262,8 @@ struct Model {
     /// Time since the session was created.
     now: Duration,
     queue: VecDeque<(TaskId, Lane)>,
+    /// Normal turns a coalesced session took in a row while idle work waited.
+    normal_streak: u32,
     /// Started tasks whose futures the session holds, oldest first.
     started: Vec<TaskId>,
     tasks: Vec<ModelTask>,
@@ -287,6 +293,7 @@ impl Model {
             phase: Phase::Open,
             now: Duration::ZERO,
             queue: VecDeque::new(),
+            normal_streak: 0,
             started: Vec::new(),
             tasks: Vec::new(),
             seed,
@@ -411,16 +418,45 @@ impl Model {
         };
         self.request_turn(dispatch);
         self.tasks[id].queued = true;
-        let lane = match self.notify_style {
-            NotifyStyle::PerTurn => match dispatch {
-                LocalDispatch::Normal => Lane::Normal,
-                LocalDispatch::WhenIdle { timeout } => Lane::Idle {
+        let lane = match dispatch {
+            LocalDispatch::Normal => Lane::Normal,
+            LocalDispatch::WhenIdle { timeout } => match self.notify_style {
+                NotifyStyle::PerTurn => Lane::Idle {
                     deadline: timeout.map(|timeout| self.now + timeout),
                 },
+                NotifyStyle::Coalesced => {
+                    if self.first_in_lane(false).is_none() {
+                        self.normal_streak = 0;
+                    }
+                    Lane::Idle { deadline: None }
+                }
             },
-            NotifyStyle::Coalesced => Lane::Normal,
         };
         self.queue.push_back((id, lane));
+    }
+
+    fn first_in_lane(&self, normal: bool) -> Option<usize> {
+        self.queue.iter().position(|(_, lane)| match lane {
+            Lane::Normal => normal,
+            Lane::Idle { deadline: _ } => !normal,
+        })
+    }
+
+    /// A coalesced session takes normal work first, but lets idle work in
+    /// after every few normal turns it waited for.
+    fn pop_coalesced(&mut self) -> Option<(TaskId, Lane)> {
+        let index = match (self.first_in_lane(true), self.first_in_lane(false)) {
+            (normal, None) => normal?,
+            (Some(normal), Some(_)) if self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN => {
+                self.normal_streak += 1;
+                normal
+            }
+            (_, Some(idle)) => {
+                self.normal_streak = 0;
+                idle
+            }
+        };
+        self.queue.remove(index)
     }
 
     fn pop(&mut self, kind: PopKind) -> Option<(TaskId, Lane)> {
@@ -566,7 +602,11 @@ impl Model {
                 return;
             }
         }
-        let Some((id, _lane)) = self.pop(kind) else {
+        let popped = match self.notify_style {
+            NotifyStyle::PerTurn => self.pop(kind),
+            NotifyStyle::Coalesced => self.pop_coalesced(),
+        };
+        let Some((id, _lane)) = popped else {
             self.end_turn();
             self.events.push(Event::TurnRan(false));
             return;
@@ -799,7 +839,11 @@ impl Model {
         if !mem::take(&mut self.handle) {
             return;
         }
-        if self.phase == Phase::Open && self.queue.is_empty() {
+        let closes_without_work = match self.mode {
+            Mode::Owner => false,
+            Mode::Work | Mode::Seeded => true,
+        };
+        if closes_without_work && self.phase == Phase::Open && self.queue.is_empty() {
             // The session may be out of work, which it finds out in a turn.
             self.request_turn(LocalDispatch::Normal);
         }
@@ -1211,13 +1255,12 @@ impl Env {
                     record(Event::Woken);
                 };
                 let owned = |lifetime, wake| {
-                    let inbox = Inbox::with_wake(wake);
+                    let inbox = Inbox::with_wake(lifetime, wake);
                     let host = Box::new(ThreadHost);
                     EnvSession::Coalesced(LocalSession::from_inbox(
                         session_id,
                         scheduler.clone(),
                         host,
-                        lifetime,
                         inbox,
                     ))
                 };

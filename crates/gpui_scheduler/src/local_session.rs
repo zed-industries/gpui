@@ -89,13 +89,13 @@ impl UnstartedSession<PerTurn> {
         clock: Arc<dyn Clock>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> (SessionHandle, Self) {
-        Self::from_inbox(Inbox::new(clock, notify))
+        Self::from_inbox(Inbox::new(clock, Lifetime::Work, notify))
     }
 }
 
 impl UnstartedSession<Coalesced> {
     fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> (SessionHandle, Self) {
-        Self::from_inbox(Inbox::with_wake(wake))
+        Self::from_inbox(Inbox::with_wake(Lifetime::Work, wake))
     }
 }
 
@@ -116,7 +116,7 @@ impl<M: NotifyMode> UnstartedSession<M> {
         host: Box<dyn SessionHost>,
     ) -> LocalSession<M> {
         let inbox = DropGuard::dismiss(self.inbox);
-        LocalSession::from_inbox(session_id, scheduler, host, Lifetime::Work, inbox)
+        LocalSession::from_inbox(session_id, scheduler, host, inbox)
     }
 }
 
@@ -185,7 +185,7 @@ impl<M: NotifyMode> SessionSeed<M> {
 }
 
 /// When a session closes by itself.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Lifetime {
     /// Never. Its owner can create an executor for new work at any time.
     Owner,
@@ -323,7 +323,6 @@ pub(crate) struct SessionState {
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
     host: Box<dyn SessionHost>,
-    lifetime: Lifetime,
     inbox: Arc<Inbox>,
     closed: Cell<bool>,
     tasks: Cell<TaskList>,
@@ -358,8 +357,8 @@ impl LocalSession<PerTurn> {
         lifetime: Lifetime,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> Self {
-        let inbox = Inbox::new(scheduler.clock(), notify);
-        Self::from_inbox(session_id, scheduler, host, lifetime, inbox)
+        let inbox = Inbox::new(scheduler.clock(), lifetime, notify);
+        Self::from_inbox(session_id, scheduler, host, inbox)
     }
 
     /// Takes at most one queued turn matching `kind`, returning whether one ran.
@@ -370,7 +369,8 @@ impl LocalSession<PerTurn> {
 
     /// Takes at most one queued turn matching `kind`, invoking `around` with
     /// the task's metadata before polling it and dropping the returned guard
-    /// right after the poll finishes. Returns whether a turn ran.
+    /// right after the poll finishes. Returns whether a turn ran. If `around`
+    /// panics, the task isn't polled and is queued again.
     #[inline]
     pub fn turn_kind_with<G>(
         &self,
@@ -387,7 +387,7 @@ impl LocalSession<PerTurn> {
     }
 
     /// Returns the earliest [`LocalDispatch::WhenIdle`] turn queued in this
-    /// session's inbox on the scheduler's [`Clock`].
+    /// session's inbox on the scheduler's [`Clock`](crate::Clock).
     pub fn next_idle_turn(&self) -> NextIdleTurn {
         self.0.inbox.next_idle_turn()
     }
@@ -401,22 +401,20 @@ impl LocalSession<Coalesced> {
     /// the inbox is empty, or [`Self::rearm_or_wake`] when yielding back to an
     /// event loop while work may remain. `wake` may be called from any thread,
     /// including while a task is being polled, and must not block on the session.
+    ///
+    /// [`LocalDispatch::WhenIdle`] work has no idle lane of its own here and its
+    /// timeout is ignored. Turns take it at a low priority instead: while
+    /// normal work is queued, it gets one turn for every few normal ones.
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let inbox = Inbox::with_wake(wake);
-        Self::from_inbox(
-            SessionId::next(),
-            scheduler,
-            Box::new(ThreadHost),
-            Lifetime::Owner,
-            inbox,
-        )
+        let inbox = Inbox::with_wake(Lifetime::Owner, wake);
+        Self::from_inbox(SessionId::next(), scheduler, Box::new(ThreadHost), inbox)
     }
 
     fn close_when_unused(&self) -> bool {
-        match self.0.lifetime {
+        match self.0.inbox.lifetime() {
             Lifetime::Owner => false,
             Lifetime::Work => Rc::strong_count(&self.0) == 1 && self.0.tasks.get().is_empty(),
         }
@@ -449,7 +447,6 @@ impl<M: NotifyMode> LocalSession<M> {
         session_id: SessionId,
         scheduler: Arc<dyn Scheduler>,
         host: Box<dyn SessionHost>,
-        lifetime: Lifetime,
         inbox: Arc<Inbox>,
     ) -> Self {
         let closed = inbox.is_closed();
@@ -458,7 +455,6 @@ impl<M: NotifyMode> LocalSession<M> {
                 session_id,
                 scheduler,
                 host,
-                lifetime,
                 inbox,
                 closed: Cell::new(closed),
                 tasks: Cell::new(TaskList::new()),
@@ -481,7 +477,8 @@ impl<M: NotifyMode> LocalSession<M> {
 
     /// Takes at most one queued turn of any kind, invoking `around` with the
     /// task's metadata before polling it and dropping the returned guard right
-    /// after the poll finishes. Returns whether a turn ran.
+    /// after the poll finishes. Returns whether a turn ran. If `around` panics,
+    /// the task isn't polled and is queued again.
     #[inline]
     pub fn turn_with<G>(&self, around: impl FnOnce(RunnableMeta) -> G) -> bool {
         self.run_turn(PopKind::Any, around)
@@ -495,7 +492,10 @@ impl<M: NotifyMode> LocalSession<M> {
                 // runs so re-entrant turns or executor drops don't close a
                 // `Lifetime::Work` session before this poll finishes.
                 let state = self.0.clone();
+                // If `around` unwinds, the task goes back in the queue with its wake intact.
+                let task = DropGuard::new(task, |task| state.inbox.push(task));
                 let guard = around(task.metadata());
+                let task = DropGuard::dismiss(task);
                 task.run(&state);
                 drop(guard);
                 drop(state);
@@ -532,6 +532,9 @@ impl<M: NotifyMode> LocalSession<M> {
 
     /// Cancels every task without polling it and rejects new ones. A task that
     /// is being polled is dropped when that poll returns.
+    ///
+    /// Awaiting one of the cancelled [`Task`](crate::Task)s panics, on any
+    /// thread, unless the awaiter used [`Task::fallible`](crate::Task::fallible).
     pub fn close(&self) {
         self.0.close();
     }
@@ -660,7 +663,7 @@ impl SessionState {
 
     #[inline]
     fn end_turn(self: &Rc<Self>) {
-        match self.lifetime {
+        match self.inbox.lifetime() {
             Lifetime::Owner => {}
             Lifetime::Work => {
                 if self.is_out_of_work() {
@@ -671,7 +674,7 @@ impl SessionState {
     }
 
     pub(crate) fn drop_executor(self: &Rc<Self>) {
-        match self.lifetime {
+        match self.inbox.lifetime() {
             Lifetime::Owner => {}
             Lifetime::Work => {
                 if !self.is_closed()

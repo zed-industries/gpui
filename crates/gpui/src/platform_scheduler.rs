@@ -99,6 +99,9 @@ impl<M: NotifyMode> ForegroundSession<M> {
     }
 
     /// Cancels every task without polling it and rejects new ones.
+    ///
+    /// Awaiting one of the cancelled [`Task`](crate::Task)s panics, on any
+    /// thread, unless the awaiter used [`Task::fallible`](crate::Task::fallible).
     pub fn close(&self) {
         self.session.close();
     }
@@ -792,9 +795,9 @@ mod tests {
         active
             .executor()
             .spawn(async move {
-                // Dropping the last `SendForegroundExecutor` handle inside a turn triggers an
-                // empty-inbox wake notification from `HandleGuard::drop`; `end_turn` must still
-                // observe zero pending turns and emit `IntervalBoundary::Idle`.
+                // Dropping the last `SendForegroundExecutor` handle inside a turn must not
+                // keep `end_turn` from observing zero pending turns and emitting
+                // `IntervalBoundary::Idle`.
                 drop(send_executor);
                 record_work();
             })

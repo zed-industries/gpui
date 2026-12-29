@@ -26,9 +26,10 @@ runtime.finish();
 
 `finish` also panics if the scheduler saw nondeterministic activity. Dropping
 the runtime only cancels tasks. Executors that outlive it can still read the
-clock, but tasks spawned on them are cancelled without running. Don't await a
-task that another thread spawned through a `SendLocalExecutor` or on a dedicated
-session after that, because it never finishes. Replace
+clock, but tasks spawned on them are cancelled without running. Awaiting a task
+of a cancelled session panics, including one that another thread spawned through
+a `SendLocalExecutor` or on a dedicated session, so await `task.fallible()` where
+a task can outlive the runtime. Replace
 `scheduler.drain_tasks()` with dropping the runtime. Don't drop the runtime
 early, as in `TestRuntime::new(config).driver().foreground()`.
 

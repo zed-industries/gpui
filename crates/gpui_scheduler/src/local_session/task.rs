@@ -503,14 +503,17 @@ unsafe fn release_ref_slow(raw: NonNull<TaskHeader>) {
         // Keep our `REF_ONE` and atomically set `CANCELLED | QUEUED` to clean up on the session thread.
         //
         // Termination invariant: pushing `TaskRef` into a `Closed` inbox drops it synchronously via
-        // `drop_queued` -> `release_ref`, which would re-enter this branch if `inbox` could already
-        // be `Closed` here. That cannot happen because `Inbox` only enters `Phase::Closed` after
-        // `SessionState::close` (or `SessionSeed::drop`) has either set `CLOSING_STAGE | FUTURE_GONE`
-        // on every task or left an actively polling task pinned by `run`'s `active_guard` `REF_ONE`
-        // (`REF_MASK >= 2 * REF_ONE` for any other ref drop, exiting in the branch above).
+        // `drop_queued` -> `release_ref`, which would re-enter this branch if the CAS below could
+        // succeed against a `Closed` inbox. That cannot happen because `Inbox` only enters
+        // `Phase::Closed` after `SessionState::close` (or `SessionSeed::drop`) has either set
+        // `CLOSING_STAGE | FUTURE_GONE` on every task, which fails the CAS, or left an actively
+        // polling task pinned by `run`'s `active_guard` `REF_ONE` (`REF_MASK >= 2 * REF_ONE` for any
+        // other ref drop, exiting in the branch above).
+        //
+        // `inbox.is_closed()` isn't asserted here: the session can close between the load of
+        // `current` and the CAS, which then fails and retries against the new state.
         debug_assert!(current & QUEUED == 0);
         debug_assert!(current & SESSION_OWNED != 0);
-        debug_assert!(!header.inbox.is_closed());
         let next = current | CANCELLED | QUEUED;
         let inbox = header.inbox.clone();
         match header
@@ -1288,14 +1291,12 @@ where
             }
         };
         if prev & (CLOSING_STAGE | FUTURE_GONE | QUEUED) == 0 {
-            // If `inbox` is already `Closed`, this task is either `UNSTARTED` (retired directly by
-            // `drop_queued`) or actively polling under `run`'s `active_guard` (`REF_MASK >= 2 * REF_ONE`),
-            // so synchronous `drop_queued` -> `release_ref` terminates in one step; see `release_ref_slow`.
-            debug_assert!(
-                !header.inbox.is_closed()
-                    || (prev & UNSTARTED != 0)
-                    || (prev & REF_MASK) >= 2 * REF_ONE
-            );
+            // If `inbox` was already `Closed` at the CAS, this task is either `UNSTARTED` (retired
+            // directly by `drop_queued`) or actively polling under `run`'s `active_guard`
+            // (`REF_MASK >= 2 * REF_ONE`), so synchronous `drop_queued` -> `release_ref` terminates in
+            // one step; see `release_ref_slow`. If the session closes after the CAS, the `Closed`
+            // inbox drops the push below and `drop_queued` -> `release_ref` retires the task. Neither
+            // case can be asserted from `inbox.is_closed()`, which may change between the CAS and here.
             if prev & AWAITER != 0 {
                 let push_guard = mem::DropGuard::new(raw, |raw| {
                     // SAFETY: `SessionTask`'s `REF_ONE` is still held until transferred into `TaskRef(raw)`.

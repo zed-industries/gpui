@@ -485,7 +485,9 @@ impl DedicatedExecutor {
     /// run without the handle for as long as this executor exists. Awaiting a
     /// task that was cancelled by dropping the executor panics. Use
     /// [`Task::fallible`] to handle that. Worker panics propagate to the task's
-    /// awaiter. Under `TestScheduler`, panics unwind the scheduler itself so
+    /// awaiter. A detached or cancelled task has no awaiter, so its panic goes
+    /// no further than the panic hook and the thread carries on with its other
+    /// tasks. Under `TestScheduler`, panics unwind the scheduler itself so
     /// assertions in detached tasks fail the test.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
@@ -505,6 +507,12 @@ impl DedicatedExecutor {
 ///
 /// If you drop a task it will be cancelled immediately. Calling [`Task::detach`] allows
 /// the task to continue running, but with no way to return a value.
+///
+/// Awaiting a task panics if the task was cancelled, which happens when the
+/// [`LocalSession`](crate::LocalSession) that owns it closes. That includes
+/// awaiting it on another thread. Use [`Task::fallible`] where a task can
+/// outlive its session, such as a background task that awaits a foreground
+/// task during shutdown.
 #[must_use]
 pub struct Task<T>(TaskState<T>);
 

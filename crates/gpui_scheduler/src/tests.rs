@@ -2086,55 +2086,165 @@ fn panicking_background_task_restores_the_main_thread_context() {
     assert!(scheduler.is_main_thread());
 }
 
+/// Runs dedicated sessions on real threads and supports nothing else.
+struct ThreadScheduler {
+    clock: Arc<TestClock>,
+    /// Receives the body of each dedicated thread to run.
+    spawn_thread: Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>,
+}
+
+impl ThreadScheduler {
+    fn background(
+        spawn_thread: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
+    ) -> BackgroundExecutor {
+        BackgroundExecutor::new(Arc::new(Self {
+            clock: Arc::new(TestClock::new()),
+            spawn_thread: Box::new(spawn_thread),
+        }))
+    }
+
+    /// Runs each body on a new thread, which reports when the body returns.
+    fn reporting_exits() -> (BackgroundExecutor, std::sync::mpsc::Receiver<()>) {
+        let (exited, exits) = std::sync::mpsc::channel();
+        let background = Self::background(move |body| {
+            let exited = exited.clone();
+            std::thread::spawn(move || {
+                body();
+                exited.send(()).ok();
+            });
+        });
+        (background, exits)
+    }
+}
+
+impl Scheduler for ThreadScheduler {
+    fn is_main_thread(&self) -> bool {
+        false
+    }
+
+    fn num_cpus(&self) -> usize {
+        1
+    }
+
+    fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
+        unimplemented!()
+    }
+
+    fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
+        unimplemented!()
+    }
+
+    fn timer(&self, _: Duration) -> Timer {
+        unimplemented!()
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor {
+        let scheduler = self.clone();
+        DedicatedExecutor::start_thread(self, options, move |_, _, body| {
+            (scheduler.spawn_thread)(body)
+        })
+    }
+}
+
+/// Only reached when a dedicated thread fails to do what a test waits for.
+const THREAD_FAILURE_BOUND: Duration = Duration::from_secs(60);
+
+#[test]
+fn dedicated_thread_exits_when_its_work_is_done() {
+    let (background, exits) = ThreadScheduler::reporting_exits();
+
+    // The session's only task finishes.
+    let (output, outputs) = std::sync::mpsc::channel();
+    background
+        .spawn_dedicated(move |_| async move { output.send(7).unwrap() })
+        .detach();
+    assert_eq!(outputs.recv_timeout(THREAD_FAILURE_BOUND), Ok(7));
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+
+    // The session's only task is cancelled while it waits.
+    let (polled, polls) = std::sync::mpsc::channel();
+    let task = background.spawn_dedicated(move |_| async move {
+        polled.send(()).unwrap();
+        future::pending::<()>().await;
+    });
+    polls.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+    drop(task);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+
+    // The executor of an idle session is dropped, with a thread that never had work.
+    let dedicated = background.dedicated().executor();
+    drop(dedicated);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+}
+
+#[test]
+fn dedicated_thread_runs_work_queued_before_it_starts() {
+    let (exited, exits) = std::sync::mpsc::channel();
+    let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let background = ThreadScheduler::background({
+        let bodies = bodies.clone();
+        move |body| bodies.lock().push(body)
+    });
+    let start_thread = |body: Box<dyn FnOnce() + Send>| {
+        let exited = exited.clone();
+        std::thread::spawn(move || {
+            body();
+            exited.send(()).ok();
+        });
+    };
+
+    let dedicated = background.dedicated().executor();
+    let (output, outputs) = std::sync::mpsc::channel();
+    dedicated
+        .spawn(async move { output.send(std::thread::current().id()).unwrap() })
+        .detach();
+    assert!(outputs.try_recv().is_err());
+    let body = bodies.lock().pop().unwrap();
+    start_thread(body);
+    assert_ne!(
+        outputs.recv_timeout(THREAD_FAILURE_BOUND),
+        Ok(std::thread::current().id())
+    );
+    // The thread stays for more work until its executor is dropped.
+    assert!(exits.try_recv().is_err());
+    drop(dedicated);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+
+    // An executor dropped before its thread starts leaves that thread nothing to do.
+    drop(background.dedicated().executor());
+    let body = bodies.lock().pop().unwrap();
+    start_thread(body);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+}
+
+#[test]
+fn dedicated_thread_wakes_for_work_from_other_threads() {
+    let (background, exits) = ThreadScheduler::reporting_exits();
+    let dedicated = background.dedicated().executor();
+    let (output, outputs) = std::sync::mpsc::channel();
+    // The thread has nothing queued between rounds, so it parks in most of
+    // them and each spawn has to wake it.
+    for round in 0..200 {
+        let output = output.clone();
+        dedicated
+            .spawn(async move { output.send(round).unwrap() })
+            .detach();
+        assert_eq!(outputs.recv_timeout(THREAD_FAILURE_BOUND), Ok(round));
+    }
+    drop(dedicated);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+}
+
 #[test]
 fn a_session_that_panics_drops_its_parked_futures_before_late_wakes() {
-    /// Runs dedicated sessions on real threads and supports nothing else.
-    struct ThreadScheduler {
-        clock: Arc<TestClock>,
-        workers: flume::Sender<std::thread::JoinHandle<()>>,
-    }
-
-    impl Scheduler for ThreadScheduler {
-        fn is_main_thread(&self) -> bool {
-            false
-        }
-
-        fn num_cpus(&self) -> usize {
-            1
-        }
-
-        fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
-            unimplemented!()
-        }
-
-        fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
-            unimplemented!()
-        }
-
-        fn timer(&self, _: Duration) -> Timer {
-            unimplemented!()
-        }
-
-        fn clock(&self) -> Arc<dyn Clock> {
-            self.clock.clone()
-        }
-
-        fn start_dedicated_session(
-            self: Arc<Self>,
-            options: DedicatedOptions,
-        ) -> DedicatedExecutor {
-            let workers = self.workers.clone();
-            DedicatedExecutor::start_thread(self, options, |_, _, body| {
-                workers.send(std::thread::spawn(body)).unwrap();
-            })
-        }
-    }
-
     let (workers, spawned) = flume::unbounded();
-    let background = BackgroundExecutor::new(Arc::new(ThreadScheduler {
-        clock: Arc::new(TestClock::new()),
-        workers,
-    }));
+    let background = ThreadScheduler::background(move |body| {
+        workers.send(std::thread::spawn(body)).unwrap();
+    });
     let (wake, woken) = oneshot::channel::<()>();
     let (notify, dropped) = std::sync::mpsc::channel();
     background
@@ -2297,6 +2407,36 @@ fn teardown_cancels_sibling_session_work_awaited_from_destructor() {
     drop(runtime);
     assert!(completed_drop.load(SeqCst));
     drop(second);
+}
+
+#[test]
+fn teardown_inside_a_turn_cancels_that_session_work_awaited_from_destructor() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver().clone();
+    let first = driver.foreground();
+    let second = driver.foreground();
+    let completed_drop = Arc::new(AtomicBool::new(false));
+    let completed_flag = completed_drop.clone();
+
+    // Dropped while the second session is in the turn that drops the runtime,
+    // so that session can't be closed by dropping it.
+    let on_drop = mem::DropGuard::new((driver.clone(), second.clone()), move |(driver, second)| {
+        let task = second.spawn(async { 99 });
+        assert_eq!(driver.block_on(task.fallible()), None);
+        completed_flag.store(true, SeqCst);
+    });
+    let (_wake_tx, wake_rx) = oneshot::channel::<()>();
+    first
+        .spawn(async move {
+            let _on_drop = on_drop;
+            wake_rx.await.ok();
+        })
+        .detach();
+    driver.run();
+
+    second.spawn(async move { drop(runtime) }).detach();
+    driver.run();
+    assert!(completed_drop.load(SeqCst));
 }
 
 #[test]

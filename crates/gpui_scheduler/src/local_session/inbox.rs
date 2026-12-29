@@ -3,9 +3,9 @@
 #[cfg(doc)]
 use crate::LocalSession;
 use crate::{
-    Clock, Instant, LocalDispatch,
+    Clock, Instant, LocalDispatch, Priority,
     local_session::{
-        SessionState,
+        Lifetime, SessionState,
         task::{PanicTarget, SessionTask, TaskHeader, TaskRef},
     },
 };
@@ -164,7 +164,13 @@ struct TurnQueue {
     idle_timed_by_deadline: BTreeMap<(Instant, u64), TaskRef>,
     idle_timed_by_order: BTreeMap<u64, Instant>,
     next_order: u64,
+    /// Normal turns [`Self::pop_low_lane`] took in a row while idle work waited.
+    normal_streak: u32,
 }
+
+/// How many normal turns a `Coalesced` session takes for each idle turn while
+/// both lanes hold work, so idle work yields without starving.
+const NORMAL_TURNS_PER_IDLE_TURN: u32 = Priority::Medium.weight() / Priority::Low.weight();
 
 impl TurnQueue {
     #[inline]
@@ -173,7 +179,12 @@ impl TurnQueue {
         self.next_order += 1;
         match lane {
             Lane::Normal => self.normal.push_back((order, task)),
-            Lane::Idle { deadline: None } => self.idle_untimed.push_back((order, task)),
+            Lane::Idle { deadline: None } => {
+                if self.idle_untimed.is_empty() {
+                    self.normal_streak = 0;
+                }
+                self.idle_untimed.push_back((order, task));
+            }
             Lane::Idle {
                 deadline: Some(deadline),
             } => {
@@ -201,6 +212,22 @@ impl TurnQueue {
                 self.pop_any_mixed()
             }
         }
+    }
+
+    /// Takes normal work ahead of idle work, except that idle work gets one
+    /// turn after every [`NORMAL_TURNS_PER_IDLE_TURN`] normal turns it waited for.
+    #[inline]
+    fn pop_low_lane(&mut self) -> Option<TaskRef> {
+        debug_assert!(self.idle_timed_by_deadline.is_empty());
+        if self.idle_untimed.is_empty() {
+            return self.normal.pop_front().map(|(_, task)| task);
+        }
+        if !self.normal.is_empty() && self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN {
+            self.normal_streak += 1;
+            return self.normal.pop_front().map(|(_, task)| task);
+        }
+        self.normal_streak = 0;
+        self.idle_untimed.pop_front().map(|(_, task)| task)
     }
 
     #[cold]
@@ -325,10 +352,11 @@ pub(super) enum Next {
 /// and the notifier can re-enter the inbox.
 pub(super) struct Inbox {
     queue: Mutex<Queue>,
-    /// Present only for `PerTurn` sessions, which split normal and idle lanes
-    /// and order timed idle turns by deadline. `Coalesced` sessions treat all
-    /// turns as FIFO and skip idle-lane indexing.
+    /// Present only for `PerTurn` sessions, which order timed idle turns by
+    /// deadline. `Coalesced` sessions ignore idle timeouts and take idle turns
+    /// as a low lane behind normal ones.
     clock: Option<Arc<dyn Clock>>,
+    lifetime: Lifetime,
     accepts_output: AtomicBool,
     closed: AtomicBool,
 }
@@ -338,18 +366,22 @@ impl Inbox {
     /// whenever the session needs a turn.
     pub(super) fn new(
         clock: Arc<dyn Clock>,
+        lifetime: Lifetime,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::with_phase(Some(clock), Phase::PerTurnOpen(Arc::new(notify)))
+        Self::with_phase(Some(clock), lifetime, Phase::PerTurnOpen(Arc::new(notify)))
     }
 
     /// Creates an open inbox that calls `wake` only when transitioning from
     /// idle to having pending work, until [`Self::rearm_wake`] re-arms it.
-    pub(super) fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        Self::with_phase(None, Phase::WakeArmed(Arc::new(wake)))
+    pub(super) fn with_wake(
+        lifetime: Lifetime,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::with_phase(None, lifetime, Phase::WakeArmed(Arc::new(wake)))
     }
 
-    fn with_phase(clock: Option<Arc<dyn Clock>>, phase: Phase) -> Arc<Self> {
+    fn with_phase(clock: Option<Arc<dyn Clock>>, lifetime: Lifetime, phase: Phase) -> Arc<Self> {
         Arc::new(Self {
             queue: Mutex::new(Queue {
                 messages: TurnQueue::default(),
@@ -357,9 +389,15 @@ impl Inbox {
                 phase,
             }),
             clock,
+            lifetime,
             accepts_output: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    pub(super) fn lifetime(&self) -> Lifetime {
+        self.lifetime
     }
 
     pub(super) fn handle(self: &Arc<Self>) -> SessionHandle {
@@ -380,7 +418,13 @@ impl Inbox {
                 let lane = Lane::from_dispatch(dispatch, || clock.now());
                 (dispatch, lane)
             }
-            None => (LocalDispatch::Normal, Lane::Normal),
+            None => {
+                let lane = match task.dispatch() {
+                    LocalDispatch::Normal => Lane::Normal,
+                    LocalDispatch::WhenIdle { timeout: _ } => Lane::Idle { deadline: None },
+                };
+                (LocalDispatch::Normal, lane)
+            }
         };
         let action = {
             let mut queue = self.queue.lock();
@@ -419,9 +463,6 @@ impl Inbox {
     /// Moves an already-queued idle task to the normal lane so cancellation
     /// runs without waiting for idle time.
     pub(super) fn promote_to_normal(&self, raw: NonNull<TaskHeader>) {
-        if self.clock.is_none() {
-            return;
-        }
         let call = {
             let mut queue = self.queue.lock();
             let Queue {
@@ -437,10 +478,15 @@ impl Inbox {
                         NotifyCall::None
                     }
                 }
-                Phase::PerTurnClosing(_) | Phase::Draining | Phase::Closed => NotifyCall::None,
-                Phase::WakeArmed(_) | Phase::WakePending(_) | Phase::WakeClosing(_) => {
-                    unreachable!("coalesced sessions do not split idle lanes")
+                // A queued task already has its wake in flight.
+                Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                    messages.promote_idle_to_normal(raw);
+                    NotifyCall::None
                 }
+                Phase::PerTurnClosing(_)
+                | Phase::WakeClosing(_)
+                | Phase::Draining
+                | Phase::Closed => NotifyCall::None,
             }
         };
         call.fire();
@@ -449,8 +495,13 @@ impl Inbox {
     pub(super) fn next(&self, kind: PopKind) -> Next {
         let mut queue = self.queue.lock();
         match &queue.phase {
-            Phase::PerTurnOpen(_) | Phase::WakeArmed(_) | Phase::WakePending(_) => {
-                queue.messages.pop(kind).map_or(Next::Empty, Next::Task)
+            Phase::PerTurnOpen(_) => queue.messages.pop(kind).map_or(Next::Empty, Next::Task),
+            Phase::WakeArmed(_) | Phase::WakePending(_) => {
+                debug_assert_eq!(kind, PopKind::Any);
+                queue
+                    .messages
+                    .pop_low_lane()
+                    .map_or(Next::Empty, Next::Task)
             }
             Phase::PerTurnClosing(_) | Phase::WakeClosing(_) => Next::Closing,
             Phase::Draining | Phase::Closed => Next::Closed,
@@ -620,7 +671,13 @@ impl Inbox {
         }
     }
 
+    /// Requests a turn in which a session that closes without work can find
+    /// out that its last handle is gone.
     fn notify_if_maybe_finished(&self) -> NotifyCall {
+        match self.lifetime {
+            Lifetime::Owner => return NotifyCall::None,
+            Lifetime::Work => {}
+        }
         let mut queue = self.queue.lock();
         let Queue {
             messages,
