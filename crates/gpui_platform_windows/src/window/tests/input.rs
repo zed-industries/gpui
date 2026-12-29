@@ -308,3 +308,45 @@ impl InputHandler for Commit {
         None
     }
 }
+
+#[test]
+fn returning_from_the_title_bar_to_the_last_client_position_reports_a_move() -> anyhow::Result<()> {
+    let (positions, expected) = with_custom_title_bar(|window, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let positions = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let positions = positions.clone();
+            move |event| {
+                if let PlatformInput::MouseMove(event) = event {
+                    positions.borrow_mut().push(event.position);
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let coords = |x: i32, y: i32| LPARAM(((x & 0xffff) | (y << 16)) as isize);
+        let mut title_bar = POINT { x: 200, y: 12 };
+        // SAFETY: The HWND belongs to this UI thread, title_bar is writable and
+        // the messages carry only coordinates.
+        unsafe {
+            ClientToScreen(hwnd, &mut title_bar).ok().unwrap();
+            let content = coords(60, 90);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(content));
+            SendMessageW(
+                hwnd,
+                WM_NCMOUSEMOVE,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(coords(title_bar.x, title_bar.y)),
+            );
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(content));
+            // Windows repeats the last move when the window repaints.
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(content));
+        }
+        let logical = |x, y| crate::util::logical_point(x, y, window.scale_factor());
+        (
+            positions.take(),
+            [logical(60., 90.), logical(200., 12.), logical(60., 90.)],
+        )
+    })?;
+    assert_eq!(positions, expected);
+    Ok(())
+}
