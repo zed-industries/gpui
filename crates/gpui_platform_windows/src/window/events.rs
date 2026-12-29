@@ -36,6 +36,24 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+/// Returns whether a window other than `handle` and its children is on top at the client position
+/// in a mouse message's `lparam`.
+fn is_covered_at(handle: HWND, lparam: LPARAM) -> bool {
+    let mut point = POINT {
+        x: lparam.signed_loword().into(),
+        y: lparam.signed_hiword().into(),
+    };
+    // SAFETY: `point` outlives the write, and the other calls take their arguments by value.
+    // GetAncestor accepts a window that another process destroyed in the meantime.
+    unsafe {
+        if !ClientToScreen(handle, &mut point).as_bool() {
+            return false;
+        }
+        let top = WindowFromPoint(point);
+        !top.is_invalid() && GetAncestor(top, GA_ROOT) != GetAncestor(handle, GA_ROOT)
+    }
+}
+
 pub(super) fn wheel_scroll_delta(
     shift: bool,
     wheel_notches: f32,
@@ -351,6 +369,12 @@ impl WindowsWindowInner {
         }
         self.restore_cursor_after_hide();
         self.state.mouse_position.set(new_position);
+
+        // GPUI asks for this during input dispatch, but WindowFromPoint can send WM_NCHITTEST
+        // and re-enter App, so look before dispatching.
+        self.state
+            .pointer_elsewhere
+            .set(pressed_button == Some(MouseButton::Left) && is_covered_at(handle, lparam));
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -933,6 +957,11 @@ impl WindowsWindowInner {
                     return;
                 }
                 this.state.a11y.update_window_focus(activated);
+                if !activated {
+                    // Without activation, the capture no longer brings mouse moves over other
+                    // windows. The next move that does arrive updates this.
+                    this.state.pointer_elsewhere.set(true);
+                }
                 if this.is_registered()
                     && let Some(mut func) = this.state.callbacks.active_status_change.take()
                 {

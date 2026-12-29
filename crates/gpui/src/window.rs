@@ -2315,6 +2315,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active && window.platform_window.is_pointer_elsewhere() {
+                            window.promote_active_drag_to_platform(cx);
+                        }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
@@ -6696,9 +6699,15 @@ impl Window {
         if mouse_move.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position)
+            && !self.platform_window.is_pointer_elsewhere()
+        {
             return;
         }
+        self.promote_active_drag_to_platform(cx);
+    }
+
+    fn promote_active_drag_to_platform(&mut self, cx: &mut App) {
         if !self.platform_window.can_start_external_drag() {
             return;
         }
@@ -10760,6 +10769,40 @@ mod tests {
                     .external_drag_files(),
                 expected
             );
+        }
+    }
+
+    #[gpui::test]
+    fn file_drag_is_promoted_when_another_window_takes_the_pointer(cx: &mut TestAppContext) {
+        let move_inside = |window: AnyWindowHandle, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(30.), px(30.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        let deactivate = |window: AnyWindowHandle, cx: &mut TestAppContext| {
+            cx.platform()
+                .expect_window(window)
+                .simulate_active_status_change(false);
+        };
+        let path = std::env::temp_dir().join("covered-drag");
+        for event in [&move_inside as &dyn Fn(_, &mut _), &deactivate] {
+            let drag = start_drag(cx, path.clone(), true);
+            let window = cx.platform().expect_window(drag.window);
+            event(drag.window, cx);
+            assert_eq!(window.external_drag_files(), []);
+            window.set_pointer_elsewhere(true);
+            event(drag.window, cx);
+            assert_eq!(window.external_drag_files(), [(path.clone(), true)]);
+            assert!(!cx.update(|cx| cx.has_active_drag()));
         }
     }
 
