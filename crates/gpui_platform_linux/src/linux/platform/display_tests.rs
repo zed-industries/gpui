@@ -95,7 +95,7 @@ struct Solid;
 impl Render for Solid {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         window.request_animation_frame();
-        div().size_full().bg(gpui::rgb(0x3366cc))
+        div().size_full().bg(gpui::white())
     }
 }
 
@@ -113,7 +113,7 @@ async fn check_pixels(cx: &mut AsyncApp) {
             .unwrap()
             .reply()
             .unwrap();
-        if image.data[..3] == [0xcc, 0x66, 0x33] {
+        if image.data[..3] == [0xff; 3] {
             break;
         }
         let (send, next_frame) = oneshot::channel();
