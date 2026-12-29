@@ -2316,3 +2316,20 @@ fn panicking_block_on_unblocks_session_for_subsequent_turns() {
     driver.run();
     assert_eq!((&mut resumed).now_or_never(), Some(123));
 }
+
+#[test]
+fn unstarted_dedicated_sessions_do_not_retain_the_test_scheduler() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    assert_eq!(Arc::strong_count(runtime.scheduler()), 1);
+
+    let dedicated = runtime.driver().background().dedicated().executor();
+    assert_eq!(
+        Arc::strong_count(runtime.scheduler()),
+        1,
+        "unstarted dedicated session must not form an Arc cycle with TestScheduler"
+    );
+
+    let task = dedicated.spawn(async { 42 });
+    runtime.driver().run();
+    assert_eq!(task.now_or_never(), Some(42));
+}

@@ -1714,7 +1714,7 @@ fn destructor_and_awaiter_waker_panics_clean_up_without_leaking() {
     let seed_res = Arc::new(());
     let seed_res_clone = seed_res.clone();
     let (handle, seed) = SessionSeed::new(SessionId::next(), scheduler(), |_| {});
-    let weak_inbox = Arc::downgrade(&seed.inbox);
+    let weak_inbox = Arc::downgrade(&seed.unstarted.inbox);
     let mut seeded_task = handle.spawn(PanicTarget::Awaiter, move |_| {
         let _keep = seed_res_clone;
         async { 1 }
@@ -2504,4 +2504,111 @@ fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
     assert_eq!(session.pending_idle_turns(), 0);
     session.next_turn(TurnKind::Normal).unwrap().run();
     assert_eq!(Arc::strong_count(&held), 1);
+}
+
+#[test]
+fn dropping_the_last_local_executor_outside_a_turn_closes_work_sessions() {
+    use crate::{BackgroundExecutor, DedicatedOptions, Priority, Runnable, TestClock, Timer};
+
+    struct LoopScheduler {
+        clock: Arc<TestClock>,
+        notify: parking_lot::Mutex<Option<flume::Sender<LocalDispatch>>>,
+        seeds: flume::Sender<SessionSeed>,
+    }
+
+    impl Scheduler for LoopScheduler {
+        fn is_main_thread(&self) -> bool {
+            true
+        }
+
+        fn num_cpus(&self) -> usize {
+            1
+        }
+
+        fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
+            unimplemented!()
+        }
+
+        fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
+            unimplemented!()
+        }
+
+        fn timer(&self, _: Duration) -> Timer {
+            unimplemented!()
+        }
+
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.clock.clone()
+        }
+
+        fn start_dedicated_session(self: Arc<Self>, _: DedicatedOptions) -> DedicatedExecutor {
+            let notify = self
+                .notify
+                .lock()
+                .take()
+                .expect("single dedicated session in test");
+            let (executor, seed) = DedicatedExecutor::with_notify(self.clone(), move |dispatch| {
+                notify.send(dispatch).ok();
+            });
+            self.seeds.send(seed).unwrap();
+            executor
+        }
+    }
+
+    let (notify_tx, turns_rx) = flume::unbounded();
+    let (seeds_tx, seeds_rx) = flume::unbounded();
+    let background = BackgroundExecutor::new(Arc::new(LoopScheduler {
+        clock: Arc::new(TestClock::new()),
+        notify: parking_lot::Mutex::new(Some(notify_tx)),
+        seeds: seeds_tx,
+    }));
+    let root = background.spawn_dedicated(|_local| async { 7 });
+    drop(background);
+
+    let session = seeds_rx
+        .try_recv()
+        .expect("dedicated session seeded")
+        .start();
+    let first_executor = session.executor();
+    while turns_rx.try_recv().is_ok() {
+        session.turn();
+    }
+    assert_eq!(root.now_or_never(), Some(7));
+    assert!(!session.is_closed());
+    assert!(!turns_rx.is_disconnected());
+
+    // Holding a second clone or an unrun `Turn` keeps the session open when one executor drops.
+    let second_executor = first_executor.clone();
+    drop(first_executor);
+    assert!(!session.is_closed());
+    assert!(!turns_rx.is_disconnected());
+
+    let follow_up = second_executor.spawn(async { 11 });
+    let held_turn = session.next_turn(TurnKind::Any).unwrap();
+    let third_executor = second_executor.clone();
+    drop(second_executor);
+    assert!(!session.is_closed());
+    held_turn.run();
+    assert_eq!(follow_up.now_or_never(), Some(11));
+    while turns_rx.try_recv().is_ok() {
+        session.turn();
+    }
+    assert!(!session.is_closed());
+    assert!(!turns_rx.is_disconnected());
+
+    // Dropping the final `LocalExecutor` outside `turn()` closes the `Lifetime::Work` session
+    // immediately and drops `notify`, disconnecting `turns_rx`.
+    drop(third_executor);
+    assert!(session.is_closed());
+    assert!(turns_rx.is_disconnected());
+
+    // `Lifetime::Owner` sessions stay open when their last `LocalExecutor` drops.
+    let (owner_tx, owner_rx) = flume::unbounded();
+    let owned_session = LocalSession::new(scheduler(), move |dispatch| {
+        owner_tx.send(dispatch).ok();
+    });
+    let owned_executor = owned_session.executor();
+    drop(owned_executor);
+    assert!(!owned_session.is_closed());
+    assert!(!owner_rx.is_disconnected());
 }

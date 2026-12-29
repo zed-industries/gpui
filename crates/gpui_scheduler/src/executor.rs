@@ -1,7 +1,9 @@
 use crate::{
-    DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
+    Clock, DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
     SystemTime, ThreadPriority, Timer,
-    local_session::{PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask},
+    local_session::{
+        PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask, UnstartedSession,
+    },
 };
 use async_task::Runnable;
 use std::{
@@ -169,6 +171,12 @@ impl LocalExecutor {
     /// Returns a builder for dedicated work, which can name the thread it runs on.
     pub fn dedicated(&self) -> DedicatedBuilder {
         DedicatedBuilder::new(self.scheduler().clone())
+    }
+}
+
+impl Drop for LocalExecutor {
+    fn drop(&mut self) {
+        self.session.drop_executor();
     }
 }
 
@@ -447,7 +455,11 @@ impl DedicatedExecutor {
         scheduler: Arc<dyn Scheduler>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> (Self, SessionSeed) {
-        Self::with_session_id(SessionId::next(), scheduler, notify)
+        let (handle, seed) = SessionSeed::new(SessionId::next(), scheduler, notify);
+        let executor = Self {
+            session: DropGuard::new(handle, SessionHandle::cancel_all),
+        };
+        (executor, seed)
     }
 
     /// Creates a dedicated session that coalesces wake notifications.
@@ -467,16 +479,15 @@ impl DedicatedExecutor {
         (executor, seed)
     }
 
-    pub(crate) fn with_session_id(
-        session_id: SessionId,
-        scheduler: Arc<dyn Scheduler>,
+    pub(crate) fn unstarted(
+        clock: Arc<dyn Clock>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
-    ) -> (Self, SessionSeed) {
-        let (handle, seed) = SessionSeed::new(session_id, scheduler, notify);
+    ) -> (Self, UnstartedSession) {
+        let (handle, unstarted) = UnstartedSession::new(clock, notify);
         let executor = Self {
             session: DropGuard::new(handle, SessionHandle::cancel_all),
         };
-        (executor, seed)
+        (executor, unstarted)
     }
 
     /// Starts a session on its own thread. `spawn_thread` receives the thread's

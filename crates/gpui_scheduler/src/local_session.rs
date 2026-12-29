@@ -16,7 +16,7 @@ pub(crate) use task::{PanicTarget, SessionTask};
 #[cfg(not(target_family = "wasm"))]
 use crate::Instant;
 use crate::{
-    LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
+    Clock, LocalDispatch, LocalExecutor, RunnableMeta, Scheduler, SessionId,
     local_session::{
         inbox::{DroppedTasks, Inbox, Next, QueuedTask, RearmOrWake, RearmWake},
         task::TaskHeader,
@@ -49,6 +49,51 @@ pub struct Coalesced(());
 impl sealed::Sealed for Coalesced {}
 impl NotifyMode for Coalesced {}
 
+#[must_use = "dropping an unstarted session cancels its work"]
+pub(crate) struct UnstartedSession<M: NotifyMode = PerTurn> {
+    inbox: DropGuard<Arc<Inbox>, fn(Arc<Inbox>)>,
+    _mode: PhantomData<fn() -> M>,
+}
+
+impl UnstartedSession<PerTurn> {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
+    ) -> (SessionHandle, Self) {
+        Self::from_inbox(Inbox::new(clock, notify))
+    }
+}
+
+impl UnstartedSession<Coalesced> {
+    fn with_wake(
+        clock: Arc<dyn Clock>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (SessionHandle, Self) {
+        Self::from_inbox(Inbox::with_wake(clock, wake))
+    }
+}
+
+impl<M: NotifyMode> UnstartedSession<M> {
+    fn from_inbox(inbox: Arc<Inbox>) -> (SessionHandle, Self) {
+        let handle = inbox.handle();
+        let unstarted = Self {
+            inbox: DropGuard::new(inbox, |inbox| inbox.close(|| DroppedTasks::None)),
+            _mode: PhantomData,
+        };
+        (handle, unstarted)
+    }
+
+    pub(crate) fn start(
+        self,
+        session_id: SessionId,
+        scheduler: Arc<dyn Scheduler>,
+        host: Box<dyn SessionHost>,
+    ) -> LocalSession<M> {
+        let inbox = DropGuard::dismiss(self.inbox);
+        LocalSession::from_inbox(session_id, scheduler, host, Lifetime::Work, inbox)
+    }
+}
+
 /// A dedicated session that hasn't reached its thread yet, created alongside a
 /// [`DedicatedExecutor`](crate::DedicatedExecutor) by
 /// [`DedicatedExecutor::with_notify`](crate::DedicatedExecutor::with_notify) or
@@ -60,8 +105,7 @@ impl NotifyMode for Coalesced {}
 pub struct SessionSeed<M: NotifyMode = PerTurn> {
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
-    inbox: DropGuard<Arc<Inbox>, fn(Arc<Inbox>)>,
-    _mode: PhantomData<fn() -> M>,
+    unstarted: UnstartedSession<M>,
 }
 
 impl SessionSeed<PerTurn> {
@@ -70,7 +114,15 @@ impl SessionSeed<PerTurn> {
         scheduler: Arc<dyn Scheduler>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> (SessionHandle, Self) {
-        Self::from_inbox(session_id, Inbox::new(scheduler.clock(), notify), scheduler)
+        let (handle, unstarted) = UnstartedSession::new(scheduler.clock(), notify);
+        (
+            handle,
+            Self {
+                session_id,
+                scheduler,
+                unstarted,
+            },
+        )
     }
 }
 
@@ -80,30 +132,19 @@ impl SessionSeed<Coalesced> {
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> (SessionHandle, Self) {
-        Self::from_inbox(
-            session_id,
-            Inbox::with_wake(scheduler.clock(), wake),
-            scheduler,
+        let (handle, unstarted) = UnstartedSession::with_wake(scheduler.clock(), wake);
+        (
+            handle,
+            Self {
+                session_id,
+                scheduler,
+                unstarted,
+            },
         )
     }
 }
 
 impl<M: NotifyMode> SessionSeed<M> {
-    fn from_inbox(
-        session_id: SessionId,
-        inbox: Arc<Inbox>,
-        scheduler: Arc<dyn Scheduler>,
-    ) -> (SessionHandle, Self) {
-        let handle = inbox.handle();
-        let seed = Self {
-            session_id,
-            scheduler,
-            inbox: DropGuard::new(inbox, |inbox| inbox.close(|| DroppedTasks::None)),
-            _mode: PhantomData,
-        };
-        (handle, seed)
-    }
-
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
@@ -114,12 +155,8 @@ impl<M: NotifyMode> SessionSeed<M> {
     /// The session closes at the end of the turn that leaves it without tasks,
     /// executors and other ways to submit work.
     pub fn start(self) -> LocalSession<M> {
-        self.start_with_host(Box::new(ThreadHost))
-    }
-
-    pub(crate) fn start_with_host(self, host: Box<dyn SessionHost>) -> LocalSession<M> {
-        let inbox = DropGuard::dismiss(self.inbox);
-        LocalSession::from_inbox(self.session_id, self.scheduler, host, Lifetime::Work, inbox)
+        self.unstarted
+            .start(self.session_id, self.scheduler, Box::new(ThreadHost))
     }
 }
 
@@ -615,6 +652,21 @@ impl SessionState {
             Lifetime::Owner => {}
             Lifetime::Work => {
                 if self.is_out_of_work() {
+                    self.close();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drop_executor(self: &Rc<Self>) {
+        match self.lifetime {
+            Lifetime::Owner => {}
+            Lifetime::Work => {
+                if !self.is_closed()
+                    && Rc::strong_count(self) == 2
+                    && self.tasks.get().is_empty()
+                    && self.inbox.is_unused()
+                {
                     self.close();
                 }
             }

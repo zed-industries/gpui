@@ -1,8 +1,7 @@
 use crate::{
     BackgroundExecutor, Clock, DedicatedExecutor, DedicatedOptions, Instant, LocalDispatch,
-    LocalExecutor, LocalSession, Priority, RunnableMeta, Scheduler, SessionId, SessionSeed,
-    TestClock, Timer,
-    local_session::{Lifetime, SessionHost},
+    LocalExecutor, LocalSession, Priority, RunnableMeta, Scheduler, SessionId, TestClock, Timer,
+    local_session::{Lifetime, SessionHost, UnstartedSession},
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
@@ -671,7 +670,8 @@ impl TestDriver {
         let seed = self.state.lock().unstarted_sessions.remove(&session_id);
         match seed {
             Some(seed) => {
-                let session = Rc::new(seed.start_with_host(self.session_host()));
+                let session =
+                    Rc::new(seed.start(session_id, self.0.scheduler.clone(), self.session_host()));
                 self.add_session(session_id, session.clone());
                 Some(session)
             }
@@ -1011,7 +1011,7 @@ impl Scheduler for TestScheduler {
     fn start_dedicated_session(self: Arc<Self>, _options: DedicatedOptions) -> DedicatedExecutor {
         let session_id = SessionId::next();
         let notify = self.turn_requests(session_id);
-        let (executor, seed) = DedicatedExecutor::with_session_id(session_id, self.clone(), notify);
+        let (executor, seed) = DedicatedExecutor::unstarted(self.clock(), notify);
         let rejected = {
             let mut state = self.state.lock();
             match state.phase {
@@ -1126,7 +1126,7 @@ struct SchedulerState {
     /// between runs, so this needs a map whose iteration order ignores them.
     parked: IndexMap<usize, WeakWaker>,
     /// Dedicated sessions, started from any thread, that haven't had a turn yet.
-    unstarted_sessions: BTreeMap<SessionId, SessionSeed>,
+    unstarted_sessions: BTreeMap<SessionId, UnstartedSession>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,
