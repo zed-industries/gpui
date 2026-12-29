@@ -1,9 +1,9 @@
+#[cfg(any(test, feature = "test-support"))]
+use crate::{Clock, local_session::UnstartedSession};
 use crate::{
-    Clock, DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
+    DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
     SystemTime, ThreadPriority, Timer,
-    local_session::{
-        PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask, UnstartedSession,
-    },
+    local_session::{PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask},
 };
 use async_task::Runnable;
 use std::{
@@ -479,6 +479,7 @@ impl DedicatedExecutor {
         (executor, seed)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn unstarted(
         clock: Arc<dyn Clock>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
