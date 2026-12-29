@@ -12,8 +12,8 @@ cfg_select! {
                 CFRunLoopObserverCreate, CFRunLoopObserverInvalidate, CFRunLoopObserverRef,
                 CFRunLoopRunInMode, CFRunLoopSourceContext, CFRunLoopSourceCreate,
                 CFRunLoopSourceInvalidate, CFRunLoopSourceSignal, CFRunLoopStop, CFRunLoopWakeUp,
-                kCFRunLoopBeforeSources, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
-                kCFRunLoopRunHandledSource,
+                kCFRunLoopBeforeSources, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes,
+                kCFRunLoopDefaultMode, kCFRunLoopRunHandledSource, kCFRunLoopRunStopped,
             },
         };
         use futures::channel::oneshot;
@@ -28,74 +28,45 @@ cfg_select! {
             sync::{
                 Arc, Barrier,
                 atomic::{AtomicBool, AtomicUsize, Ordering},
+                mpsc,
             },
             task::{Poll, Waker},
             time::Duration,
         };
 
-        struct TestCase {
-            name: &'static str,
-            run: fn(),
-        }
-
         fn main() {
-            assert!(
-                NSThread::isMainThread_class(),
-                "foreground_session integration tests must run on the process main thread"
-            );
+            use libtest_mimic::{Arguments, Trial};
 
-            let cases = [
-                TestCase {
-                    name: "slice_budget_yields_to_other_run_loop_sources",
-                    run: slice_budget_yields_to_other_run_loop_sources,
-                },
-                TestCase {
-                    name: "coalesced_burst_drains_multi_hop_chains_in_one_sources_pass",
-                    run: coalesced_burst_drains_multi_hop_chains_in_one_sources_pass,
-                },
-                TestCase {
-                    name: "common_modes_added_after_session_creation_drive_foreground_tasks",
-                    run: common_modes_added_after_session_creation_drive_foreground_tasks,
-                },
-                TestCase {
-                    name: "nested_run_loop_inside_task_services_queued_and_off_thread_tasks",
-                    run: nested_run_loop_inside_task_services_queued_and_off_thread_tasks,
-                },
-                TestCase {
-                    name: "slice_drains_autoreleased_objective_c_objects_without_nsapp",
-                    run: slice_drains_autoreleased_objective_c_objects_without_nsapp,
-                },
-                TestCase {
-                    name: "dropping_session_cancels_tasks_and_detaches_source_immediately",
-                    run: dropping_session_cancels_tasks_and_detaches_source_immediately,
-                },
+            let mut args = Arguments::from_args();
+            // The session belongs to the main thread, where a single test thread runs its tests.
+            args.test_threads = Some(1);
+            let cases: [(&str, fn()); 7] = [
+                ("slice_budget_yields_to_other_run_loop_sources", slice_budget_yields_to_other_run_loop_sources),
+                ("coalesced_burst_drains_multi_hop_chains_in_one_sources_pass", coalesced_burst_drains_multi_hop_chains_in_one_sources_pass),
+                ("common_modes_added_after_session_creation_drive_foreground_tasks", common_modes_added_after_session_creation_drive_foreground_tasks),
+                ("nested_run_loop_inside_task_services_queued_and_off_thread_tasks", nested_run_loop_inside_task_services_queued_and_off_thread_tasks),
+                ("off_thread_spawn_wakes_a_sleeping_run_loop", off_thread_spawn_wakes_a_sleeping_run_loop),
+                ("slice_drains_autoreleased_objective_c_objects_without_nsapp", slice_drains_autoreleased_objective_c_objects_without_nsapp),
+                ("dropping_session_cancels_tasks_and_detaches_source_immediately", dropping_session_cancels_tasks_and_detaches_source_immediately),
             ];
-
-            let args: Vec<String> = std::env::args().skip(1).collect();
-            if args.iter().any(|arg| arg == "--list") {
-                for case in &cases {
-                    println!("{}: test", case.name);
-                }
-                return;
-            }
-            let filter = args.iter().find(|arg| !arg.starts_with('-'));
-            let selected: Vec<&TestCase> = cases
-                .iter()
-                .filter(|case| filter.is_none_or(|f| case.name.contains(f.as_str())))
+            let trials = cases
+                .into_iter()
+                .map(|(name, run)| {
+                    Trial::test(name, move || {
+                        assert!(
+                            NSThread::isMainThread_class(),
+                            "foreground_session tests must run on the process main thread"
+                        );
+                        run();
+                        Ok(())
+                    })
+                })
                 .collect();
-
-            println!("\nrunning {} tests", selected.len());
-            for case in &selected {
-                print!("test {} ... ", case.name);
-                (case.run)();
-                println!("ok");
-            }
-            println!(
-                "\ntest result: ok. {} passed; 0 failed; 0 ignored; 0 measured; {} filtered out\n",
-                selected.len(),
-                cases.len() - selected.len(),
-            );
+            libtest_mimic::run(&args, trials).exit();
         }
+
+        /// How long a run loop waits for a task to stop it before the test fails.
+        const RUN_LOOP_FAILURE_BOUND_SECONDS: f64 = 30.0;
 
         /// Foreground task bursts that exceed the slice budget must yield back to
         /// `CFRunLoop` so peer version-0 sources (like input events and `CADisplayLink`)
@@ -135,6 +106,7 @@ cfg_select! {
                 CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
                 (run_loop, source)
             };
+            // SAFETY: `peer_source` came from `CFRunLoopSourceCreate` above and is released only here.
             let _cleanup_peer = gpui_util::defer(|| unsafe {
                 CFRunLoopSourceInvalidate(peer_source);
                 CFRelease(peer_source.cast());
@@ -161,11 +133,14 @@ cfg_select! {
                         ran_count.set(current);
                         if index == 0 {
                             // Signal the peer source during the first task of an already-queued burst.
+                            // SAFETY: The addresses are the peer source, which `_cleanup_peer` releases only after the
+                            // run loop below has returned, and the main run loop, which lives as long as the process.
                             unsafe {
                                 CFRunLoopSourceSignal(peer_source_addr as *mut _);
                                 CFRunLoopWakeUp(run_loop_addr as *mut _);
                             }
                         }
+                        // SAFETY: `peer_ctx_addr` points to `peer_ctx`, which outlives the run loop calls that poll this task.
                         let peer_has_run = unsafe {
                             (&*(peer_ctx_addr as *const PeerCtx))
                                 .peer_ran
@@ -180,6 +155,8 @@ cfg_select! {
                             );
                         }
                         if current == total_tasks {
+                            // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                            // stopped from any thread.
                             unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                         }
                     })
@@ -246,6 +223,7 @@ cfg_select! {
                 CFRunLoopAddObserver(run_loop, observer, kCFRunLoopCommonModes);
                 (run_loop, observer)
             };
+            // SAFETY: `observer` came from `CFRunLoopObserverCreate` above and is released only here.
             let _cleanup_observer = gpui_util::defer(|| unsafe {
                 CFRunLoopObserverInvalidate(observer);
                 CFRelease(observer.cast());
@@ -289,12 +267,15 @@ cfg_select! {
                         assert_eq!(rx.await.unwrap(), 16);
                         assert_eq!(completed.get(), 32);
                         done.set(true);
+                        // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                        // stopped from any thread.
                         unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                     }
                 })
                 .detach();
 
             // `returnAfterSourceHandled = true` runs at most one sources0 pass!
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             let status = unsafe {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 5.0, true as Boolean)
             };
@@ -331,6 +312,7 @@ cfg_select! {
                 })
                 .detach();
 
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             unsafe {
                 CFRunLoopRunInMode(custom_mode.as_concrete_TypeRef(), 5.0, true as Boolean);
             }
@@ -348,19 +330,21 @@ cfg_select! {
                     send_executor
                         .spawn(async move {
                             ran_remote.store(true, Ordering::SeqCst);
+                            // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                            // stopped from any thread.
                             unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                         })
                         .detach();
                 })
             };
             ready.wait();
-            for _ in 0..20 {
-                if ran_remote.load(Ordering::SeqCst) {
-                    break;
-                }
-                unsafe {
-                    CFRunLoopRunInMode(custom_mode.as_concrete_TypeRef(), 0.1, false as Boolean);
-                }
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
+            unsafe {
+                CFRunLoopRunInMode(
+                    custom_mode.as_concrete_TypeRef(),
+                    RUN_LOOP_FAILURE_BOUND_SECONDS,
+                    false as Boolean,
+                );
             }
             worker.join().unwrap();
             assert!(
@@ -376,6 +360,7 @@ cfg_select! {
         fn nested_run_loop_inside_task_services_queued_and_off_thread_tasks() {
             let session = AppleForegroundSession::new();
             let nested_mode = CFString::new("dev.zed.gpui.test.nested_modal_mode");
+            // SAFETY: Called on the main thread. The run loop copies the name of `nested_mode`.
             let run_loop = unsafe {
                 let run_loop = CFRunLoopGetMain();
                 CFRunLoopAddCommonMode(run_loop, nested_mode.as_concrete_TypeRef());
@@ -397,6 +382,8 @@ cfg_select! {
                     send_executor
                         .spawn(async move {
                             off_thread_ran.store(true, Ordering::SeqCst);
+                            // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                            // stopped from any thread.
                             unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                         })
                         .detach();
@@ -414,17 +401,14 @@ cfg_select! {
                     async move {
                         events.borrow_mut().push("task1:enter_nested");
                         entered_nested.wait();
-                        for _ in 0..20 {
-                            if queued_behind_ran.get() && off_thread_ran.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            unsafe {
-                                CFRunLoopRunInMode(
-                                    nested_mode.as_concrete_TypeRef(),
-                                    0.1,
-                                    false as Boolean,
-                                );
-                            }
+                        // The off-thread task is queued behind task 2 and stops this loop.
+                        // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
+                        unsafe {
+                            CFRunLoopRunInMode(
+                                nested_mode.as_concrete_TypeRef(),
+                                RUN_LOOP_FAILURE_BOUND_SECONDS,
+                                false as Boolean,
+                            );
                         }
                         assert!(
                             queued_behind_ran.get() && off_thread_ran.load(Ordering::SeqCst),
@@ -434,6 +418,8 @@ cfg_select! {
                         );
                         events.borrow_mut().push("task1:exit_nested");
                         outer_done.set(true);
+                        // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                        // stopped from any thread.
                         unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                     }
                 })
@@ -451,13 +437,13 @@ cfg_select! {
                 })
                 .detach();
 
-            for _ in 0..20 {
-                if outer_done.get() {
-                    break;
-                }
-                unsafe {
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false as Boolean);
-                }
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
+            unsafe {
+                CFRunLoopRunInMode(
+                    kCFRunLoopDefaultMode,
+                    RUN_LOOP_FAILURE_BOUND_SECONDS,
+                    false as Boolean,
+                );
             }
             worker.join().unwrap();
             assert!(outer_done.get(), "outer task never completed");
@@ -475,19 +461,100 @@ cfg_select! {
                     let after_nested = after_nested.clone();
                     async move {
                         after_nested.set(true);
+                        // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                        // stopped from any thread.
                         unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
                     }
                 })
                 .detach();
-            for _ in 0..20 {
-                if after_nested.get() {
-                    break;
-                }
-                unsafe {
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false as Boolean);
-                }
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
+            unsafe {
+                CFRunLoopRunInMode(
+                    kCFRunLoopDefaultMode,
+                    RUN_LOOP_FAILURE_BOUND_SECONDS,
+                    false as Boolean,
+                );
             }
             assert!(after_nested.get(), "post-nested task never ran");
+        }
+
+        /// A task spawned from another thread while the main run loop sleeps must wake
+        /// it. Signalling the source isn't enough: a sleeping run loop only looks at
+        /// its sources again once something wakes it.
+        fn off_thread_spawn_wakes_a_sleeping_run_loop() {
+            extern "C" fn release_worker(
+                _observer: CFRunLoopObserverRef,
+                _activity: CFRunLoopActivity,
+                info: *mut c_void,
+            ) {
+                // SAFETY: `info` points to `about_to_sleep` for the observer's lifetime.
+                let about_to_sleep = unsafe { &*(info as *const mpsc::Sender<()>) };
+                about_to_sleep.send(()).ok();
+            }
+
+            let session = AppleForegroundSession::new();
+            let (about_to_sleep, asleep) = mpsc::channel::<()>();
+            let mut observer_context = CFRunLoopObserverContext {
+                version: 0,
+                info: (&raw const about_to_sleep).cast_mut().cast::<c_void>(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+            };
+            // SAFETY: Registers a stack-scoped observer invalidated before return.
+            let (run_loop, observer) = unsafe {
+                let run_loop = CFRunLoopGetMain();
+                let observer = CFRunLoopObserverCreate(
+                    kCFAllocatorDefault,
+                    kCFRunLoopBeforeWaiting,
+                    true as Boolean,
+                    0,
+                    release_worker,
+                    &mut observer_context,
+                );
+                assert!(!observer.is_null());
+                CFRunLoopAddObserver(run_loop, observer, kCFRunLoopCommonModes);
+                (run_loop, observer)
+            };
+            // SAFETY: `observer` came from `CFRunLoopObserverCreate` above and is released only here.
+            let _cleanup_observer = gpui_util::defer(|| unsafe {
+                CFRunLoopObserverInvalidate(observer);
+                CFRelease(observer.cast());
+            });
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let send_executor = session.executor().to_send();
+            let run_loop_addr = run_loop as usize;
+            let worker = {
+                let ran = ran.clone();
+                std::thread::spawn(move || {
+                    // The run loop has nothing left to do and is going to sleep.
+                    asleep.recv().unwrap();
+                    send_executor
+                        .spawn(async move {
+                            ran.store(true, Ordering::SeqCst);
+                            // SAFETY: `run_loop_addr` is the main run loop, which lives as long as the process and can be
+                            // stopped from any thread.
+                            unsafe { CFRunLoopStop(run_loop_addr as *mut _) };
+                        })
+                        .detach();
+                })
+            };
+
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
+            let status = unsafe {
+                CFRunLoopRunInMode(
+                    kCFRunLoopDefaultMode,
+                    RUN_LOOP_FAILURE_BOUND_SECONDS,
+                    false as Boolean,
+                )
+            };
+            worker.join().unwrap();
+            assert_eq!(
+                status, kCFRunLoopRunStopped,
+                "the run loop slept through the off-thread spawn"
+            );
+            assert!(ran.load(Ordering::SeqCst));
         }
 
         /// Each turn drained inside a coalesced slice must pop its own autorelease pool
@@ -531,6 +598,7 @@ cfg_select! {
                 })
                 .detach();
 
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             let status = unsafe {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true as Boolean)
             };
@@ -580,6 +648,7 @@ cfg_select! {
                 })
                 .detach();
 
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             unsafe {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 5.0, true as Boolean);
             }
@@ -614,6 +683,7 @@ cfg_select! {
             .join()
             .unwrap();
 
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             let status = unsafe {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true as Boolean)
             };
@@ -654,6 +724,7 @@ cfg_select! {
                 })
                 .detach();
 
+            // SAFETY: Runs the main thread's run loop in a mode whose name outlives the call.
             let status = unsafe {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true as Boolean)
             };

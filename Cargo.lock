@@ -2317,6 +2317,7 @@ dependencies = [
  "gpui",
  "gpui_util",
  "libc",
+ "libtest-mimic",
  "log",
  "mach2",
  "objc2 0.6.5",
