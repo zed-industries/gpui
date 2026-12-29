@@ -305,13 +305,13 @@ mod tests {
     #[test]
     fn test_arena_grow() {
         let mut arena = Arena::new(8);
-        arena.alloc(|| 1u64);
-        arena.alloc(|| 2u64);
+        arena.alloc(|| [1u8; 8]);
+        arena.alloc(|| [2u8; 8]);
 
         assert_eq!(arena.capacity(), 16);
 
-        arena.alloc(|| 3u32);
-        arena.alloc(|| 4u32);
+        arena.alloc(|| [3u8; 4]);
+        arena.alloc(|| [4u8; 4]);
 
         assert_eq!(arena.capacity(), 24);
     }
