@@ -34,7 +34,7 @@ jobs:
       matrix:
         include:
           - backend: x11
-            packages: xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
+            packages: libegl1 xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
           - backend: wayland
             packages: sway wtype wl-clipboard
     env:
