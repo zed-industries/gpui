@@ -7,7 +7,11 @@ pub mod keychain;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]
+mod char_interactions;
+#[cfg(feature = "font-kit")]
 mod open_type;
+#[cfg(feature = "font-kit")]
+mod shaped_pieces;
 #[cfg(feature = "font-kit")]
 mod text_system;
 

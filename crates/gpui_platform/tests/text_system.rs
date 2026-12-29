@@ -13,6 +13,7 @@ use gpui::{
 };
 use std::{
     borrow::Cow,
+    collections::HashMap,
     mem,
     sync::{Arc, Mutex},
 };
@@ -978,6 +979,50 @@ fn ligatures_break_between_font_runs_falling_back_to_one_font() -> Result<()> {
         [&greater_than[..], &greater_than[..]].concat(),
         "runs of different fonts both falling back to Lilex"
     );
+    Ok(())
+}
+
+/// A text system may reuse shaped text between lines, but that must never change a layout.
+#[test]
+fn lines_lay_out_the_same_whatever_came_before_them() -> Result<()> {
+    // These share words and symbols, often with different letters around them.
+    const LINES: &[&str] = &[
+        "The profile of an office offers five final waffles.",
+        "if x >= 0x1F && x != 10 => offers(x) -> y <= five;",
+        "To: V. Ty, “fjord” tours – Vera’s 12⁄34 of 1/2 – cost $25!",
+        ">= => -> <= != && || .. ... :: www === ==> 0xF 10x",
+        "waffles, office; five. final! T. To Ty V, VA AV yo. of f i fi",
+        "x of y: 1/2 12⁄34 – “five” – Vera’s final -> 10 0x1F",
+    ];
+    let layouts = |lines: &mut dyn Iterator<Item = &&'static str>| -> Result<_> {
+        let text_system = gpui_platform::current_text_system();
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+        let lilex = text_system.font_id(&font("Lilex"))?;
+        let ibm_plex = text_system.font_id(&font("IBM Plex Sans"))?;
+        let mut layouts = HashMap::new();
+        for &line in lines {
+            for (fonts, first_len) in [
+                ([lilex, ibm_plex], line.len()),
+                ([ibm_plex, lilex], line.len()),
+                ([ibm_plex, lilex], 3),
+            ] {
+                let runs = [(fonts[0], first_len), (fonts[1], line.len() - first_len)]
+                    .map(|(font_id, len)| FontRun { font_id, len });
+                let layout = format!("{:#?}", text_system.layout_line(line, px(15.4), &runs));
+                let previous = layouts.insert((line, runs[0].font_id, first_len), layout.clone());
+                assert!(
+                    previous.is_none_or(|previous| previous == layout),
+                    "{line:?}"
+                );
+            }
+        }
+        Ok(layouts)
+    };
+    let forward = layouts(&mut LINES.iter().chain(LINES))?;
+    let backward = layouts(&mut LINES.iter().chain(LINES).rev())?;
+    for (line, layout) in forward {
+        assert_eq!(layout, backward[&line], "{line:?}");
+    }
     Ok(())
 }
 

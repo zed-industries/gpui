@@ -20,7 +20,7 @@ doctest = false
 
 [features]
 default = []
-font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
+font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry", "dep:skrifa"]
 
 [dependencies]
 gpui.workspace = true
@@ -48,6 +48,7 @@ objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "objc2-core
 objc2-security.workspace = true
 parking_lot.workspace = true
 pathfinder_geometry = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
 
