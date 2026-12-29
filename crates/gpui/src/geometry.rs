@@ -1435,10 +1435,7 @@ where
 {
     /// Checks if the given point is within the bounds.
     ///
-    /// This method determines whether a point lies inside the rectangle defined by the bounds,
-    /// including the edges. The point is considered inside if its x-coordinate is greater than
-    /// or equal to the left edge and less than or equal to the right edge, and its y-coordinate
-    /// is greater than or equal to the top edge and less than or equal to the bottom edge of the bounds.
+    /// The left and top edges are included. The right and bottom edges are excluded.
     ///
     /// # Arguments
     ///
@@ -1471,9 +1468,7 @@ where
 
     /// Checks if this bounds is completely contained within another bounds.
     ///
-    /// This method determines whether the current bounds is entirely enclosed by the given bounds.
-    /// A bounds is considered to be contained within another if its origin (top-left corner) and
-    /// its bottom-right corner are both contained within the other bounds.
+    /// The rectangles may share any edge, so every rectangle contains itself.
     ///
     /// # Arguments
     ///
@@ -1504,7 +1499,10 @@ where
     /// assert!(!overlapping_bounds.is_contained_within(&outer_bounds));
     /// ```
     pub fn is_contained_within(&self, other: &Self) -> bool {
-        other.contains(&self.origin) && other.contains(&self.bottom_right())
+        self.left() >= other.left()
+            && self.top() >= other.top()
+            && self.right() <= other.right()
+            && self.bottom() <= other.bottom()
     }
 
     /// Applies a function to the origin and size of the bounds, producing a new `Bounds<U>`.
