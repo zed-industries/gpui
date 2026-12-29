@@ -194,6 +194,14 @@ impl TestWindow {
         }
     }
 
+    /// Reports that the pointer entered at `position`, without the mouse move
+    /// that usually follows.
+    #[cfg(test)]
+    pub(crate) fn simulate_mouse_enter(&self, position: Point<Pixels>) {
+        self.0.lock().mouse_position = position;
+        self.set_hovered(true);
+    }
+
     /// Updates the window's hover state from mouse moves and exits, then delivers the event.
     pub(crate) fn simulate_input(&self, event: PlatformInput) -> bool {
         match &event {
