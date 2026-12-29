@@ -10,3 +10,6 @@ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST +
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
 pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 pub(crate) const WM_GPUI_START_WINDOW_DRAG: u32 = WM_GPUI_SHOW_WINDOW_MENU + 1;
+/// Sent by a native view to ask whether a mouse event at the screen position
+/// in `lparam` is its own. `wparam` is the view's window handle.
+pub(crate) const WM_GPUI_HIT_TEST_NATIVE_VIEW: u32 = WM_GPUI_START_WINDOW_DRAG + 1;

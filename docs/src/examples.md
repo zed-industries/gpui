@@ -84,6 +84,8 @@ cargo run --example uniform_list
 - `native_view`: embed a native web view in a macOS window.
 - `native_view_appkit_field`: move keyboard input between GPUI and native macOS
   controls.
+- `native_view_win32_edit`: embed a Win32 control in a Windows window, with
+  GPUI content drawn over it.
 - `ownership_post`: trace how entities share state.
 
 ## Try examples in a browser {#browser-gallery}

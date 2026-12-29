@@ -163,6 +163,8 @@ best starting point for new applications:
   exercises focus, keyboard and mouse routing between it and GPUI content.
 - `native_view_appkit_field` checks that an AppKit text field outside GPUI
   keeps keyboard input next to a native view on macOS.
+- `native_view_win32_edit` composites a Win32 edit control into a GPUI window
+  on Windows, with a GPUI card drawn over it that takes the mouse.
 - `ownership_post` supports the ownership and data-flow documentation.
 - `paths_bench` is a path rendering benchmark.
 - `tree` renders a deep tree of nested elements.
