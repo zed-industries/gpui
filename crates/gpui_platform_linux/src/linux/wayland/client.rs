@@ -894,10 +894,14 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.keyboard_focused_window = Some(window);
+        if let Some(window) = state.keyboard_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                // The Leave for this window is lost if the seat's capabilities changed and its
+                // keyboard was replaced. The repeat would then reach the next focused window.
+                state.repeat.current_id += 1;
+            } else {
+                state.keyboard_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
