@@ -714,7 +714,15 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Queueing on the foreground executor orders `quit` behind foreground tasks spawned
+        // earlier, matching macOS and Windows.
+        let (executor, signal) =
+            self.with_common(|common| (common.foreground_executor.clone(), common.signal.clone()));
+        executor
+            .spawn(async move {
+                signal.stop();
+            })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
