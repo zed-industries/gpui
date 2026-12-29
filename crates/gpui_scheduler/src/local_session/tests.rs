@@ -1,3 +1,5 @@
+mod model;
+
 use super::*;
 use crate::{Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler};
 use futures::{FutureExt, channel::oneshot};

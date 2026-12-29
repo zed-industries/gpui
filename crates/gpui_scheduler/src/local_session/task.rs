@@ -315,14 +315,15 @@ impl TaskRef {
     }
 
     #[inline]
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub(super) fn needs_normal_teardown(&self) -> bool {
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
-        unsafe { self.0.as_ref() }.state.load(Acquire) & CANCELLED != 0
+        let state = unsafe { self.0.as_ref() }.state.load(Acquire);
+        state & CANCELLED != 0 && state & (CLOSING_STAGE | FUTURE_GONE) == 0
     }
 
     #[inline]
     pub(super) fn dispatch(&self) -> LocalDispatch {
-        if self.is_cancelled() {
+        if self.needs_normal_teardown() {
             return LocalDispatch::Normal;
         }
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.

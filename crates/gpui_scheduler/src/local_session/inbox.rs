@@ -424,7 +424,7 @@ impl Inbox {
     /// Returns a task whose turn didn't run, ahead of the work queued after
     /// it, and requests another turn. Drops it if the session is closed.
     pub(super) fn put_back(&self, mut queued: QueuedTask) {
-        if queued.task.is_cancelled() {
+        if queued.task.needs_normal_teardown() {
             queued.lane = Lane::Normal;
         }
         let dispatch = queued.lane.dispatch(|| self.clock.now());

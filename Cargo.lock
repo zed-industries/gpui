@@ -2579,6 +2579,7 @@ dependencies = [
  "gpui_bench_metrics",
  "indexmap",
  "parking_lot 0.13.0",
+ "proptest",
  "rand 0.9.5",
  "spin 0.10.1",
  "static_assertions",
