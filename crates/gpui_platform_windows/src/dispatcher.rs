@@ -1,7 +1,10 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     thread::{ThreadId, current},
     time::{Duration, Instant},
 };
@@ -31,6 +34,7 @@ use gpui::{
 pub(crate) struct ForegroundQueue {
     session: ForegroundSession<Coalesced>,
     executor: ForegroundExecutor,
+    dispatcher: Arc<WindowsDispatcher>,
 }
 
 impl ForegroundQueue {
@@ -39,12 +43,31 @@ impl ForegroundQueue {
             main_thread_id: current().id(),
             platform_window_handle: hwnd.into(),
             validation_number,
+            wake_lost: AtomicBool::new(false),
         });
-        let session = ForegroundSession::with_wake(dispatcher.clone(), move || {
-            dispatcher.post_wake().log_err();
+        let session = ForegroundSession::with_wake(dispatcher.clone(), {
+            let dispatcher = dispatcher.clone();
+            move || dispatcher.wake()
         });
         let executor = session.executor();
-        Self { session, executor }
+        Self {
+            session,
+            executor,
+            dispatcher,
+        }
+    }
+
+    /// Handles a wake that couldn't be posted, if there is one. The session
+    /// stays pending after its wake, so nothing else would give it a turn.
+    pub(crate) fn recover_lost_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+        if self.dispatcher.wake_lost.swap(false, SeqCst) {
+            self.handle_wake(budget, pump_events);
+        }
+    }
+
+    /// Cancels every foreground task and drops its future.
+    pub(crate) fn close(&self) {
+        self.session.close();
     }
 
     pub(crate) fn executor(&self) -> &ForegroundExecutor {
@@ -101,9 +124,23 @@ struct WindowsDispatcher {
     main_thread_id: ThreadId,
     platform_window_handle: SafeHwnd,
     validation_number: usize,
+    /// Set when a wake couldn't be posted, for the UI thread to find before
+    /// it next waits for a message.
+    wake_lost: AtomicBool,
 }
 
 impl WindowsDispatcher {
+    fn wake(&self) {
+        if self.post_wake().is_ok() {
+            return;
+        }
+        // The UI thread's message queue is most likely full. Post again after
+        // setting the flag: if the queue is still full then, the UI thread has
+        // messages left to take and sees the flag before it waits.
+        self.wake_lost.store(true, SeqCst);
+        self.post_wake().log_err();
+    }
+
     fn post_wake(&self) -> windows::core::Result<()> {
         // SAFETY: The wake carries only scalar values, with no borrowed payload.
         unsafe {

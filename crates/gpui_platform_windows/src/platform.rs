@@ -1344,6 +1344,8 @@ impl WindowsPlatformInner {
     }
 
     fn dispatch_next_message(&self) -> bool {
+        self.foreground
+            .recover_lost_wake(Duration::from_millis(10), || self.pump_paint_and_input());
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -1585,6 +1587,10 @@ impl Drop for WindowsPlatform {
         self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
+        // The session owns every unfinished foreground future, and one that holds
+        // the platform would keep it and the session alive. Drop them while COM is
+        // still initialized and the platform window can still receive messages.
+        self.inner.foreground.close();
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.
@@ -2016,6 +2022,60 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_task_runs_after_its_wake_could_not_be_posted() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage, WM_NULL},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        // Windows caps a thread's queue at 10,000 posted messages by default.
+        let filled = (0..1_000_000).any(|_| {
+            // SAFETY: The message targets this thread's live platform window and carries no payload.
+            unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }.is_err()
+        });
+        anyhow::ensure!(filled, "the message queue never filled up");
+
+        let completed = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+
+        // SAFETY: Ends this thread's message loop below once its queue is empty.
+        unsafe { PostQuitMessage(0) };
+        while platform.inner.dispatch_next_message() {}
+        assert!(completed.get());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_drops_pending_foreground_tasks_that_hold_it() -> anyhow::Result<()> {
+        use std::rc::Rc;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let held = Rc::new(());
+        platform
+            .foreground_executor
+            .spawn({
+                let held = held.clone();
+                let inner = platform.inner.clone();
+                async move {
+                    let _held = (held, inner);
+                    std::future::pending::<()>().await;
+                }
+            })
+            .detach();
+        drop(platform);
+        assert_eq!(Rc::strong_count(&held), 1);
         Ok(())
     }
 
