@@ -481,7 +481,10 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        Self::instance_with_backends(display, wgpu::Backends::VULKAN | wgpu::Backends::GL)
+        Self::instance_with_backends(
+            display,
+            named_backends(wgpu::Backends::from_env()).unwrap_or(NATIVE_BACKENDS),
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -491,8 +494,8 @@ impl WgpuContext {
     ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            flags: wgpu::InstanceFlags::from_env_or_default(),
+            backend_options: wgpu::BackendOptions::default().with_env(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
         })
@@ -507,6 +510,7 @@ impl WgpuContext {
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
     /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
+    /// - `WGPU_BACKEND` isn't set, because it can exclude Vulkan.
     /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
     ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
     /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
@@ -526,7 +530,8 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        if Self::device_id_filter().is_none() {
+        let named_backends = named_backends(wgpu::Backends::from_env());
+        if Self::device_id_filter().is_none() && named_backends.is_none() {
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
                 wgpu::Backends::VULKAN,
@@ -555,7 +560,10 @@ impl WgpuContext {
             }
         }
 
-        let instance = Self::instance(Some(Box::new(window.clone())));
+        let instance = Self::instance_with_backends(
+            Some(Box::new(window.clone())),
+            named_backends.unwrap_or(NATIVE_BACKENDS),
+        );
         let surface = create_surface(&instance)?;
         let context = if reject_software {
             Self::new_rejecting_software(instance, &surface, config, compositor_gpu)?
@@ -891,6 +899,20 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+#[cfg(not(target_family = "wasm"))]
+const NATIVE_BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::GL);
+
+/// An instance without backends can't open a window, so naming none of ours counts as unset.
+#[cfg(not(target_family = "wasm"))]
+fn named_backends(from_env: Option<wgpu::Backends>) -> Option<wgpu::Backends> {
+    let backends = from_env? & NATIVE_BACKENDS;
+    if backends.is_empty() {
+        log::warn!("Ignoring `WGPU_BACKEND`, because it names neither Vulkan nor GL");
+        return None;
+    }
+    Some(backends)
+}
+
 /// Whether `info`, the adapter chosen from a Vulkan-only instance, is also the one the
 /// selection in [`WgpuContext::sort_adapters`] would choose from a `VULKAN | GL` instance.
 #[cfg(not(target_family = "wasm"))]
@@ -912,7 +934,7 @@ fn vulkan_choice_is_final(
 mod tests {
     use super::{
         CompositorGpuHint, DeviceErrorState, WgpuContext, gl_supports_instance_buffers,
-        parse_pci_id, vulkan_choice_is_final,
+        named_backends, parse_pci_id, vulkan_choice_is_final,
     };
     use crate::WgpuSurfaceConfig;
     use gpui::{DevicePixels, size};
@@ -1005,6 +1027,20 @@ mod tests {
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
         assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+    }
+
+    #[test]
+    fn wgpu_backend_counts_only_when_it_names_a_native_backend() {
+        use wgpu::Backends;
+
+        assert_eq!(named_backends(None), None);
+        assert_eq!(named_backends(Some(Backends::GL)), Some(Backends::GL));
+        assert_eq!(
+            named_backends(Some(Backends::DX12 | Backends::VULKAN)),
+            Some(Backends::VULKAN)
+        );
+        assert_eq!(named_backends(Some(Backends::DX12)), None);
+        assert_eq!(named_backends(Some(Backends::empty())), None);
     }
 
     /// An instance with only wgpu's no-op backend. When enabled, the backend lists one software
