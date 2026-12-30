@@ -16,9 +16,6 @@ seeds_per_round=1000
 
 # Tests that are expected to fail for some seeds.
 excluded=(
-    # Scrolling can move a cached element with a hover style under a still
-    # pointer without redrawing it. See the comment on the test.
-    cached_frames_match_forced_refresh
     # Asserts that at least one of its 100 seeds times out, which is likely but
     # not certain for any seeds other than the default ones.
     test_block_with_timeout

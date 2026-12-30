@@ -4182,11 +4182,9 @@ mod tests {
         compare_frames(config, FrameDriver::CachedUpdates, &mut rng, cx);
     }
 
-    // Covers visibility toggles (seeds 2, 16) and root-clipping group-hover changes
-    // (seed 7) with cached views enabled. (Step 24 `Scroll` teleporting the pointer onto
-    // an un-notified cached `.hover(...)` element, e.g. seed 33, still shares the
-    // pre-existing hover-without-mousemove limitation below.)
-    #[gpui::test(seeds(2, 7, 16))]
+    // Covers visibility toggles (seeds 2, 16), root-clipping group-hover changes (seed 7) and
+    // a scroll event that moves the pointer onto a cached `.hover(...)` element (seed 103).
+    #[gpui::test(seeds(2, 7, 16, 103))]
     fn cached_frames_match_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         let config = RandomizedElementTreeConfig::oracle(rng.random()).with_cached_views(true);
         compare_frames(config, FrameDriver::WhenDirty, &mut rng, cx);
@@ -4203,7 +4201,6 @@ mod tests {
     }
 
     #[gpui::test(seed = 29)]
-    #[ignore = "hover after layout changes can leave the displayed frame stale"]
     fn workspace_invalidation_matches_forced_refresh(mut rng: StdRng, cx: &mut TestAppContext) {
         compare_frames(
             RandomizedElementTreeConfig::workspace(rng.random(), 64),

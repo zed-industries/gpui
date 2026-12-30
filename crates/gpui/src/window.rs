@@ -2,6 +2,7 @@ pub(crate) mod a11y;
 mod dispatch;
 mod focus;
 mod frame_records;
+mod hover;
 mod image_atlas;
 mod native_view;
 mod pointer;
@@ -13,6 +14,7 @@ mod tab_stop;
 pub use a11y::A11ySubtreeBuilder;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
+pub(crate) use hover::LaidOutHover;
 pub use native_view::NativeView;
 pub use prompts::*;
 pub use replay::ViewCopy;
@@ -103,6 +105,7 @@ use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
     FrameRecordsCheckpoint, FreedRecords,
 };
+use hover::HoverRound;
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use native_view::NativeViewState;
 use pointer::Pointer;
@@ -1258,6 +1261,7 @@ pub struct Window {
     default_prevented: bool,
     pointer: Pointer,
     mouse_hit_test: HitTest,
+    hover_round: HoverRound,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2451,6 +2455,7 @@ impl Window {
             default_prevented: true,
             pointer,
             mouse_hit_test: HitTest::default(),
+            hover_round: HoverRound::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -3940,6 +3945,10 @@ impl Window {
 
         self.sweep_freed_records(prev_root);
 
+        // Must run before native views are reconciled below. Paint can't predict that change, so
+        // redrawing for it would repeat every frame.
+        let stale_hover_views = self.take_stale_hover_views(cx);
+
         self.dirty_views.clear();
         self.rendered_frame.window_active = self.active.get();
 
@@ -4033,6 +4042,9 @@ impl Window {
         // resulting focus events.
         if self.focus != focus_before_listeners {
             self.refresh();
+        }
+        for view in stale_hover_views {
+            cx.notify(view);
         }
         self.needs_present.set(true);
 
@@ -4605,28 +4617,24 @@ impl Window {
 
     pub(super) fn outer_groups_match(&self, id: FrameRecordId) -> bool {
         let cur_depth = self.rendered_frame.records.depth() as u32;
-        self.rendered_frame.records.outer_groups_match(
-            id,
-            cur_depth,
-            &|hitbox_id| hitbox_id.is_hovered(self),
-            &|name| {
+        self.rendered_frame
+            .records
+            .outer_groups_match(id, cur_depth, &|name| {
                 self.prepaint_group_hover
                     .iter()
                     .rev()
                     .find(|(group, _, _)| group == name)
                     .map(|(_, depth, contains_mouse)| (*depth, *contains_mouse))
-            },
-        )
+            })
     }
 
     pub(super) fn rebind_reused_outer_groups(&mut self, id: FrameRecordId, cx: &App) {
         let cur_depth = self.rendered_frame.records.depth() as u32;
-        let mut hover_changed = false;
         let mut min_outer_depth: Option<u32> = None;
         self.rendered_frame.records.rebind_outer_groups(
             id,
             cur_depth,
-            &mut |name, cell, was_hovered, push_depth| {
+            &mut |name, cell, push_depth| {
                 if push_depth < cur_depth {
                     min_outer_depth =
                         Some(min_outer_depth.map_or(push_depth, |min| min.min(push_depth)));
@@ -4636,9 +4644,6 @@ impl Window {
                         crate::elements::GroupHitboxes::current_hitbox(name, cx)
                 {
                     cell.set(hitbox_id);
-                    if hitbox_id.is_hovered(self) != was_hovered {
-                        hover_changed = true;
-                    }
                 }
             },
         );
@@ -4646,9 +4651,6 @@ impl Window {
             self.rendered_frame
                 .records
                 .mark_ancestors_have_outer_groups(depth as usize);
-        }
-        if hover_changed {
-            self.request_animation_frame();
         }
     }
 
@@ -6489,6 +6491,7 @@ impl Window {
             }
         };
         if self.last_input_modality != old_modality {
+            self.update_hover_styles(cx);
             self.refresh();
         }
 
@@ -6634,6 +6637,7 @@ impl Window {
         // Exit listeners only run on hovered elements, so clear the hover after them.
         if pointer_left && self.pointer.leave() {
             self.mouse_hit_test = HitTest::default();
+            self.update_hover_styles(cx);
             self.refresh();
         }
         if let PlatformInput::LongPress(long_press) = &event {
@@ -6866,8 +6870,10 @@ impl Window {
             self.captured_hitbox = None;
         }
 
-        // Runs after the listeners so that a drag they start takes effect in this event. Resolving
-        // the cursor any earlier would briefly select whatever is under the pointer instead.
+        // These run after the listeners so that a drag they start or a pointer capture they change
+        // takes effect in this event. Resolving the cursor any earlier would briefly select
+        // whatever is under the pointer instead.
+        self.update_hover_styles(cx);
         self.reset_cursor_style(cx);
     }
 
@@ -7016,6 +7022,7 @@ impl Window {
                         });
                         if self.last_input_modality != InputModality::Keyboard {
                             self.last_input_modality = InputModality::Keyboard;
+                            self.update_hover_styles(cx);
                             self.refresh();
                         }
                     }
@@ -12766,7 +12773,9 @@ mod tests {
         );
     }
 
-    struct FnView(Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>);
+    pub(super) struct FnView(
+        pub(super) Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>,
+    );
 
     impl crate::Render for FnView {
         fn render(
@@ -12778,14 +12787,17 @@ mod tests {
         }
     }
 
-    fn fn_view(
+    pub(super) fn fn_view(
         cx: &mut crate::App,
         f: impl FnMut(&mut Window, &mut Context<FnView>) -> crate::AnyElement + 'static,
     ) -> crate::Entity<FnView> {
         cx.new(|_| FnView(Box::new(f)))
     }
 
-    fn cached_box<V: crate::Render>(view: &crate::Entity<V>, px_size: f32) -> crate::AnyElement {
+    pub(super) fn cached_box<V: crate::Render>(
+        view: &crate::Entity<V>,
+        px_size: f32,
+    ) -> crate::AnyElement {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()

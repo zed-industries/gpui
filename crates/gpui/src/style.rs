@@ -13,7 +13,7 @@ use crate::{
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
-use refineable::Refineable;
+use refineable::{IsEmpty, Refineable};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -330,6 +330,18 @@ pub struct Style {
 }
 
 impl StyleRefinement {
+    /// Whether nothing before paint, such as layout or the text color that children inherit, would
+    /// change by applying this refinement to an element.
+    pub(crate) fn only_affects_paint(&self) -> bool {
+        // Clear the properties known to be paint-only, so that any others count as affecting more.
+        let mut other = self.clone();
+        other.background = None;
+        other.border_color = None;
+        other.box_shadow = None;
+        other.mouse_cursor = None;
+        other.is_empty()
+    }
+
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
