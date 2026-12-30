@@ -206,7 +206,6 @@ impl dyn Scheduler {
 
 /// Options for dedicated work, set through [`DedicatedBuilder`].
 #[derive(Clone, Debug, Default)]
-#[non_exhaustive]
 pub struct DedicatedOptions {
     /// The name of the thread the work runs on. Without one, the thread is
     /// named after its session.

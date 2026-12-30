@@ -107,7 +107,7 @@ classify() {
         .agents/* | .claude/*) ;;
 
         # Only `style` reads these, and it always runs.
-        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
+        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos | script/check-non-exhaustive) ;;
         clippy.toml) natives; test_workspace=true ;;
 
         # Scripts that CI runs request the jobs that run them. Any other

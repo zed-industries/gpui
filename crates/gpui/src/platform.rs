@@ -158,7 +158,6 @@ impl WindowVisibility {
 /// A change to the connected displays, reported through
 /// [`App::observe_displays`](crate::App::observe_displays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum DisplayEvent {
     /// A display was connected.
     Added(DisplayId),
@@ -1341,7 +1340,6 @@ pub enum TextInputStateChange {
 }
 
 /// The result of [`PlatformWindow::draw`].
-#[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum DrawOutcome {
     /// The scene was submitted for presentation.

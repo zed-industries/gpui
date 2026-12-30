@@ -35,7 +35,7 @@ Require `cargo`, an authenticated `gh` and, when not using jj, `git`:
 cargo --version && gh auth status
 ```
 
-Stop if any of them fails. `bash` (for `./script/check-todos`) and `npx` (for
+Stop if any of them fails. `bash` (for the `./script/check-*` scripts) and `npx` (for
 prettier) are optional. If either is missing, note the checks you skipped and
 rely on CI for them.
 
@@ -135,8 +135,8 @@ With git:
 Scale the checks to what the change touches. These mirror
 `.github/workflows/run_tests.yml` and `native.yml`.
 
-- Always: `cargo fmt --all -- --check`, and `./script/check-todos` if `bash` is
-  available.
+- Always: `cargo fmt --all -- --check`, and `./script/check-todos` and
+  `./script/check-non-exhaustive` if `bash` is available.
 - Rust changes, on the affected crates (`-p <crate>`):
   - `cargo clippy --locked --release --all-targets --all-features -- --deny warnings`
   - `cargo nextest run --locked` if nextest is installed, otherwise
