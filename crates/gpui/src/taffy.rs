@@ -711,6 +711,18 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// Border widths are whole device pixels before layout, so they don't depend
+    /// on the element's position.
+    pub(crate) fn border(&self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let border = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).border;
+        Edges {
+            top: Pixels(border.top / scale_factor),
+            right: Pixels(border.right / scale_factor),
+            bottom: Pixels(border.bottom / scale_factor),
+            left: Pixels(border.left / scale_factor),
+        }
+    }
+
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
         if let Some(layout) = self.absolute_layouts.get(&id) {
             return *layout;
