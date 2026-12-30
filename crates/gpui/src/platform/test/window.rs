@@ -271,10 +271,26 @@ impl TestWindow {
         self.0.lock().next_draw_outcome = Some(outcome);
     }
 
-    /// Applies an application's request to change the window's geometry and
-    /// notifies it from the foreground executor, as the native backends do.
+    /// Runs an application's request from the foreground executor, as the native
+    /// backends do, so that it takes effect after the current update.
+    fn request(&self, apply: impl FnOnce(Self) + 'static) {
+        let Some(platform) = self.0.lock().platform.upgrade() else {
+            return;
+        };
+        let state = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                if let Some(state) = state.upgrade() {
+                    apply(Self::from_state(state));
+                }
+            })
+            .detach();
+    }
+
+    /// Changes the window's geometry and notifies the application.
     fn change_bounds(&self, bounds: Bounds<Pixels>, display: Option<Rc<dyn PlatformDisplay>>) {
-        let (platform, size_changed, origin_changed, display_changed) = {
+        let (size_changed, origin_changed, display_changed) = {
             let mut lock = self.0.lock();
             let display_changed = display.is_some_and(|display| {
                 let changed = lock.display.id() != display.id();
@@ -283,71 +299,34 @@ impl TestWindow {
             });
             let prev = std::mem::replace(&mut lock.bounds, bounds);
             (
-                lock.platform.upgrade(),
                 prev.size != bounds.size,
                 prev.origin != bounds.origin,
                 display_changed,
             )
         };
-        if !(size_changed || origin_changed || display_changed) {
-            return;
+        if display_changed {
+            let callback = self.0.lock().display_changed_callback.take();
+            if let Some(mut callback) = callback {
+                callback();
+                self.0
+                    .lock()
+                    .display_changed_callback
+                    .get_or_insert(callback);
+            }
         }
-        let Some(platform) = platform else {
-            return;
-        };
-        let state = Rc::downgrade(&self.0);
-        platform
-            .foreground_executor()
-            .spawn(async move {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                if display_changed {
-                    let callback = state.lock().display_changed_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state
-                            .lock()
-                            .display_changed_callback
-                            .get_or_insert(callback);
-                    }
-                }
-                if size_changed {
-                    let (size, scale, callback) = {
-                        let mut lock = state.lock();
-                        (
-                            lock.bounds.size,
-                            lock.scale_factor,
-                            lock.resize_callback.take(),
-                        )
-                    };
-                    if let Some(mut callback) = callback {
-                        callback(size, scale);
-                        state.lock().resize_callback.get_or_insert(callback);
-                    }
-                } else if origin_changed {
-                    let callback = state.lock().moved_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state.lock().moved_callback.get_or_insert(callback);
-                    }
-                }
-            })
-            .detach();
+        if size_changed {
+            self.simulate_resize(bounds.size);
+        } else if origin_changed {
+            let callback = self.0.lock().moved_callback.take();
+            if let Some(mut callback) = callback {
+                callback();
+                self.0.lock().moved_callback.get_or_insert(callback);
+            }
+        }
     }
 
     fn report_size_later(&self) {
-        let Some(platform) = self.0.lock().platform.upgrade() else {
-            return;
-        };
-        let window = self.clone();
-        platform
-            .foreground_executor()
-            .spawn(async move {
-                let size = window.bounds().size;
-                window.simulate_resize(size);
-            })
-            .detach();
+        self.request(|window| window.simulate_resize(window.bounds().size));
     }
 }
 
@@ -408,27 +387,31 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let origin = self.bounds().origin;
-        self.change_bounds(Bounds { origin, size }, None);
+        self.request(move |window| {
+            let origin = window.bounds().origin;
+            window.change_bounds(Bounds { origin, size }, None);
+        });
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
-        if self.is_fullscreen() || self.is_maximized() {
-            return;
-        }
-        let display = match display_id {
-            Some(display_id) => {
-                let platform = self.0.lock().platform.upgrade();
-                let Some(display) =
-                    platform.and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
-                else {
-                    return;
-                };
-                Some(display)
+        self.request(move |window| {
+            if window.is_fullscreen() || window.is_maximized() {
+                return;
             }
-            None => None,
-        };
-        self.change_bounds(bounds, display);
+            let display = match display_id {
+                Some(display_id) => {
+                    let platform = window.0.lock().platform.upgrade();
+                    let Some(display) = platform
+                        .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                    else {
+                        return;
+                    };
+                    Some(display)
+                }
+                None => None,
+            };
+            window.change_bounds(bounds, display);
+        });
     }
 
     fn scale_factor(&self) -> f32 {

@@ -558,6 +558,7 @@ fn windows_report_their_placement(cx: &mut TestAppContext) {
     let mut window = open(WindowBounds::Maximized(bounds));
     assert_eq!(window.update(placement), maximized);
     window.update(|window, _| window.set_bounds(Bounds::default(), None));
+    window.run_until_parked();
     assert_eq!(window.update(placement), maximized);
     window.update(|window, _| window.toggle_fullscreen());
     assert_eq!(window.update(placement), fullscreen);
