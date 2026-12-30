@@ -11,7 +11,6 @@ use crate::{
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui_util::collections::FxHashMap;
-use parking_lot::Mutex;
 #[cfg(target_os = "windows")]
 use smallvec::SmallVec;
 use std::{
@@ -39,15 +38,15 @@ pub struct TestPlatform {
     system_appearance: Cell<WindowAppearance>,
     appearance_override: Cell<Option<WindowAppearance>>,
 
-    windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
+    windows: RefCell<BTreeMap<WindowId, Weak<RefCell<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
     pub(crate) menu_command_state:
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
-    active_cursor: Mutex<CursorStyle>,
+    active_cursor: Cell<CursorStyle>,
     cursor_visible: Cell<bool>,
-    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
+    clipboards: RefCell<FxHashMap<ClipboardKind, ClipboardItem>>,
     #[cfg(any(test, feature = "test-support"))]
     prompts: RefCell<TestPrompts>,
     opened_url: RefCell<Option<String>>,
@@ -422,7 +421,7 @@ impl Platform for TestPlatform {
         );
         self.windows
             .borrow_mut()
-            .insert(handle.window_id(), Rc::downgrade(&window.0));
+            .insert(handle.window_id(), Rc::downgrade(&window.state));
         Ok(Box::new(window))
     }
 
@@ -574,7 +573,7 @@ impl Platform for TestPlatform {
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
-        *self.active_cursor.lock() = style;
+        self.active_cursor.set(style);
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
@@ -590,11 +589,11 @@ impl Platform for TestPlatform {
     }
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
-        self.clipboards.lock().get(&kind).cloned()
+        self.clipboards.borrow().get(&kind).cloned()
     }
 
     fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
-        self.clipboards.lock().insert(kind, item);
+        self.clipboards.borrow_mut().insert(kind, item);
     }
 
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

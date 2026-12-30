@@ -118,6 +118,20 @@ use std::{
 use strum::EnumIter;
 use uuid::Uuid;
 
+/// Calls the callback in `slot` without borrowing the state, since it can call back
+/// into the platform. Keeps a replacement that was registered during the call.
+/// Returns `None` if there is no callback, or if it is already running.
+fn with_callback<S, F: ?Sized, R>(
+    state: &RefCell<S>,
+    slot: fn(&mut S) -> &mut Option<Box<F>>,
+    call: impl FnOnce(&mut F) -> R,
+) -> Option<R> {
+    let mut callback = slot(&mut state.borrow_mut()).take()?;
+    let result = call(&mut callback);
+    slot(&mut state.borrow_mut()).get_or_insert(callback);
+    Some(result)
+}
+
 /// Whether the platform is presenting a window's frames.
 ///
 /// This is about presentation, not the window's shown/hidden state: a shown

@@ -290,6 +290,6 @@ impl TestPlatform {
 #[cfg(test)]
 impl TestPlatform {
     pub(crate) fn cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
+        self.active_cursor.get()
     }
 }
