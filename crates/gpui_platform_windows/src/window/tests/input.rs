@@ -1,21 +1,29 @@
+use super::super::{WindowsDragDropHandler, WindowsWindowInner, drop_files_global};
 use super::{inspect_window_on, with_custom_title_bar};
 use crate::{WindowsPlatform, system_settings::WheelScrollAmount};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
+    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
+    Window, WindowBounds, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
 };
 use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
+    Foundation::{LPARAM, POINT, POINTL, WPARAM},
     Graphics::Gdi::ClientToScreen,
+    System::{
+        Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
+        Ole::{CF_HDROP, DROPEFFECT_COPY, IDropTarget},
+        SystemServices::MODIFIERKEYS_FLAGS,
+    },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, VK_F8},
+        Shell::SHCreateDataObject,
         WindowsAndMessaging::*,
     },
 };
@@ -246,6 +254,114 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
         },
     )?;
     assert_eq!(text.as_deref(), Some("é"));
+    Ok(())
+}
+
+/// Drags `path` over `window` and away, then over it again and drops it. Returns the window's
+/// file drop events.
+fn drag_file_twice(window: Rc<WindowsWindowInner>, path: PathBuf) -> Vec<FileDropEvent> {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    window.state.callbacks.input.set(Some(Box::new({
+        let events = events.clone();
+        move |event| {
+            if let PlatformInput::FileDrop(event) = event {
+                events.borrow_mut().push(event);
+            }
+            DispatchEventResult {
+                propagate: false,
+                default_prevented: false,
+            }
+        }
+    })));
+    let files = drop_files_global(&FileDragPaths::new([(path, false)])).unwrap();
+    let format = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as _,
+        ..Default::default()
+    };
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as _,
+        u: STGMEDIUM_0 { hGlobal: *files },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    let target: IDropTarget = WindowsDragDropHandler(window).into();
+    let keys = MODIFIERKEYS_FLAGS(0);
+    let position = POINTL { x: 64, y: 80 };
+    let mut effect = DROPEFFECT_COPY;
+    // SAFETY: The test's UI thread initialized OLE and owns the live HWND. `format` and `medium`
+    // describe `files`, which the data object owns once `SetData` succeeds, so it is forgotten
+    // here. The data object, the target and `effect` outlive the calls.
+    unsafe {
+        let data_object: IDataObject =
+            SHCreateDataObject(None, None, None::<&IDataObject>).unwrap();
+        data_object.SetData(&format, &medium, true).unwrap();
+        std::mem::forget(files);
+        target
+            .DragEnter(&data_object, keys, position, &mut effect)
+            .unwrap();
+        target.DragLeave().unwrap();
+        target
+            .DragEnter(&data_object, keys, position, &mut effect)
+            .unwrap();
+        target.DragOver(keys, position, &mut effect).unwrap();
+        target
+            .Drop(&data_object, keys, position, &mut effect)
+            .unwrap();
+    }
+    events.take()
+}
+
+#[track_caller]
+fn assert_file_dragged_twice(events: &[FileDropEvent], path: PathBuf) {
+    let [
+        FileDropEvent::Entered { paths: first, .. },
+        FileDropEvent::Exited,
+        FileDropEvent::Entered { paths: second, .. },
+        FileDropEvent::Pending { .. },
+        FileDropEvent::Submit { .. },
+    ] = events
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(first.paths(), second.paths());
+    assert_eq!(second.paths(), [path]);
+}
+
+#[test]
+fn drop_target_helper_is_created_by_the_first_drag() -> anyhow::Result<()> {
+    let path = PathBuf::from(r"C:\Temp\file.txt");
+    let (before, after, events) = with_custom_title_bar({
+        let path = path.clone();
+        move |_, hwnd, _, platform| {
+            let window = platform.window_for_test(hwnd).unwrap();
+            let helper = &window.resources.drop_target_helper;
+            let before = helper.get().is_some();
+            let events = drag_file_twice(window.clone(), path);
+            (before, matches!(helper.get(), Some(Some(_))), events)
+        }
+    })?;
+    assert!(!before, "created before a drag");
+    assert!(after, "not created by a drag");
+    assert_file_dragged_twice(&events, path);
+    Ok(())
+}
+
+#[test]
+fn files_can_be_dropped_without_a_drop_target_helper() -> anyhow::Result<()> {
+    let path = PathBuf::from(r"C:\Temp\file.txt");
+    let events = with_custom_title_bar({
+        let path = path.clone();
+        move |_, hwnd, _, platform| {
+            let window = platform.window_for_test(hwnd).unwrap();
+            // As if creating it had failed.
+            let unset = window.resources.drop_target_helper.set(None);
+            assert!(unset.is_ok());
+            drag_file_twice(window, path)
+        }
+    })?;
+    assert_file_dragged_twice(&events, path);
     Ok(())
 }
 
