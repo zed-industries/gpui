@@ -7,6 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::Arc,
+    time::Duration,
 };
 
 #[test]
@@ -178,8 +179,50 @@ fn context_on_a_supplied_scheduler_does_not_own_it() {
         .with_driver(runtime.driver().clone())
         .build();
     let (task, _wake) = park_task(&cx);
+    let app = cx.application_handle().clone();
     drop(cx);
     assert!(task.upgrade().is_some());
     drop(runtime);
     assert!(task.upgrade().is_none());
+    drop(app);
+}
+
+#[gpui::test]
+fn dropping_an_app_cancels_only_its_own_foreground_tasks(cx: &TestAppContext) {
+    let peer = cx.new_app();
+    let (own_task, _own_wake) = park_task(cx);
+    let (peer_task, _peer_wake) = park_task(&peer);
+    let timer_fired = Rc::new(Cell::new(false));
+    let fired = timer_fired.clone();
+    let timer = peer.executor().timer(Duration::from_secs(1));
+    peer.foreground_executor()
+        .spawn(async move {
+            timer.await;
+            fired.set(true);
+        })
+        .detach();
+    let late_spawner = peer.foreground_executor().clone();
+    let app = peer.application_handle().clone();
+
+    drop(peer);
+    assert!(peer_task.upgrade().is_some(), "the app is still running");
+
+    drop(app);
+    assert!(peer_task.upgrade().is_none());
+    assert!(own_task.upgrade().is_some());
+    cx.advance_clock(Duration::from_secs(2));
+    assert!(!timer_fired.get());
+    let late = late_spawner.spawn(async {}).fallible();
+    assert!(late.now_or_never().unwrap().is_none());
+}
+
+#[gpui::test]
+fn awaiting_a_task_of_a_dropped_app_stays_pending(cx: &TestAppContext) {
+    let peer = cx.new_app();
+    let mut parked = peer
+        .foreground_executor()
+        .spawn(std::future::pending::<()>());
+    peer.run_until_parked();
+    drop(peer);
+    assert!((&mut parked).now_or_never().is_none());
 }

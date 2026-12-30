@@ -2427,6 +2427,33 @@ fn test_sessions_do_not_form_rc_cycle_with_driver() {
 }
 
 #[test]
+fn shared_test_sessions_run_until_their_holder_closes_them() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver();
+    let session = driver.foreground_session();
+    driver.run();
+    // Creating a session discards the finished ones. An idle one isn't finished
+    // while its holder can still create executors for it.
+    let sibling = driver.foreground();
+    let ran = session.executor().spawn(async {});
+    driver.run();
+    assert_eq!(ran.now_or_never(), Some(()));
+
+    let parked = session.executor().spawn(future::pending::<()>()).fallible();
+    let (wake, woken) = oneshot::channel::<()>();
+    let sibling_task = sibling.spawn(woken);
+    driver.run();
+    session.close();
+    assert_eq!(parked.now_or_never(), Some(None));
+    wake.send(()).unwrap();
+    driver.run();
+    assert_eq!(sibling_task.now_or_never(), Some(Ok(())));
+
+    let _next = driver.foreground();
+    assert_eq!(driver.live_session_count(), 2, "the closed session is gone");
+}
+
+#[test]
 fn timer_runnable_tracks_caller_and_completes_on_run_or_drop() {
     let before = Instant::now();
     let line = line!() + 1;

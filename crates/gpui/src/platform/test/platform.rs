@@ -1,8 +1,8 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    SharedString, SystemNotification, SystemNotificationResponse, Task, WindowAppearance, WindowId,
-    WindowParams,
+    ForegroundExecutor, ForegroundSession, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    WindowAppearance, WindowId, WindowParams,
     platform::{
         HeadlessRendererFn,
         test::{TestDisplay, TestWindow, window::TestWindowState},
@@ -33,6 +33,9 @@ use simulation::TestPrompts;
 
 /// In-memory windowing backend for GPUI tests and benchmarks.
 pub struct TestPlatform {
+    /// Cancels the app's remaining foreground tasks when the platform is dropped,
+    /// as the native backends do. `None` if the creator owns the session.
+    _foreground_session: Option<ForegroundSession>,
     platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: super::QuitCallback,
@@ -79,15 +82,24 @@ struct TestSystemNotifications {
 impl TestPlatform {
     #[cfg(test)]
     pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Rc<Self> {
-        Self::with_resources(foreground_executor, Arc::new(crate::NoopTextSystem), None)
+        Self::with_resources(
+            foreground_executor,
+            None,
+            Arc::new(crate::NoopTextSystem),
+            None,
+        )
     }
 
+    /// `foreground_session` is the session behind `foreground_executor`, if the
+    /// platform should own it.
     pub(crate) fn with_resources(
         foreground_executor: ForegroundExecutor,
+        foreground_session: Option<ForegroundSession>,
         text_system: Arc<dyn PlatformTextSystem>,
         headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     ) -> Rc<Self> {
         Rc::new_cyclic(|weak| TestPlatform {
+            _foreground_session: foreground_session,
             platform_info: Cell::new(crate::PlatformInfo {
                 os: std::cfg_select! {
                     target_os = "macos" => { crate::OperatingSystem::Mac }

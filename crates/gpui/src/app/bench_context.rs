@@ -634,6 +634,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let foreground_executor = foreground_session.executor();
         let platform = TestPlatform::with_resources(
             foreground_executor,
+            None,
             text_system,
             headless_renderer_factory,
         );

@@ -1,7 +1,7 @@
 use crate::{
     Action, AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
     AsyncApp, AvailableSpace, BackgroundExecutor, Bounds, Capslock, Element, Empty, EventEmitter,
-    ForegroundExecutor, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
+    ForegroundExecutor, ForegroundSession, Global, GlobalContext, InputEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, Observation, Pixels, Platform, PlatformHeadlessRenderer,
     PlatformTextSystem, Point, Render, Result, Size, Task, TextSystem, Window, WindowBounds,
     WindowContext, WindowHandle, WindowOptions, WindowVisibility,
@@ -112,8 +112,10 @@ impl TestAppBuilder {
                 fn_name,
             } => (driver, runtime, fn_name),
         };
+        let session = ForegroundSession::for_test(&driver);
         let test_platform = TestPlatform::with_resources(
-            driver.foreground().into(),
+            session.executor(),
+            Some(session),
             self.text_system,
             self.renderer_factory,
         );
@@ -136,6 +138,9 @@ impl TestAppBuilder {
 /// together with its clones and the peers that [`Self::new_app`] creates.
 /// Dropping the last of them cancels all pending tasks without running them, even
 /// if an [`ApplicationHandle`] or executor remains.
+///
+/// Dropping the last context and handle of an app also cancels the app's
+/// foreground tasks, while other apps on the scheduler keep running.
 #[derive(Clone)]
 pub struct TestAppContext {
     /// `None` if the test harness or another context owns the scheduler.
@@ -819,6 +824,25 @@ mod tests {
             })
             .detach();
         cx.run_until_parked();
+    }
+
+    #[crate::test]
+    fn parked_tasks_of_a_dropped_app_are_not_leaks(cx: &TestAppContext) {
+        let mut peer = cx.new_app();
+        let entity = peer.new(|_| ());
+        let weak = entity.downgrade();
+        // The task lives on only while something can still wake it.
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
+        peer.foreground_executor()
+            .spawn(async move {
+                woken.await.ok();
+                drop(entity);
+            })
+            .detach();
+        peer.run_until_parked();
+        assert!(weak.upgrade().is_some());
+        // Dropping the app panics if an entity handle remains.
+        drop(peer);
     }
 
     #[test]

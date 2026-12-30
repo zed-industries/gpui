@@ -384,25 +384,39 @@ impl TestDriver {
         self.0.scheduler.background()
     }
 
-    /// Creates a local executor with a session of its own.
+    /// Creates a local executor with a session of its own, which stays open while
+    /// it has tasks or executors.
     pub fn foreground(&self) -> LocalExecutor {
+        self.create_session(Lifetime::Work).executor()
+    }
+
+    /// Creates a session that this driver gives its turns, and that the caller
+    /// can end before the test is over.
+    ///
+    /// The driver shares the session, so dropping the returned handle doesn't
+    /// cancel its tasks. Call [`LocalSession::close`] or
+    /// [`LocalSession::close_at_exit`] for that.
+    pub fn foreground_session(&self) -> Rc<LocalSession> {
+        self.create_session(Lifetime::Owner)
+    }
+
+    fn create_session(&self, lifetime: Lifetime) -> Rc<LocalSession> {
         let session_id = SessionId::next();
         let session = Rc::new(LocalSession::with_host(
             session_id,
             self.0.scheduler.clone(),
             self.session_host(),
-            Lifetime::Work,
+            lifetime,
             self.0.scheduler.turn_requests(session_id),
         ));
-        let executor = session.executor();
         let phase = self.state.lock().phase;
         match phase {
             Phase::Running | Phase::Closing => {
-                self.add_session(session_id, session);
+                self.add_session(session_id, session.clone());
             }
-            Phase::Closed | Phase::Finished => drop(session),
+            Phase::Closed | Phase::Finished => session.close(),
         }
-        executor
+        session
     }
 
     /// Runs tasks until the future completes. See [`TestScheduler::allow_parking`]
@@ -679,7 +693,10 @@ impl TestDriver {
     fn add_session(&self, session_id: SessionId, session: Rc<LocalSession>) {
         let mut sessions = self.0.sessions.borrow_mut();
         let finished: Vec<_> = sessions
-            .extract_if(.., |_, session| session.is_finished())
+            .extract_if(.., |_, session| {
+                // Someone who shares an open session can still submit work to it.
+                session.is_closed() || (Rc::strong_count(session) == 1 && session.is_finished())
+            })
             .collect();
         sessions.insert(session_id, session);
         drop(sessions);

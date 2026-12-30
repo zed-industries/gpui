@@ -15,6 +15,14 @@ pub struct ForegroundSession<M: NotifyMode = PerTurn> {
 }
 
 impl ForegroundSession<PerTurn> {
+    /// Creates a session that `driver` gives its turns.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn for_test(driver: &gpui_scheduler::TestDriver) -> Self {
+        Self {
+            session: driver.foreground_session(),
+        }
+    }
+
     /// Creates a foreground session on the current thread backed by `dispatcher`.
     ///
     /// `notify` is called once for each turn the session needs, with its
