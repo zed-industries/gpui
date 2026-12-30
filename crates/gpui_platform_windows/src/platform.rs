@@ -810,17 +810,11 @@ impl Platform for WindowsPlatform {
         dialog::prompt_for_paths(self.dialog_owner(), &self.foreground_executor, options)
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
+        options: NewPathPromptOptions,
     ) -> Receiver<Result<Option<PathBuf>>> {
-        dialog::prompt_for_new_path(
-            self.dialog_owner(),
-            &self.foreground_executor,
-            directory,
-            suggested_name,
-        )
+        dialog::prompt_for_new_path(self.dialog_owner(), &self.foreground_executor, options)
     }
 
     fn reveal_path(&self, path: &Path) {

@@ -14,11 +14,12 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
-    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, ClipboardKind, CursorStyle, FileTypeFilter, ForegroundExecutor,
+    GraphicalEnvironment, HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem,
+    NewPathPromptOptions, OsMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
+    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -42,6 +43,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
 };
+use objc2_uniform_type_identifiers::UTType;
 use parking_lot::Mutex;
 use semver::Version;
 use std::{
@@ -525,6 +527,33 @@ impl MacPlatform {
     }
 }
 
+fn allowed_content_types(filters: &[FileTypeFilter]) -> Result<Vec<Retained<UTType>>> {
+    // AppKit has one list for the whole panel. An all-files group wins over all restrictions.
+    if filters.iter().any(|filter| filter.extensions().is_empty()) {
+        return Ok(Vec::new());
+    }
+
+    let mut types = Vec::new();
+    for extension in filters.iter().flat_map(FileTypeFilter::extensions) {
+        let kind = UTType::typeWithFilenameExtension(&NSString::from_str(extension))
+            .with_context(|| format!("macOS could not resolve file extension {extension:?}"))?;
+        // Extensions can share a type. Preserve order because AppKit uses
+        // the first type when the user omits the extension.
+        if !types.contains(&kind) {
+            types.push(kind);
+        }
+    }
+    Ok(types)
+}
+
+fn set_file_types(panel: &NSSavePanel, filters: &[FileTypeFilter]) -> Result<()> {
+    let types = allowed_content_types(filters)?;
+    if !types.is_empty() {
+        panel.setAllowedContentTypes(&NSArray::from_retained_slice(&types));
+    }
+    Ok(())
+}
+
 impl Platform for MacPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -926,6 +955,12 @@ impl Platform for MacPlatform {
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);
+                if options.files
+                    && let Err(error) = set_file_types(&panel, &options.filters)
+                {
+                    _ = done_tx.send(Err(error));
+                    return;
+                }
 
                 panel.setCanCreateDirectories(true);
                 panel.setResolvesAliases(false);
@@ -960,13 +995,12 @@ impl Platform for MacPlatform {
         done_rx
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
+        options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-        let url = NSURL::from_directory_path(directory);
-        let suggested_name = suggested_name.map(NSString::from_str);
+        let url = NSURL::from_directory_path(options.directory);
+        let suggested_name = options.suggested_name.as_deref().map(NSString::from_str);
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
@@ -983,6 +1017,10 @@ impl Platform for MacPlatform {
                     return;
                 };
                 panel.setDirectoryURL(url.as_deref());
+                if let Err(error) = set_file_types(&panel, &options.filters) {
+                    _ = done_tx.send(Err(error));
+                    return;
+                }
 
                 if let Some(suggested_name) = suggested_name {
                     panel.setNameFieldStringValue(&suggested_name);
@@ -1738,6 +1776,27 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+#[cfg(test)]
+mod file_type_tests {
+    use super::*;
+
+    #[test]
+    fn panel_merges_types_in_order_unless_all_files_are_allowed() {
+        let mut filters = vec![
+            FileTypeFilter::new("PNG", &["png"]).unwrap(),
+            FileTypeFilter::new("Images", &["jpg", "jpeg", "png"]).unwrap(),
+        ];
+        let types = allowed_content_types(&filters).unwrap();
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[0].identifier().to_string(), "public.png");
+        assert_eq!(types[1].identifier().to_string(), "public.jpeg");
+
+        filters.push(FileTypeFilter::new("All files", &[]).unwrap());
+        assert!(allowed_content_types(&filters).unwrap().is_empty());
+        assert!(allowed_content_types(&[]).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

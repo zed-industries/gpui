@@ -12,9 +12,9 @@ use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
     ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
-    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
-    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    GestureTuning, NewPathPromptOptions, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics,
+    Task, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -483,10 +483,9 @@ impl Platform for WebPlatform {
         rx
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        _options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (sender, receiver) = oneshot::channel();
         sender

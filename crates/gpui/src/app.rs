@@ -74,12 +74,13 @@ use crate::{
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
     EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, NewPathPromptOptions, PathPromptOptions,
+    Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
+    PowerMode, Priority, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, SharedString, Subscription, SvgRenderer,
+    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout, WindowHandle,
+    WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -2248,6 +2249,7 @@ impl App {
     }
 
     /// Displays a platform modal for selecting a new path where a file can be saved.
+    /// To offer file type filters, use [`Self::prompt_for_new_path_with_options`].
     ///
     /// The provided directory will be used to set the initial location.
     /// When a path is selected, it is relayed asynchronously via the returned oneshot channel.
@@ -2259,6 +2261,32 @@ impl App {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         self.platform.prompt_for_new_path(directory, suggested_name)
+    }
+
+    /// Opens the Save dialog with optional file type filters. Cancellation returns `Ok(None)`.
+    /// See [`crate::FileTypeFilter`] for platform differences.
+    ///
+    /// ```
+    /// # async fn save(cx: &gpui::App) -> gpui::Result<()> {
+    /// use gpui::{FileTypeFilter, NewPathPromptOptions};
+    ///
+    /// let selection = cx.prompt_for_new_path_with_options(NewPathPromptOptions {
+    ///     directory: std::env::current_dir()?,
+    ///     suggested_name: Some("drawing.png".into()),
+    ///     filters: vec![
+    ///         FileTypeFilter::new("Images", &["png", "jpg"])?,
+    ///         FileTypeFilter::new("All files", &[])?,
+    ///     ],
+    /// });
+    /// let _path = selection.await??;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn prompt_for_new_path_with_options(
+        &self,
+        options: NewPathPromptOptions,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.platform.prompt_for_new_path_with_options(options)
     }
 
     /// Reveals the specified path at the platform level, such as in Finder on macOS.

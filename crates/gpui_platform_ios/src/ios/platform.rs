@@ -18,9 +18,9 @@ use futures::{
 };
 use gpui::{
     AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
-    WindowParams,
+    ForegroundExecutor, NewPathPromptOptions, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -312,10 +312,9 @@ impl Platform for IosPlatform {
         rx
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        _options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (tx, rx) = oneshot::channel();
         if tx

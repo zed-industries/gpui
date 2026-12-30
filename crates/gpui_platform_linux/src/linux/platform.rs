@@ -16,6 +16,7 @@ use anyhow::{Context as _, anyhow};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use ashpd::desktop::{
     Request,
+    file_chooser::FileFilter,
     inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
@@ -29,13 +30,13 @@ use crate::linux::{
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingModes, WindowingRequest,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, NewPathPromptOptions,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout,
+    WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, Pixels, Point, px};
+use gpui::{BackgroundExecutor, FileTypeFilter, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -580,6 +581,28 @@ impl Drop for LinuxPlatform {
     }
 }
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn portal_file_filter(filter: &FileTypeFilter) -> FileFilter {
+    let mut result = FileFilter::new(filter.name());
+    if filter.extensions().is_empty() {
+        return result.glob("*");
+    }
+
+    // Portal globs are case-sensitive. Match each ASCII letter in either case.
+    for extension in filter.extensions() {
+        let mut pattern = String::from("*.");
+        for ch in extension.chars() {
+            if ch.is_ascii_alphabetic() {
+                pattern.extend(['[', ch.to_ascii_lowercase(), ch.to_ascii_uppercase(), ']']);
+            } else {
+                pattern.push(ch);
+            }
+        }
+        result = result.glob(&pattern);
+    }
+    result
+}
+
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -840,10 +863,10 @@ impl Platform for LinuxPlatform {
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
             .spawn(async move {
-                let title = if options.directories {
-                    "Open Folder"
+                let (title, filters) = if options.directories {
+                    ("Open Folder", &[][..])
                 } else {
-                    "Open File"
+                    ("Open File", options.filters.as_slice())
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
@@ -855,6 +878,7 @@ impl Platform for LinuxPlatform {
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
                     .directory(options.directories)
+                    .filters(filters.iter().map(portal_file_filter))
                     .send()
                     .await
                 {
@@ -887,63 +911,60 @@ impl Platform for LinuxPlatform {
         done_rx
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        directory: &Path,
-        suggested_name: Option<&str>,
+        options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let _ = (done_tx.send(Ok(None)), directory, suggested_name);
+        let _ = (done_tx.send(Ok(None)), options);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let identifier = self.connection.borrow().window_identifier();
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
-            .spawn({
-                let directory = directory.to_owned();
-                let suggested_name = suggested_name.map(|s| s.to_owned());
-
-                async move {
-                    let mut request_builder =
-                        ashpd::desktop::file_chooser::SaveFileRequest::default()
-                            .identifier(identifier.await)
-                            .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
-
-                    if let Some(suggested_name) = suggested_name {
-                        request_builder = request_builder.current_name(suggested_name.as_str());
+            .spawn(async move {
+                let request_builder = match ashpd::desktop::file_chooser::SaveFileRequest::default()
+                    .identifier(identifier.await)
+                    .modal(true)
+                    .title("Save File")
+                    .current_name(options.suggested_name.as_deref())
+                    .filters(options.filters.iter().map(portal_file_filter))
+                    .current_folder(options.directory)
+                {
+                    Ok(builder) => builder,
+                    Err(err) => {
+                        let _ = done_tx.send(Err(err.into()));
+                        return;
                     }
+                };
 
-                    let request = match request_builder.send().await {
-                        Ok(request) => request,
-                        Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
-                            return;
-                        }
-                    };
+                let request = match request_builder.send().await {
+                    Ok(request) => request,
+                    Err(err) => {
+                        let result = match err {
+                            ashpd::Error::PortalNotFound(_) => {
+                                anyhow!(FILE_PICKER_PORTAL_MISSING)
+                            }
+                            err => err.into(),
+                        };
+                        let _ = done_tx.send(Err(result));
+                        return;
+                    }
+                };
 
-                    let result = match request.response() {
-                        Ok(response) => Ok(response
-                            .uris()
-                            .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
-                    };
-                    let _ = done_tx.send(result);
-                }
+                let result = match request.response() {
+                    Ok(response) => Ok(response
+                        .uris()
+                        .first()
+                        .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
+                        .and_then(|uri: url::Url| uri.to_file_path().ok())),
+                    Err(ashpd::Error::Response(_)) => Ok(None),
+                    Err(e) => Err(e.into()),
+                };
+                let _ = done_tx.send(result);
             })
             .detach();
 
@@ -1855,6 +1876,20 @@ mod tests {
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
         Ok(())
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn portal_filters_match_mixed_case_and_extensionless_files() {
+        let filter =
+            portal_file_filter(&FileTypeFilter::new("Sources", &["Rs", "c++", "x_1"]).unwrap());
+        assert_eq!(filter.label(), "Sources");
+        assert_eq!(
+            filter.pattern_filters(),
+            ["*.[rR][sS]", "*.[cC]++", "*.[xX]_1"]
+        );
+        let all = portal_file_filter(&FileTypeFilter::new("All files", &[]).unwrap());
+        assert_eq!(all.pattern_filters(), ["*"]);
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

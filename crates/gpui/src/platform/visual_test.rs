@@ -7,8 +7,8 @@
 
 use crate::{
     ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, Task, WindowAppearance, WindowParams,
+    NewPathPromptOptions, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -164,10 +164,9 @@ impl Platform for VisualTestPlatform {
         rx
     }
 
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        _options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (tx, rx) = oneshot::channel();
         tx.send(Ok(None)).ok();

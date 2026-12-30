@@ -14,8 +14,12 @@ use futures::{
     future::{Either, select},
     lock::Mutex,
 };
-use gpui::{ForegroundExecutor, PathPromptOptions, PromptButton, PromptLevel};
+use gpui::{
+    FileTypeFilter, ForegroundExecutor, NewPathPromptOptions, PathPromptOptions, PromptButton,
+    PromptLevel,
+};
 use gpui_util::ResultExt;
+use itertools::Itertools as _;
 use windows::{
     Win32::{
         Foundation::*,
@@ -250,17 +254,66 @@ pub(crate) fn prompt_for_paths(
 pub(crate) fn prompt_for_new_path(
     owner: Option<Rc<DialogOwner>>,
     executor: &ForegroundExecutor,
-    directory: &Path,
-    suggested_name: Option<&str>,
+    options: NewPathPromptOptions,
 ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
-    let directory = directory.to_owned();
-    let suggested_name = suggested_name.map(str::to_owned);
     show_dialog(owner, executor, move |window| {
-        file_save_dialog(directory, suggested_name, window)
+        file_save_dialog(options, window)
     })
 }
 
+struct DialogFilters {
+    specs: Vec<COMDLG_FILTERSPEC>,
+    // Own the UTF-16 buffers referenced by the specs until the dialog is released.
+    _strings: Vec<(HSTRING, HSTRING)>,
+}
+
+impl DialogFilters {
+    fn for_open(options: &PathPromptOptions) -> Self {
+        // SetFileTypes is incompatible with FOS_PICKFOLDERS.
+        if options.directories {
+            Self::new(&[])
+        } else {
+            Self::new(&options.filters)
+        }
+    }
+
+    fn for_save(filters: &[FileTypeFilter]) -> Self {
+        let mut result = Self::new(filters);
+        if result.specs.is_empty() {
+            result.specs.push(COMDLG_FILTERSPEC {
+                pszName: w!("All files"),
+                pszSpec: w!("*.*"),
+            });
+        }
+        result
+    }
+
+    fn new(filters: &[FileTypeFilter]) -> Self {
+        let mut strings = Vec::with_capacity(filters.len());
+        let mut specs = Vec::with_capacity(filters.len());
+        for filter in filters {
+            let name = HSTRING::from(filter.name());
+            let pattern = if filter.extensions().is_empty() {
+                HSTRING::from("*.*")
+            } else {
+                HSTRING::from(format!("*.{}", filter.extensions().iter().format(";*.")))
+            };
+            specs.push(COMDLG_FILTERSPEC {
+                pszName: PCWSTR::from_raw(name.as_ptr()),
+                pszSpec: PCWSTR::from_raw(pattern.as_ptr()),
+            });
+            strings.push((name, pattern));
+        }
+        Self {
+            specs,
+            _strings: strings,
+        }
+    }
+}
+
 fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<Vec<PathBuf>>> {
+    let filters = DialogFilters::for_open(&options);
+
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let folder_dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
@@ -279,9 +332,12 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
         dialog_options |= FOS_PICKFOLDERS;
     }
 
-    // SAFETY: The dialog copies its label and show_dialog keeps the owner alive through Show.
+    // SAFETY: The dialog copies its label. The filters and owner live through Show.
     unsafe {
         folder_dialog.SetOptions(dialog_options)?;
+        if !filters.specs.is_empty() {
+            folder_dialog.SetFileTypes(&filters.specs)?;
+        }
 
         if let Some(prompt) = options.prompt {
             let prompt: &str = &prompt;
@@ -338,40 +394,71 @@ fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn file_save_dialog(
-    directory: PathBuf,
-    suggested_name: Option<String>,
-    window: HWND,
-) -> Result<Option<PathBuf>> {
+enum SaveExtension {
+    HiddenSuggestion,
+    ExplicitFilters { fallback: Option<PCWSTR> },
+}
+
+fn save_extension(filters: &[FileTypeFilter]) -> SaveExtension {
+    if filters.is_empty() {
+        return SaveExtension::HiddenSuggestion;
+    }
+
+    // SetDefaultExtension enables the selected type's first extension. Windows
+    // restores the original default for *.*, so keep that fallback empty.
+    // All files alone also allows bare names, even if Windows hides extensions.
+    // https://learn.microsoft.com/en-us/windows/win32/shell/common-file-dialog#specifying-file-types-for-a-dialog
+    let has_extensions = filters.iter().any(|filter| !filter.extensions().is_empty());
+    SaveExtension::ExplicitFilters {
+        fallback: has_extensions.then_some(w!("")),
+    }
+}
+
+fn file_save_dialog(options: NewPathPromptOptions, window: HWND) -> Result<Option<PathBuf>> {
+    let filters = DialogFilters::for_save(&options.filters);
+
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    set_dialog_folder(&dialog, &directory)?;
+    set_dialog_folder(&dialog, &options.directory)?;
 
-    if let Some(suggested_name) = suggested_name {
-        // SAFETY: SetFileName and SetDefaultExtension copy the supplied null-terminated strings.
-        unsafe {
-            dialog
-                .SetFileName(&HSTRING::from(&suggested_name))
-                .context("failed to set file name")
-                .log_err();
-            // Only set a default extension when Windows hides extensions; when they are
-            // shown, typing "Makefile" over "a.rs" must stay "Makefile".
-            if let Some(extension) = hidden_extension(&suggested_name) {
+    let suggested_name = options.suggested_name.as_deref();
+    let set_file_name = || {
+        if let Some(name) = suggested_name {
+            // SAFETY: SetFileName copies the supplied null-terminated string.
+            unsafe {
                 dialog
-                    .SetDefaultExtension(&HSTRING::from(extension))
-                    .context("failed to set default extension")
+                    .SetFileName(&HSTRING::from(name))
+                    .context("failed to set file name")
                     .log_err();
+            }
+        }
+    };
+
+    // SAFETY: The filter buffers outlive the dialog. SetDefaultExtension copies its string.
+    unsafe {
+        match save_extension(&options.filters) {
+            SaveExtension::HiddenSuggestion => {
+                set_file_name();
+                if let Some(extension) = suggested_name.and_then(hidden_extension) {
+                    dialog
+                        .SetDefaultExtension(&HSTRING::from(extension))
+                        .context("failed to set default extension")
+                        .log_err();
+                }
+                dialog.SetFileTypes(&filters.specs)?;
+            }
+            SaveExtension::ExplicitFilters { fallback } => {
+                dialog.SetFileTypes(&filters.specs)?;
+                if let Some(extension) = fallback {
+                    dialog.SetDefaultExtension(extension)?;
+                }
+                set_file_name();
             }
         }
     }
 
-    let filters = [COMDLG_FILTERSPEC {
-        pszName: w!("All files"),
-        pszSpec: w!("*.*"),
-    }];
-    // SAFETY: The filters and owner live through Show. GetResult follows a successful Show.
+    // SAFETY: The owner lives through Show. GetResult follows a successful Show.
     let item = unsafe {
-        dialog.SetFileTypes(&filters)?;
         if let Err(error) = dialog.Show(Some(window)) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);
@@ -500,6 +587,80 @@ unsafe extern "system" fn close_dialog(hwnd: HWND, _: LPARAM) -> BOOL {
 mod tests {
     use super::*;
     use futures::FutureExt as _;
+
+    #[test]
+    fn file_types_keep_names_and_patterns_in_order() {
+        let filters = DialogFilters::for_save(&[
+            FileTypeFilter::new("Imágenes", &["jpg", "jpeg"]).unwrap(),
+            FileTypeFilter::new("All files", &[]).unwrap(),
+        ]);
+        assert_eq!(filters.specs.len(), 2);
+        // SAFETY: filters owns the null-terminated strings behind both specs.
+        unsafe {
+            assert_eq!(filters.specs[0].pszName.to_string().unwrap(), "Imágenes");
+            assert_eq!(
+                filters.specs[0].pszSpec.to_string().unwrap(),
+                "*.jpg;*.jpeg"
+            );
+            assert_eq!(filters.specs[1].pszName.to_string().unwrap(), "All files");
+            assert_eq!(filters.specs[1].pszSpec.to_string().unwrap(), "*.*");
+        }
+    }
+
+    #[test]
+    fn only_unfiltered_saves_inherit_a_hidden_suggested_extension() {
+        let images = FileTypeFilter::new("Images", &["jpg", "jpeg"]).unwrap();
+        let all = FileTypeFilter::new("All files", &[]).unwrap();
+        assert!(matches!(
+            save_extension(&[]),
+            SaveExtension::HiddenSuggestion
+        ));
+        for groups in [
+            vec![images.clone()],
+            vec![images.clone(), all.clone()],
+            vec![all.clone(), images],
+        ] {
+            let SaveExtension::ExplicitFilters {
+                fallback: Some(extension),
+            } = save_extension(&groups)
+            else {
+                panic!("concrete filters must enable extension handling");
+            };
+            assert!(!extension.is_null());
+            // SAFETY: The fallback is a static null-terminated string.
+            assert!(unsafe { extension.is_empty() });
+        }
+        assert!(matches!(
+            save_extension(&[all]),
+            SaveExtension::ExplicitFilters { fallback: None }
+        ));
+    }
+
+    #[test]
+    fn only_save_supplies_a_default_filter_and_folder_pickers_ignore_filters() {
+        let mut options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            starting_directory: None,
+            prompt: None,
+            filters: vec![],
+        };
+        assert!(DialogFilters::for_open(&options).specs.is_empty());
+        let save = DialogFilters::for_save(&[]);
+        assert_eq!(save.specs.len(), 1);
+        // SAFETY: The default filter uses a static null-terminated pattern.
+        assert_eq!(unsafe { save.specs[0].pszSpec.to_string().unwrap() }, "*.*");
+
+        options
+            .filters
+            .push(FileTypeFilter::new("Text", &["txt"]).unwrap());
+        assert_eq!(DialogFilters::for_open(&options).specs.len(), 1);
+        options.directories = true;
+        assert!(DialogFilters::for_open(&options).specs.is_empty());
+        options.files = false;
+        assert!(DialogFilters::for_open(&options).specs.is_empty());
+    }
 
     #[test]
     fn task_dialog_cancellation_requires_cancel_button_or_internal_request() {

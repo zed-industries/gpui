@@ -4,8 +4,8 @@ use super::TestPlatform;
 #[cfg(test)]
 use crate::CursorStyle;
 use crate::{
-    DisplayId, PathPromptOptions, PlatformDisplay as _, PromptButton, SharedString,
-    SystemNotification, SystemNotificationResponse, platform::test::TestDisplay,
+    DisplayId, NewPathPromptOptions, PathPromptOptions, PlatformDisplay as _, PromptButton,
+    SharedString, SystemNotification, SystemNotificationResponse, platform::test::TestDisplay,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -21,7 +21,10 @@ struct TestPrompt {
 #[derive(Default)]
 pub(super) struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
-    pub(super) new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
+    pub(super) new_path: VecDeque<(
+        NewPathPromptOptions,
+        oneshot::Sender<Result<Option<PathBuf>>>,
+    )>,
     pub(super) paths: VecDeque<(
         PathPromptOptions,
         oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
@@ -121,13 +124,22 @@ impl TestPlatform {
         &self,
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
-        let (path, tx) = self
+        self.simulate_new_path_prompt_response(|options| select_path(&options.directory));
+    }
+
+    /// Answers the oldest pending Save dialog. Return `None` to cancel.
+    /// Panics if there is no pending Save dialog.
+    pub fn simulate_new_path_prompt_response(
+        &self,
+        select_path: impl FnOnce(&NewPathPromptOptions) -> Option<PathBuf>,
+    ) {
+        let (options, tx) = self
             .prompts
             .borrow_mut()
             .new_path
             .pop_front()
             .expect("no pending new path prompt");
-        tx.send(Ok(select_path(&path))).ok();
+        tx.send(Ok(select_path(&options))).ok();
     }
 
     /// Answers the oldest pending open dialog. Return `None` to cancel.

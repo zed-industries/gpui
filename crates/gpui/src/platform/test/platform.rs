@@ -445,18 +445,14 @@ impl Platform for TestPlatform {
     }
 
     /// Queues the prompt so a test can later answer it through
-    /// [`Self::simulate_new_path_selection`].
+    /// [`Self::simulate_new_path_prompt_response`].
     #[cfg(any(test, feature = "test-support"))]
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        directory: &std::path::Path,
-        _suggested_name: Option<&str>,
+        options: crate::NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<std::path::PathBuf>>> {
         let (tx, rx) = oneshot::channel();
-        self.prompts
-            .borrow_mut()
-            .new_path
-            .push_back((directory.to_path_buf(), tx));
+        self.prompts.borrow_mut().new_path.push_back((options, tx));
         rx
     }
 
@@ -465,10 +461,9 @@ impl Platform for TestPlatform {
     /// cancels the returned receiver instead of leaving it pending
     /// indefinitely.
     #[cfg(not(any(test, feature = "test-support")))]
-    fn prompt_for_new_path(
+    fn prompt_for_new_path_with_options(
         &self,
-        _directory: &std::path::Path,
-        _suggested_name: Option<&str>,
+        _options: crate::NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<std::path::PathBuf>>> {
         oneshot::channel().1
     }

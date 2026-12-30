@@ -498,6 +498,16 @@ pub trait Platform: 'static {
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path_with_options(NewPathPromptOptions {
+            directory: directory.to_owned(),
+            suggested_name: suggested_name.map(SharedString::from),
+            filters: Vec::new(),
+        })
+    }
+    fn prompt_for_new_path_with_options(
+        &self,
+        options: NewPathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
     /// Whether a single path prompt can select both files and directories.
     fn can_select_mixed_files_and_dirs(&self) -> bool {
@@ -3406,7 +3416,73 @@ pub enum TextRenderingMode {
     Grayscale,
 }
 
-/// The options that can be configured for a file dialog prompt
+/// A named group of file extensions for an Open or Save dialog.
+///
+/// Windows and Linux offer the groups separately. macOS combines their content
+/// types into one list and ignores the names. Including an all-files group
+/// removes the restriction on macOS. Always check the selected path yourself
+/// if your application requires a particular file type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTypeFilter {
+    name: SharedString,
+    extensions: Vec<SharedString>,
+}
+
+impl FileTypeFilter {
+    /// Creates a filter from literal extensions without dots, such as "jpg" and
+    /// "jpeg". Pass an empty slice for a named all-files choice.
+    ///
+    /// Returns an error for blank names or control characters. Each extension
+    /// must be nonempty and free of whitespace, dots, glob characters,
+    /// semicolons and characters forbidden in Windows file names.
+    pub fn new(name: impl Into<SharedString>, extensions: &[&str]) -> Result<Self> {
+        let name = name.into();
+        anyhow::ensure!(
+            !name.trim().is_empty() && !name.contains(char::is_control),
+            "invalid file filter name {name:?}"
+        );
+        for &extension in extensions {
+            anyhow::ensure!(
+                !extension.is_empty()
+                    && !extension.contains(char::is_whitespace)
+                    && !extension.contains(char::is_control)
+                    && !extension.contains([
+                        '.', '*', '?', '[', ']', '{', '}', ';', '/', '\\', ':', '<', '>', '"', '|'
+                    ]),
+                "invalid file extension {extension:?}"
+            );
+        }
+        Ok(Self {
+            name,
+            extensions: extensions.iter().copied().map(SharedString::from).collect(),
+        })
+    }
+
+    /// The label shown in the file type chooser.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The literal extensions in this group. An empty slice matches all files.
+    pub fn extensions(&self) -> &[SharedString] {
+        &self.extensions
+    }
+}
+
+/// Options for the Save dialog.
+#[derive(Clone, Debug)]
+pub struct NewPathPromptOptions {
+    /// The initial directory.
+    pub directory: PathBuf,
+    /// The initial file name, if any.
+    pub suggested_name: Option<SharedString>,
+    /// File types to offer. Leave empty for the platform default.
+    /// On Windows, an explicit All files choice allows extensionless names
+    /// even if the suggested name has a hidden extension.
+    pub filters: Vec<FileTypeFilter>,
+}
+
+/// Options for the Open dialog.
 #[derive(Clone, Debug)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
@@ -3420,6 +3496,10 @@ pub struct PathPromptOptions {
     pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// File types to offer. Leave empty for the platform default.
+    /// Folder-only dialogs ignore this field. On Windows and Linux, setting
+    /// `directories` to `true` selects folders only, even when `files` is also `true`.
+    pub filters: Vec<FileTypeFilter>,
 }
 
 /// What kind of prompt styling to show
@@ -3830,6 +3910,36 @@ impl From<String> for ClipboardString {
         Self {
             text: value,
             metadata: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_type_filter_tests {
+    use super::FileTypeFilter;
+
+    #[test]
+    fn filters_accept_literal_extensions_or_all_files() {
+        let filter = FileTypeFilter::new("Sources", &["c++", "H", "x_1", "é"]).unwrap();
+        assert_eq!(filter.name(), "Sources");
+        assert_eq!(filter.extensions(), &["c++", "H", "x_1", "é"]);
+        let all = FileTypeFilter::new("All files", &[]).unwrap();
+        assert!(all.extensions().is_empty());
+    }
+
+    #[test]
+    fn filters_reject_invalid_names_and_patterns() {
+        for name in ["", " ", "\t", "Text\0files", "Text\nfiles"] {
+            assert!(FileTypeFilter::new(name, &[]).is_err());
+        }
+        for extension in [
+            "", ".txt", "tar.gz", "*", "x?", "[a]", "{a,b}", "txt;exe", "a/b", "a\\b", "txt\0",
+            "a:b", "a b", "txt\n", "a<b", "a>b", "a\"b", "a|b",
+        ] {
+            assert!(
+                FileTypeFilter::new("Text", &["txt", extension]).is_err(),
+                "{extension:?}"
+            );
         }
     }
 }
