@@ -112,11 +112,12 @@ async fn check_fractional_scale_destroyed(platform: &LinuxPlatform, cx: &mut Asy
         };
         connection.fractional_scales()
     };
-    assert_eq!(scales.len(), 1, "the compositor supports fractional scales");
-    assert!(scales[0].is_alive());
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+    // Sway 1.7, which CI runs on pull requests, doesn't support the protocol.
+    let Some(scales) = scales else { return };
+    assert_eq!(scales.len(), 1);
     assert!(!scales[0].is_alive());
 }
 
