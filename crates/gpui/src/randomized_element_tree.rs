@@ -1041,7 +1041,8 @@ impl RandomizedElementTree {
         tree
     }
 
-    /// Captures all state that affects rendering and future element IDs.
+    /// Captures the model that is rendered and future element IDs, but not the state that
+    /// elements keep between frames, such as where lists are scrolled to.
     pub fn snapshot(&self) -> RandomizedElementTreeSnapshot {
         self.snapshot.borrow().clone()
     }
@@ -3893,7 +3894,8 @@ mod tests {
         config: RandomizedElementTreeConfig,
         mutation: Option<(usize, RandomizedElementTreeMutation)>,
     ) {
-        let snapshot = persistent_root.read_with(cx, |tree, _| tree.snapshot());
+        let (snapshot, lists) =
+            persistent_root.read_with(cx, |tree, _| (tree.snapshot(), ListPositions::new(tree)));
         let expected_element_ids = snapshot
             .keyed_element_ids()
             .into_iter()
@@ -3904,7 +3906,7 @@ mod tests {
             "persistent frame element IDs diverged from the model for config {config:?}, after \
              mutation {mutation:?}"
         );
-        let reference_scene = draw_fresh_reference(snapshot, cx);
+        let reference_scene = draw_fresh_reference(snapshot, lists, cx);
 
         assert_eq!(
             persistent_scene, reference_scene,
@@ -3912,12 +3914,60 @@ mod tests {
         );
     }
 
+    /// Where a tree's lists are scrolled to, in new handles that hold nothing else a
+    /// list keeps between frames, such as measured item sizes.
+    ///
+    /// Lists keep the position they were last clamped to, so the snapshot, which only
+    /// has the position each list was first given, doesn't determine what is drawn.
+    /// Take the positions before drawing the frame under test: the reference then has to
+    /// clamp them itself, instead of copying the result.
+    struct ListPositions {
+        list_states: FxHashMap<u64, (ListState, u64)>,
+        uniform_list_scroll_handles: FxHashMap<u64, (UniformListScrollHandle, u64)>,
+    }
+
+    impl ListPositions {
+        fn new(tree: &RandomizedElementTree) -> Self {
+            let list_states = tree.list_states.borrow();
+            let uniform_list_scroll_handles = tree.uniform_list_scroll_handles.borrow();
+            Self {
+                list_states: list_states
+                    .iter()
+                    .map(|(id, (state, version))| {
+                        let copy =
+                            ListState::new(state.item_count(), ListAlignment::Top, px(500.0));
+                        copy.scroll_to(state.logical_scroll_top());
+                        (*id, (copy, *version))
+                    })
+                    .collect(),
+                uniform_list_scroll_handles: uniform_list_scroll_handles
+                    .iter()
+                    .map(|(id, (handle, version))| {
+                        let copy = UniformListScrollHandle::new();
+                        let offset = handle.0.borrow().base_handle.offset();
+                        copy.0.borrow().base_handle.set_offset(offset);
+                        (*id, (copy, *version))
+                    })
+                    .collect(),
+            }
+        }
+    }
+
     fn draw_fresh_reference(
         snapshot: RandomizedElementTreeSnapshot,
+        lists: ListPositions,
         cx: &mut TestAppContext,
     ) -> SceneSnapshot {
         let reference_window = cx.open_window(WINDOW_SIZE, move |_, cx| {
-            RandomizedElementTree::from_snapshot_with_entities(snapshot, cx)
+            let tree = RandomizedElementTree::from_snapshot_with_entities(snapshot, cx);
+            let ListPositions {
+                list_states,
+                uniform_list_scroll_handles,
+            } = lists;
+            tree.list_states.replace(list_states);
+            tree.uniform_list_scroll_handles
+                .replace(uniform_list_scroll_handles);
+            tree
         });
         let reference_window = AnyWindowHandle::from(reference_window);
         let scene = draw_window(reference_window, cx);
@@ -3950,6 +4000,74 @@ mod tests {
         }
         cx.update_window(window, |_, window, _| window.remove_window())
             .unwrap();
+    }
+
+    /// A list keeps the position it was clamped to when it can scroll further again,
+    /// instead of returning to the position it was first given.
+    #[gpui::test]
+    fn reference_keeps_clamped_scroll_positions(cx: &mut TestAppContext) {
+        let color = crate::hsla(0., 1., 0.5, 1.);
+        let uniform_list = |item_count| RandomizedMeasuredContent::UniformList {
+            item_count,
+            item_width: 40.0,
+            item_height: 20.0,
+            scroll_offset: 45.0,
+            color,
+        };
+        let list = RandomizedMeasuredContent::List {
+            item_count: 6,
+            item_width: 40.0,
+            item_height: 20.0,
+            scroll_index: 5,
+            color,
+        };
+        // Each case clamps the list with its first height and content, and gives it
+        // room to scroll further with its second.
+        for steps in [
+            [(100.0, uniform_list(2)), (100.0, uniform_list(6))],
+            [(100.0, list.clone()), (10.0, list)],
+        ] {
+            let config = RandomizedElementTreeConfig::new(0, 1);
+            let window = cx.open_window(WINDOW_SIZE, |_, cx| {
+                RandomizedElementTree::new_with_config(config, cx)
+            });
+            let root = window.root(cx).unwrap();
+            let window = AnyWindowHandle::from(window);
+            let mut positions = Vec::new();
+            for (height, measured) in steps {
+                root.update(cx, |tree, cx| {
+                    let style = &mut tree.snapshot.borrow_mut().children[0].style;
+                    style.height = height;
+                    style.padding = 0.0;
+                    style.border_width = 0.0;
+                    style.vertical = true;
+                    style.rich = RandomizedRichLayout {
+                        measured,
+                        ..RandomizedRichLayout::default()
+                    };
+                    cx.notify();
+                });
+                assert_matches_reference(&root, window, cx, config, None);
+                positions.push(root.read_with(cx, |tree, _| {
+                    let offsets = tree.uniform_list_scroll_handles.borrow();
+                    let states = tree.list_states.borrow();
+                    match (offsets.values().next(), states.values().next()) {
+                        (Some((handle, _)), None) => (0, -handle.0.borrow().base_handle.offset().y),
+                        (None, Some((state, _))) => {
+                            let top = state.logical_scroll_top();
+                            (top.item_ix, top.offset_in_item)
+                        }
+                        _ => panic!("expected exactly one list"),
+                    }
+                }));
+            }
+            assert!(
+                positions == [(0, px(8.)); 2] || positions == [(4, px(8.)); 2],
+                "the list wasn't clamped or didn't keep its position: {positions:?}"
+            );
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 
     #[gpui::test]
