@@ -141,6 +141,7 @@ impl TestWindow {
         params: WindowParams,
         platform: Weak<TestPlatform>,
         display: Rc<dyn PlatformDisplay>,
+        appearance: WindowAppearance,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
         let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
@@ -213,7 +214,7 @@ impl TestWindow {
             window_menu_position: None,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
-            appearance: WindowAppearance::Light,
+            appearance,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
@@ -263,6 +264,25 @@ impl TestWindow {
         drop(lock);
         callback(active);
         self.0.lock().active_status_change_callback = Some(callback);
+    }
+
+    /// Applies the platform's appearance and notifies the application if it changed.
+    pub(super) fn set_appearance(&self, appearance: WindowAppearance) {
+        let callback = {
+            let mut state = self.0.lock();
+            if state.appearance == appearance {
+                return;
+            }
+            state.appearance = appearance;
+            state.appearance_change_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0
+                .lock()
+                .appearance_change_callback
+                .get_or_insert(callback);
+        }
     }
 
     /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.

@@ -10469,10 +10469,10 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.platform().expect_window(window.into());
+        let platform = cx.platform();
 
         cx.update(|_| {
-            test_window.simulate_appearance_change(WindowAppearance::Dark);
+            platform.simulate_system_appearance_change(WindowAppearance::Dark);
             assert_eq!(observed_appearance.get(), None);
         });
         cx.run_until_parked();

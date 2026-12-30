@@ -36,6 +36,8 @@ pub struct TestPlatform {
     platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
     quit_callback: super::QuitCallback,
+    system_appearance: Cell<WindowAppearance>,
+    appearance_override: Cell<Option<WindowAppearance>>,
 
     windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
@@ -119,6 +121,8 @@ impl TestPlatform {
             }),
             foreground_executor,
             quit_callback: Default::default(),
+            system_appearance: Cell::new(WindowAppearance::Light),
+            appearance_override: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
@@ -183,7 +187,6 @@ impl TestPlatform {
             .map(TestWindow::from_state)
     }
 
-    #[cfg(feature = "bench-support")]
     pub(crate) fn windows(&self) -> Vec<TestWindow> {
         self.windows
             .borrow()
@@ -191,6 +194,14 @@ impl TestPlatform {
             .filter_map(Weak::upgrade)
             .map(TestWindow::from_state)
             .collect()
+    }
+
+    /// Applies the current appearance to every open window.
+    fn update_window_appearances(&self) {
+        let appearance = self.window_appearance();
+        for window in self.windows() {
+            window.set_appearance(appearance);
+        }
     }
 
     fn pending_frames(&self) -> Vec<WindowId> {
@@ -401,7 +412,14 @@ impl Platform for TestPlatform {
             })
             .or_else(|| self.primary_display())
             .unwrap_or_else(|| Rc::new(TestDisplay::new()));
-        let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
+        let window = TestWindow::new(
+            handle,
+            params,
+            self.weak.clone(),
+            display,
+            self.window_appearance(),
+            renderer,
+        );
         self.windows
             .borrow_mut()
             .insert(handle.window_id(), Rc::downgrade(&window.0));
@@ -409,7 +427,14 @@ impl Platform for TestPlatform {
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        self.appearance_override
+            .get()
+            .unwrap_or_else(|| self.system_appearance.get())
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.appearance_override.set(appearance);
+        self.update_window_appearances();
     }
 
     fn open_url(&self, url: &str) {

@@ -3,12 +3,11 @@
 use super::{TestWindow, TestWindowState};
 use crate::{
     Bounds, Decorations, DisplayId, FileDropEvent, Pixels, PlatformInput, PlatformWindow as _,
-    Point, RequestFrameOptions, WindowVisibility, platform::test::TestDisplay,
+    Point, RequestFrameOptions, WindowInsets, WindowVisibility, platform::test::TestDisplay,
 };
 #[cfg(test)]
 use crate::{
-    KeyDownEvent, NativeViewId, TextInputConfiguration, TextInputStateChange, WindowAppearance,
-    WindowControlArea, WindowInsets,
+    KeyDownEvent, NativeViewId, TextInputConfiguration, TextInputStateChange, WindowControlArea,
 };
 use std::{path::PathBuf, rc::Rc};
 
@@ -136,6 +135,19 @@ impl TestWindow {
         }
     }
 
+    /// Changes the regions that system UI and the keyboard cover, and notifies the application.
+    pub fn simulate_insets_change(&self, insets: WindowInsets) {
+        let callback = {
+            let mut state = self.0.lock();
+            state.insets = insets.clone();
+            state.insets_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(insets);
+            self.0.lock().insets_callback = Some(callback);
+        }
+    }
+
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
         let size = {
@@ -248,18 +260,6 @@ impl TestWindow {
         }
     }
 
-    pub(crate) fn simulate_insets_change(&self, insets: WindowInsets) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.insets = insets.clone();
-            state.insets_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(insets);
-            self.0.lock().insets_callback = Some(callback);
-        }
-    }
-
     pub(crate) fn virtual_keyboard_requests(&self) -> usize {
         self.0.lock().virtual_keyboard_requests
     }
@@ -316,17 +316,6 @@ impl TestWindow {
         drop(lock);
         callback(id);
         self.0.lock().native_view_focused_callback = Some(callback);
-    }
-
-    pub(crate) fn simulate_appearance_change(&self, appearance: WindowAppearance) {
-        let mut lock = self.0.lock();
-        lock.appearance = appearance;
-        let Some(mut callback) = lock.appearance_change_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback();
-        self.0.lock().appearance_change_callback = Some(callback);
     }
 
     /// Returns how many times this window's frame waker has been invoked.

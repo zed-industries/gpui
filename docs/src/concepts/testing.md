@@ -88,6 +88,12 @@ in the element tree without relying on a key binding or pointer coordinates.
   example, `simulate_input("enter")` types five letters instead of pressing
   the Enter key.
 
+To test how your app reacts to the system, use `cx.platform()`. For example,
+`cx.platform().simulate_system_appearance_change(WindowAppearance::Dark)`
+switches every window to dark mode.
+`visual.platform_window().simulate_insets_change(insets)` covers part of one
+window, as a phone's keyboard does.
+
 These helpers simulate input inside GPUI. They don't exercise native input or
 screen-reader integration.
 
