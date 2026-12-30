@@ -687,6 +687,17 @@ impl X11Client {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn ensure_compositor_gpu(&self) {
+        self.0
+            .borrow_mut()
+            .compositor_gpu
+            .get_or_insert(CompositorGpuHint {
+                vendor_id: u32::MAX,
+                device_id: u32::MAX,
+            });
+    }
+
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
     }

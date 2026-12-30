@@ -96,9 +96,12 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
 /// Windows share one GPU context, which goes with the last of them. The next window makes a new
 /// one, still preferring the compositor's GPU.
 async fn check_gpu_context_lifetime(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    // Software compositors report no GPU, which would hide a window that consumes the hint.
+    platform.connection.borrow().ensure_compositor_gpu();
     let gpu_state = || platform.connection.borrow().gpu_state();
     let (has_context, compositor_gpu) = gpu_state();
     assert!(!has_context);
+    assert!(compositor_gpu.is_some());
 
     for _ in 0..2 {
         let first = open_window(cx, point(px(40.), px(40.)), |_| gpui::Empty).await;

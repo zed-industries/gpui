@@ -117,6 +117,12 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.gpu_state(), headless => (false, None))
     }
 
+    /// Sets a compositor GPU that matches no adapter if the display server didn't report one.
+    #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+    pub(crate) fn ensure_compositor_gpu(&self) {
+        dispatch!(self, connection => connection.ensure_compositor_gpu(), headless => {})
+    }
+
     /// The environment this connection was made in, or `None` while headless.
     pub(crate) fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         dispatch!(self, connection => Some(connection.graphical_environment()), headless => None)
