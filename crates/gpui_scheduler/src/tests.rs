@@ -181,6 +181,24 @@ fn dedicated_executor_submits_each_task_directly_to_its_session() {
 }
 
 #[test]
+#[expect(deprecated, reason = "covers the aliases kept for one release")]
+fn deprecated_dedicated_aliases_start_dedicated_sessions() {
+    let runtime = TestRuntime::new(Default::default());
+    let driver = runtime.driver().clone();
+    let foreground = driver.foreground();
+    let foreground_session = foreground.session_id();
+
+    let dedicated = DedicatedExecutor::new(&driver.background());
+    let from_handle = dedicated.spawn(async { 1 });
+    let from_local = foreground.spawn_dedicated(|local| async move { local.session_id() });
+    driver.run();
+
+    assert_eq!(from_handle.now_or_never(), Some(1));
+    let dedicated_session = from_local.now_or_never().unwrap();
+    assert_ne!(dedicated_session, foreground_session);
+}
+
+#[test]
 fn detached_submission_is_not_destroyed_inside_wake_or_executor_drop() {
     struct Unregister {
         lock: Arc<std::sync::Mutex<()>>,
@@ -2151,7 +2169,7 @@ impl Scheduler for ThreadScheduler {
 }
 
 /// Only reached when a dedicated thread fails to do what a test waits for.
-const THREAD_FAILURE_BOUND: Duration = Duration::from_secs(60);
+const THREAD_FAILURE_BOUND: Duration = Duration::from_secs(10);
 
 #[test]
 fn dedicated_thread_exits_when_its_work_is_done() {
@@ -2205,11 +2223,15 @@ fn dedicated_thread_runs_work_queued_before_it_starts() {
     assert!(outputs.try_recv().is_err());
     let body = bodies.lock().pop().unwrap();
     start_thread(body);
-    assert_ne!(
-        outputs.recv_timeout(THREAD_FAILURE_BOUND),
-        Ok(std::thread::current().id())
-    );
+    let worker = outputs.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+    assert_ne!(worker, std::thread::current().id());
     // The thread stays for more work until its executor is dropped.
+    let (output, outputs) = std::sync::mpsc::channel();
+    dedicated
+        .spawn(async move { output.send(std::thread::current().id()).unwrap() })
+        .detach();
+    assert_eq!(outputs.recv_timeout(THREAD_FAILURE_BOUND), Ok(worker));
+    assert!(bodies.lock().is_empty());
     assert!(exits.try_recv().is_err());
     drop(dedicated);
     exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
@@ -2218,6 +2240,50 @@ fn dedicated_thread_runs_work_queued_before_it_starts() {
     drop(background.dedicated().executor());
     let body = bodies.lock().pop().unwrap();
     start_thread(body);
+    exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
+}
+
+#[test]
+fn dedicated_thread_outlives_tasks_whose_destructors_panic() {
+    struct PanicOnDrop(&'static str);
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            std::panic::panic_any(self.0);
+        }
+    }
+
+    // Holds `guard` until the future is dropped, which is after the poll that completes it.
+    fn finishes_holding(guard: PanicOnDrop) -> impl Future<Output = ()> {
+        future::poll_fn(move |_| {
+            let _guard = &guard;
+            Poll::Ready(())
+        })
+    }
+
+    let (background, exits) = ThreadScheduler::reporting_exits();
+    let dedicated = background.dedicated().executor();
+
+    let awaited = dedicated.spawn(finishes_holding(PanicOnDrop("awaited")));
+    let blocking = parking_session();
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        blocking.executor().block_on(awaited)
+    }))
+    .unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"awaited"));
+
+    dedicated
+        .spawn(finishes_holding(PanicOnDrop("detached")))
+        .detach();
+
+    // The thread carries on with its other tasks.
+    let (output, outputs) = std::sync::mpsc::channel();
+    dedicated
+        .spawn(async move { output.send(7).unwrap() })
+        .detach();
+    assert_eq!(outputs.recv_timeout(THREAD_FAILURE_BOUND), Ok(7));
+    assert!(exits.try_recv().is_err());
+    drop(dedicated);
     exits.recv_timeout(THREAD_FAILURE_BOUND).unwrap();
 }
 
@@ -2272,16 +2338,20 @@ fn a_session_that_panics_drops_its_parked_futures_before_late_wakes() {
     assert_eq!(dropped.try_recv(), Ok(worker_id));
 }
 
-/// An executor whose session belongs to a real event loop instead of a
-/// [`TestDriver`], so that blocking parks the thread.
-fn parking_executor() -> LocalExecutor {
-    let scheduler = TestRuntime::new(Default::default()).scheduler().clone();
-    LocalSession::new(scheduler, |_| {}).executor()
+/// A session that belongs to a real event loop instead of a [`TestDriver`],
+/// so that blocking on its executor parks the thread.
+fn parking_session() -> LocalSession {
+    let scheduler = Arc::new(ThreadScheduler {
+        clock: Arc::new(TestClock::new()),
+        spawn_thread: Box::new(|_| unreachable!("blocking starts no thread")),
+    });
+    LocalSession::new(scheduler, |_| {})
 }
 
 #[test]
 fn blocking_parks_until_another_thread_wakes_the_future() {
-    let local = parking_executor();
+    let session = parking_session();
+    let local = session.executor();
     let (parking, on_parking) = std::sync::mpsc::channel();
     let (outer, outer_woken) = oneshot::channel::<i32>();
     let (inner, inner_woken) = oneshot::channel::<i32>();
@@ -2304,7 +2374,8 @@ fn blocking_parks_until_another_thread_wakes_the_future() {
 
 #[test]
 fn blocking_with_a_timeout_returns_the_unfinished_future() {
-    let local = parking_executor();
+    let session = parking_session();
+    let local = session.executor();
     let (wake, woken) = oneshot::channel::<i32>();
     let timed_out = local.block_with_timeout(Duration::from_millis(1), woken);
     let woken = timed_out.err().unwrap();
@@ -2322,7 +2393,8 @@ fn blocking_with_a_timeout_gives_up_on_a_future_that_is_always_awake() {
         cx.waker().wake_by_ref();
         Poll::<()>::Pending
     });
-    let output = parking_executor().block_with_timeout(Duration::ZERO, busy);
+    let session = parking_session();
+    let output = session.executor().block_with_timeout(Duration::ZERO, busy);
     assert!(output.is_err());
 }
 

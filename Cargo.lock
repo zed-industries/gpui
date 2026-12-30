@@ -2315,6 +2315,7 @@ dependencies = [
  "dispatch2",
  "futures",
  "gpui",
+ "gpui_platform_apple",
  "gpui_util",
  "libc",
  "libtest-mimic",

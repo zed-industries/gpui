@@ -5,9 +5,11 @@ are removed.
 
 ## Own the test scheduler with `TestRuntime`
 
-Tests that use `#[gpui::test]`, `#[gpui::property_test]`,
-`TestScheduler::once` or `TestScheduler::many` don't need code changes. If you
-create a scheduler yourself, replace:
+Tests that use `#[gpui::test]` or `#[gpui::property_test]` don't need code
+changes for this. `TestScheduler::once` and `TestScheduler::many` are
+deprecated in favor of `TestRuntime::once` and `TestRuntime::many`, whose
+closures [receive a `TestDriver`](#local-session). If you create a scheduler
+yourself, replace:
 
 ```rust
 let scheduler = Arc::new(TestScheduler::new(config));
@@ -49,7 +51,7 @@ let runtime = TestRuntime::new(TestSchedulerConfig::with_seed(seed));
 let platform = VisualTestPlatform::new(platform, runtime.driver().foreground().into());
 ```
 
-Running a scheduler or creating a local executor for it, such as with
-`foreground()`, now panics on a thread other than the one that created it. To
-submit work from another thread, create the executor on the test's thread and
-send its `to_send()` handle.
+Running tasks and creating a local executor, such as with `foreground()`, now
+go through the [`TestDriver`](#local-session). It is `!Send`, so neither can
+happen on a thread other than the test's. To submit work from another thread,
+create the executor on the test's thread and send its `to_send()` handle.

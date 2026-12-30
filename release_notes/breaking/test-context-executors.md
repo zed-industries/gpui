@@ -35,5 +35,7 @@ let peer = gpui::TestAppContext::builder()
 
 `advance_clock`, `run_until_parked` and `tick` on `BackgroundExecutor` have
 been removed; call `cx.advance_clock(duration)`, `cx.run_until_parked()` and
-`cx.tick()` on `TestAppContext` instead. `run_test` and `run_test_once` pass a
+`cx.tick()` on `TestAppContext` instead. `ForegroundExecutor::block_test` has
+also been removed; replace `executor.block_test(future)` with
+`cx.driver().block_on(future)`. `run_test` and `run_test_once` pass a
 [`gpui_scheduler::TestRuntime`](#test-runtime) to the test function.

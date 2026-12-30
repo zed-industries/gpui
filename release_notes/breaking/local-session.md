@@ -2,23 +2,29 @@ gpui_scheduler, gpui: Local futures now live in `!Send` `LocalSession`s owned
 by the thread that polls them, and `!Send` `TestDriver` drives test sessions in
 place of `Arc<TestScheduler>`. `Scheduler::schedule_local`, `Scheduler::block`,
 `LocalExecutor::new`, `LocalExecutor::for_session`,
-`LocalExecutor::spawn_dedicated`, `LocalExecutor::spawn_with_dispatch`,
-`DedicatedExecutor::new`, `SessionId::new`, `Timer::new`,
+`LocalExecutor::spawn_with_dispatch`, `SessionId::new`, `Timer::new`,
 `Task::from_async_task`, `RunnableMeta::new_with_callers_location`,
 `TestScheduler::allocate_session_id`, `gpui::TimerResolutionGuard`,
 `gpui::ForegroundExecutor::new(dispatcher)`, `gpui_scheduler::Yield`,
-`TestAppBuilder::with_scheduler` and the `advance_clock`, `tick` and
-`run_until_parked` methods on `TestBackgroundExecutorExt` are removed, and
-`Clock` now requires `Send + Sync`.
+`TestAppBuilder::with_scheduler`, `gpui::ForegroundExecutor::block_test` and
+the `advance_clock`, `tick` and `run_until_parked` methods on
+`gpui::BackgroundExecutor` are removed, and `Clock` now requires `Send + Sync`.
+`LocalExecutor::spawn_dedicated` and `DedicatedExecutor::new` are deprecated.
 [Migrate local sessions and test drivers](#migration).
 
 ## Own local futures with `LocalSession` and drive tests with `TestDriver`
 
 Application code that spawns tasks through `App`, `Window`, `ForegroundExecutor`
-or `BackgroundExecutor` and tests using `#[gpui::test]` or
-`#[gpui::property_test]` don't need changes unless they construct custom
-schedulers, platform dispatchers, local executors or shared-scheduler
-`TestAppContext`s directly.
+or `BackgroundExecutor` doesn't need changes unless it constructs custom
+schedulers, platform dispatchers or local executors directly.
+
+Tests using `#[gpui::test]` or `#[gpui::property_test]` need changes if they
+run tasks through an executor, with `cx.executor().run_until_parked()`,
+`advance_clock(d)`, `tick()` or `block_test(future)`, or if they share a
+scheduler between `TestAppContext`s or use `TestScheduler` directly. The
+executor methods have no deprecated aliases, because an executor is `Send` and
+can't reach the `!Send` `TestDriver` that now runs the tasks. The steps are in
+the list at the end.
 
 If you created a `LocalExecutor` (or `gpui::ForegroundExecutor`) directly,
 create a `LocalSession` (or `gpui::ForegroundSession`) on the thread that owns
@@ -36,7 +42,9 @@ session.turn();
 Event loops with separate normal and idle queues can poll each lane with
 `session.turn_kind(TurnKind::Normal)` and `session.turn_kind(TurnKind::Idle)`
 (or `turn_with` / `turn_kind_with` to wrap each poll with task metadata;
-`session.next_idle_turn()` reports the earliest queued idle deadline). Event
+`session.next_idle_turn()` reports the earliest queued idle deadline). An idle
+turn takes work whose timeout has run out first, and otherwise the idle work
+queued first. Event
 loops that drain turns after a single edge-triggered wake can use
 `LocalSession::with_wake(scheduler, wake)` (`LocalSession<Coalesced>`) and check
 `session.rearm_wake() == WakeStatus::Rearmed` before sleeping, or call
@@ -45,11 +53,14 @@ loops that drain turns after a single edge-triggered wake can use
 gives idle work one turn for every three normal turns while both are queued.
 
 Dropping or calling `session.close()` cancels all remaining local tasks on that
-thread. A platform closes its foreground session when it is dropped, which
-also cancels foreground tasks that are parked. Awaiting a
-cancelled `Task` panics, on any thread, so a background task that awaits a
-foreground task across shutdown must use `task.fallible().await` and handle
-`None`.
+thread. Awaiting a cancelled `Task` panics, on any thread, so await
+`task.fallible()` and handle `None` where a task can outlive its session.
+
+A platform closes its foreground session when it is dropped, which also
+cancels foreground tasks that are parked. It closes it with
+`session.close_at_exit()`, so background work that awaits a foreground task
+across quit stays pending until the process exits instead of panicking.
+`task.fallible()` resolves to `None` there too.
 
 If you implement `gpui_scheduler::Scheduler`, remove `schedule_local` and
 `block` (and if you implement `PlatformDispatcher`, remove
@@ -71,10 +82,17 @@ completion `Runnable<RunnableMeta>`), and `RunnableMeta` and `SpawnTime` expose
 read-only `location()`, `spawned()` and `instant()` methods instead of public
 fields. Only `gpui_scheduler` creates `RunnableMeta` and `Task`s now, so
 `RunnableMeta::new_with_callers_location` and `Task::from_async_task` have no
-replacement: spawn through an executor or `Timer::runnable()` instead. Replace
-`local.spawn_with_dispatch(LocalDispatch::WhenIdle { timeout }, future)` with
-`local.spawn_when_idle(timeout, future)`, and with `local.spawn(future)` for
-`LocalDispatch::Normal`.
+replacement: spawn through an executor or `Timer::runnable()` instead.
+
+`LocalExecutor::spawn_with_dispatch(future, dispatch)` has no replacement
+either, because a task's wakes now always go to the session that owns it. If
+`dispatch` sent runnables to your own queue on the executor's thread, create a
+`LocalSession` whose `notify` signals that queue, take one `session.turn()` for
+each notification, and spawn on `session.executor()`.
+
+`DedicatedExecutor::new(&background)` and `local.spawn_dedicated(f)` are
+deprecated. Use `background.dedicated().executor()` and
+`local.background().spawn_dedicated(f)`.
 
 In tests and benchmarks:
 
@@ -85,7 +103,10 @@ In tests and benchmarks:
   work, `clock()` and `rng()`. `TestScheduler::parking_allowed()`,
   `TestScheduler::num_cpus_override()` and the inherent
   `TestScheduler::is_main_thread()` (use `Scheduler::is_main_thread`) are
-  removed, and `TestSchedulerConfig` is now `#[non_exhaustive]`.
+  removed. `TestSchedulerConfig` is now `#[non_exhaustive]`, so replace struct
+  literals such as `TestSchedulerConfig { seed, ..Default::default() }` with
+  `TestSchedulerConfig::with_seed(seed)`, or start from
+  `TestSchedulerConfig::default()` and assign the fields you change.
   `TestScheduler::allocate_session_id` is removed because sessions get their
   IDs when they are created, and `LocalExecutor::session_id()` now needs the
   `test-support` feature.
@@ -103,14 +124,16 @@ In tests and benchmarks:
   with `TestAppContext::builder().with_driver(cx.driver().clone())` (or
   `cx.new_app_builder()` to share runtime ownership).
 - Replace `executor.advance_clock(d)`, `executor.tick()` and
-  `executor.run_until_parked()` on `BackgroundExecutor` with the same methods on
-  `TestAppContext` (or `TestDriver`).
+  `executor.run_until_parked()` on `BackgroundExecutor` with
+  `cx.advance_clock(d)`, `cx.tick()` and `cx.run_until_parked()` on
+  `TestAppContext`. Without a context, call `advance_clock(d)`, `tick()` and
+  `run()` on the `TestDriver`.
+- Replace `foreground.block_test(future)` with `cx.driver().block_on(future)`.
+  Like `block_test`, it keeps running the tasks of every session, including
+  the caller's.
 - `TestBackgroundExecutorExt::simulate_random_delay` and
   `TestScheduler::yield_random` now return `impl Future<Output = ()> + Send + Sync`
   instead of `gpui_scheduler::Yield`.
-- Replace `DedicatedExecutor::new(&background)` with
-  `background.dedicated().executor()`, and `local.spawn_dedicated(...)` with
-  `local.background().spawn_dedicated(...)`.
 - `ThreadedDispatcher::foreground_session` creates a
   `ForegroundSession<Coalesced>` passed to `run_until_idle` and
   `run_ready_main_tasks`. If you only need background work, replace

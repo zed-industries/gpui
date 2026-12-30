@@ -7,6 +7,7 @@ use crate::{
     local_session::{SessionState, inbox::Inbox},
 };
 use std::{
+    any::Any,
     cell::UnsafeCell,
     future::Future,
     marker::PhantomData,
@@ -47,7 +48,8 @@ const SESSION_OWNED: u64 = 1 << 7;
 const AWAITER: u64 = 1 << 8;
 /// `SessionTask::poll_output` is currently updating `TaskHeader::awaiter`.
 const REGISTERING: u64 = 1 << 9;
-/// Catch panics in `start` / `poll` and deliver them to the task's awaiter.
+/// Catch the task's panics on the session's thread and deliver them to its awaiter. See
+/// [`PanicTarget::Awaiter`].
 const PANIC_TO_AWAITER: u64 = 1 << 10;
 
 /// Upper 52 bits count live reachability handles (`SessionTask` + `Waker`s + queued/running turn).
@@ -94,6 +96,11 @@ where
 #[derive(Clone, Copy)]
 pub(crate) enum PanicTarget {
     /// To whoever awaits the task. The session keeps running.
+    ///
+    /// That covers the task's factory, the polls of its future and, on the session's thread, the
+    /// destructors of the three and of an output nobody takes. A destructor's panic reaches the
+    /// awaiter if the future had finished without one, and otherwise goes no further than the
+    /// panic hook.
     Awaiter,
     /// Out of [`LocalSession::turn`].
     Session,
@@ -171,7 +178,7 @@ impl TaskHeader {
     {
         if session.is_closed() {
             drop(future);
-            return SessionTask::cancelled();
+            return SessionTask::cancelled(session.inbox().cancelled());
         }
         let cell = Box::new(TaskCell::<NeverStart, F, F::Output> {
             header: TaskHeader {
@@ -194,7 +201,7 @@ impl TaskHeader {
         // SAFETY: `raw` is a fresh unlinked `TaskCell` belonging to `session` with `SESSION_OWNED` set.
         unsafe { session.link(raw) };
         let task = SessionTask {
-            raw: Some(raw),
+            handle: Handle::Live(raw),
             _marker: PhantomData,
         };
         session.inbox().push(TaskRef(raw));
@@ -214,7 +221,7 @@ impl TaskHeader {
     {
         if inbox.is_closed() {
             drop(start);
-            return SessionTask::cancelled();
+            return SessionTask::cancelled(inbox.cancelled());
         }
         let panic_flag = match panic_target {
             PanicTarget::Awaiter => PANIC_TO_AWAITER,
@@ -239,7 +246,7 @@ impl TaskHeader {
         // SAFETY: `Box::into_raw` is non-null, and `header` is at offset 0 of `#[repr(C)] TaskCell`.
         let raw = unsafe { NonNull::new_unchecked(cell_ptr.cast::<TaskHeader>()) };
         let task = SessionTask {
-            raw: Some(raw),
+            handle: Handle::Live(raw),
             _marker: PhantomData,
         };
         inbox.push(TaskRef(raw));
@@ -314,8 +321,10 @@ impl TaskRef {
         self.0 == raw
     }
 
+    /// Whether the task was cancelled with its future still to drop, which
+    /// must not wait for idle time.
     #[inline]
-    fn needs_normal_teardown(&self) -> bool {
+    pub(super) fn needs_normal_teardown(&self) -> bool {
         // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
         let state = unsafe { self.0.as_ref() }.state.load(Acquire);
         state & CANCELLED != 0 && state & (CLOSING_STAGE | FUTURE_GONE) == 0
@@ -335,10 +344,17 @@ impl TaskRef {
         unsafe { self.0.as_ref() }.metadata
     }
 
-    pub(super) fn run(self, session: &Rc<SessionState>) {
+    /// Takes the task's turn: polls its future, or drops it if the task was cancelled.
+    ///
+    /// # Safety
+    ///
+    /// The task must belong to `session`, which is the case for every `TaskRef` taken from
+    /// `session`'s own inbox.
+    pub(super) unsafe fn run(self, session: &Rc<SessionState>) {
         let this = mem::ManuallyDrop::new(self);
         let raw = this.0;
-        // SAFETY: `LocalSession::run_turn` executes on `session`'s thread and transfers ownership of `self`'s queued `REF_ONE`.
+        // SAFETY: The caller guarantees that the task belongs to `session`, and a `&Rc<SessionState>`
+        // only exists on the session's thread. `this` transfers its `QUEUED` state and `REF_ONE`.
         unsafe { (raw.as_ref().vtable.run)(raw, session) };
     }
 }
@@ -719,6 +735,18 @@ where
         unsafe { *Self::stage_ptr(raw) = Stage::Empty };
     }
 
+    /// Runs a destructor that belongs to the task. With `contain`, which is whether the task's
+    /// panics go to its awaiter, a panic from it is returned instead of unwinding into the session.
+    #[inline]
+    fn drop_contained(contain: bool, destroy: impl FnOnce()) -> Option<Box<dyn Any + Send>> {
+        if contain {
+            panic::catch_unwind(AssertUnwindSafe(destroy)).err()
+        } else {
+            destroy();
+            None
+        }
+    }
+
     /// Unlinks `raw` from `session`, drops its `Stage` in-place, and releases `SESSION_OWNED`.
     ///
     /// # Safety
@@ -765,13 +793,25 @@ where
         };
         let clear_session = if was_linked { SESSION_OWNED } else { 0 };
 
-        header.state.fetch_or(CLOSING_STAGE, AcqRel);
+        let contain = header.state.fetch_or(CLOSING_STAGE, AcqRel) & PANIC_TO_AWAITER != 0;
         let unwind_during_drop = mem::DropGuard::new(raw, |raw| {
             // SAFETY: Caller holds `active_guard`'s `REF_ONE`, and we won `CLOSING_STAGE`.
             unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, UNSTARTED | clear_session) };
         });
-        // SAFETY: `session` witnesses the owning thread after `start`/`poll` finished, so `Stage` is unborrowed.
-        unsafe { Self::drop_stage_in_place(raw) };
+        let drop_panic = Self::drop_contained(contain, || {
+            // SAFETY: `session` witnesses the owning thread after `start`/`poll` finished, so `Stage` is unborrowed.
+            unsafe { Self::drop_stage_in_place(raw) }
+        });
+        let result = match (drop_panic, result) {
+            (None, result) => result,
+            // Dropping its future is part of the task, which therefore panicked after all.
+            (Some(payload), Ok(output)) => {
+                drop(Self::drop_contained(contain, || drop(output)));
+                Err(payload)
+            }
+            // The awaiter gets the task's first panic.
+            (Some(_), Err(payload)) => Err(payload),
+        };
         mem::DropGuard::dismiss(unwind_during_drop);
 
         let state = header.state.load(Acquire);
@@ -790,14 +830,14 @@ where
                 // saw `OUTPUT_READY == 0` and left cleanup of `Stage::Output` to us.
                 // SAFETY: `DETACHED` was set before `OUTPUT_READY`, so `SessionTask` is gone.
                 let abandoned = unsafe { mem::replace(&mut *Self::stage_ptr(raw), Stage::Empty) };
-                drop(abandoned);
+                drop(Self::drop_contained(contain, || drop(abandoned)));
             }
         } else {
             let finish = mem::DropGuard::new(raw, |raw| {
                 // SAFETY: Caller holds `active_guard`'s `REF_ONE`, and we won `CLOSING_STAGE`.
                 unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, UNSTARTED | clear_session) };
             });
-            drop(result);
+            drop(Self::drop_contained(contain, || drop(result)));
             drop(finish);
         }
     }
@@ -897,6 +937,7 @@ where
                 debug_assert_eq!(current & UNSTARTED, UNSTARTED);
                 debug_assert_eq!(current & (CLOSING_STAGE | FUTURE_GONE), 0);
                 let cancelling = current & CANCELLED != 0 || closed;
+                let contain = current & PANIC_TO_AWAITER & !clear_panic != 0;
                 let set = if cancelling {
                     CLOSING_STAGE
                 } else {
@@ -916,7 +957,7 @@ where
                                 // SAFETY: `active_guard` holds `REF_ONE` and we won `CLOSING_STAGE`.
                                 unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, 0) };
                             });
-                            drop(old_stage);
+                            drop(Self::drop_contained(contain, || drop(old_stage)));
                             drop(finish);
                             mem::DropGuard::dismiss(active_guard);
                             // SAFETY: `FUTURE_GONE` is now set, transferring `active_guard`'s `REF_ONE`.
@@ -1056,8 +1097,11 @@ where
             // SAFETY: Caller holds `REF_ONE` or `SESSION_OWNED` until `drop_in_session` returns, and we won `CLOSING_STAGE`.
             unsafe { finish_and_wake_awaiter(raw, FUTURE_GONE, UNSTARTED) };
         });
-        // SAFETY: `session` witnesses the owning thread with no active borrow of `Stage`, and we won `CLOSING_STAGE`.
-        unsafe { Self::drop_stage_in_place(raw) };
+        // A cancelled task has no awaiter that could take the panic.
+        drop(Self::drop_contained(prev & PANIC_TO_AWAITER != 0, || {
+            // SAFETY: `session` witnesses the owning thread with no active borrow of `Stage`, and we won `CLOSING_STAGE`.
+            unsafe { Self::drop_stage_in_place(raw) }
+        }));
         drop(finish);
     }
 
@@ -1353,9 +1397,27 @@ where
     }
 }
 
+/// What awaiting a task does when the task has no output to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cancelled {
+    /// The await panics: the session closed, or the awaiter already took the
+    /// output.
+    AwaitPanics,
+    /// The await stays pending: the session closed with
+    /// [`LocalSession::close_at_exit`](crate::LocalSession::close_at_exit).
+    AwaitPends,
+}
+
+enum Handle {
+    /// Owns one `REF_ONE` of the task.
+    Live(NonNull<TaskHeader>),
+    /// The task resolved, or its session had closed before it was spawned.
+    Resolved(Cancelled),
+}
+
 /// Awaits a task that runs on a session. Dropping it cancels the task.
 pub(crate) struct SessionTask<T> {
-    raw: Option<NonNull<TaskHeader>>,
+    handle: Handle,
     _marker: PhantomData<T>,
 }
 
@@ -1370,32 +1432,45 @@ impl<T: panic::UnwindSafe> panic::UnwindSafe for SessionTask<T> {}
 impl<T: panic::RefUnwindSafe> panic::RefUnwindSafe for SessionTask<T> {}
 
 impl<T> SessionTask<T> {
-    fn cancelled() -> Self {
+    fn cancelled(cancelled: Cancelled) -> Self {
         Self {
-            raw: None,
+            handle: Handle::Resolved(cancelled),
             _marker: PhantomData,
         }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
-        match self.raw {
+        match self.handle {
             // SAFETY: `self` owns 1 `REF_ONE` keeping `raw` alive.
-            Some(raw) => unsafe { raw.as_ref() }.state.load(Acquire) & FUTURE_GONE != 0,
-            None => true,
+            Handle::Live(raw) => unsafe { raw.as_ref() }.state.load(Acquire) & FUTURE_GONE != 0,
+            Handle::Resolved(Cancelled::AwaitPanics | Cancelled::AwaitPends) => true,
+        }
+    }
+
+    /// Gives up the task's `REF_ONE`, if this handle still owns it.
+    fn take_live(&mut self) -> Option<NonNull<TaskHeader>> {
+        match mem::replace(&mut self.handle, Handle::Resolved(Cancelled::AwaitPanics)) {
+            Handle::Live(raw) => Some(raw),
+            resolved @ Handle::Resolved(Cancelled::AwaitPanics | Cancelled::AwaitPends) => {
+                self.handle = resolved;
+                None
+            }
         }
     }
 
     pub(crate) fn detach(mut self) {
-        if let Some(raw) = self.raw.take() {
+        if let Some(raw) = self.take_live() {
             // SAFETY: `self` transfers the unique `SessionTask` handle and its `REF_ONE`.
             unsafe { (raw.as_ref().vtable.detach_task)(raw) };
         }
     }
 
-    /// Resolves to `None` if the task was cancelled. Resumes the task's panic, if any.
-    pub(crate) fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        let Some(raw) = self.raw else {
-            return Poll::Ready(None);
+    /// Resolves to what the await does instead if the task was cancelled, on
+    /// this and every later poll. Resumes the task's panic, if any.
+    pub(crate) fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, Cancelled>> {
+        let raw = match self.handle {
+            Handle::Live(raw) => raw,
+            Handle::Resolved(cancelled) => return Poll::Ready(Err(cancelled)),
         };
         let mut out = Poll::<Option<thread::Result<T>>>::Pending;
         // SAFETY: `self` holds `SessionTask`'s `REF_ONE` on `TaskCell<_, _, T>`, and `out` has matching `T`.
@@ -1403,13 +1478,19 @@ impl<T> SessionTask<T> {
         match out {
             Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
-                self.raw = None;
-                // SAFETY: `poll_output` observed `FUTURE_GONE`, and `self.raw = None` transfers `SessionTask`'s `REF_ONE`.
+                let cancelled = match &result {
+                    Some(Ok(_) | Err(_)) => Cancelled::AwaitPanics,
+                    // The session settled this before it cancelled the task.
+                    // SAFETY: `self` still holds `SessionTask`'s `REF_ONE`, keeping `raw` alive.
+                    None => unsafe { raw.as_ref() }.inbox.cancelled(),
+                };
+                self.handle = Handle::Resolved(cancelled);
+                // SAFETY: `poll_output` observed `FUTURE_GONE`, and replacing `Handle::Live` transfers `SessionTask`'s `REF_ONE`.
                 unsafe { release_finished_ref(raw) };
                 match result {
-                    Some(Ok(output)) => Poll::Ready(Some(output)),
+                    Some(Ok(output)) => Poll::Ready(Ok(output)),
                     Some(Err(payload)) => panic::resume_unwind(payload),
-                    None => Poll::Ready(None),
+                    None => Poll::Ready(Err(cancelled)),
                 }
             }
         }
@@ -1418,7 +1499,7 @@ impl<T> SessionTask<T> {
 
 impl<T> Drop for SessionTask<T> {
     fn drop(&mut self) {
-        if let Some(raw) = self.raw.take() {
+        if let Some(raw) = self.take_live() {
             // SAFETY: `self` transfers the unique `SessionTask` handle and its `REF_ONE`.
             unsafe { (raw.as_ref().vtable.cancel_task)(raw) };
         }

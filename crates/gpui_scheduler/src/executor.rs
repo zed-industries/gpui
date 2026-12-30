@@ -3,7 +3,9 @@ use crate::{Clock, local_session::UnstartedSession};
 use crate::{
     DedicatedOptions, Instant, LocalDispatch, Priority, RunnableMeta, Scheduler, SessionId,
     SystemTime, ThreadPriority, Timer,
-    local_session::{PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask},
+    local_session::{
+        Cancelled, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask,
+    },
 };
 use async_task::Runnable;
 use std::{
@@ -70,8 +72,11 @@ impl LocalExecutor {
         ))
     }
 
-    /// Requests idle polls. Threads without idle time, such as dedicated ones,
-    /// treat them as ordinary local work.
+    /// Requests idle polls. `timeout` is the longest a poll waits for idle time.
+    ///
+    /// A [`Coalesced`](crate::Coalesced) session, such as a dedicated thread's,
+    /// has no idle lane. It ignores `timeout` and, while ordinary work is also
+    /// queued, gives idle work one turn for every three ordinary ones.
     #[track_caller]
     pub fn spawn_when_idle<F>(&self, timeout: Option<Duration>, future: F) -> Task<F::Output>
     where
@@ -132,6 +137,22 @@ impl LocalExecutor {
     #[track_caller]
     pub fn timer(&self, duration: Duration) -> Timer {
         Timer::after(self.scheduler().as_ref(), duration)
+    }
+
+    /// Spawns a closure on a fresh dedicated session. See
+    /// [`BackgroundExecutor::spawn_dedicated`].
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `executor.background().spawn_dedicated(f)` instead"
+    )]
+    #[track_caller]
+    pub fn spawn_dedicated<F, Fut>(&self, f: F) -> Task<Fut::Output>
+    where
+        F: FnOnce(LocalExecutor) -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        self.background().spawn_dedicated(f)
     }
 
     pub fn now(&self) -> Instant {
@@ -403,6 +424,17 @@ pub struct DedicatedExecutor {
 }
 
 impl DedicatedExecutor {
+    /// Starts a dedicated session on `executor`'s scheduler and returns a
+    /// handle that spawns futures onto it.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `executor.dedicated().executor()` instead"
+    )]
+    #[track_caller]
+    pub fn new(executor: &BackgroundExecutor) -> Self {
+        executor.dedicated().executor()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_notify(
         scheduler: Arc<dyn Scheduler>,
@@ -485,9 +517,10 @@ impl DedicatedExecutor {
     /// run without the handle for as long as this executor exists. Awaiting a
     /// task that was cancelled by dropping the executor panics. Use
     /// [`Task::fallible`] to handle that. Worker panics propagate to the task's
-    /// awaiter. A detached or cancelled task has no awaiter, so its panic goes
-    /// no further than the panic hook and the thread carries on with its other
-    /// tasks. Under `TestScheduler`, panics unwind the scheduler itself so
+    /// awaiter, including one from dropping the future after it finished. A
+    /// detached or cancelled task has no awaiter, so its panic goes no further
+    /// than the panic hook and the thread carries on with its other tasks.
+    /// Under `TestScheduler`, panics unwind the scheduler itself so
     /// assertions in detached tasks fail the test.
     #[track_caller]
     pub fn spawn<F>(&self, future: F) -> Task<F::Output>
@@ -511,8 +544,11 @@ impl DedicatedExecutor {
 /// Awaiting a task panics if the task was cancelled, which happens when the
 /// [`LocalSession`](crate::LocalSession) that owns it closes. That includes
 /// awaiting it on another thread. Use [`Task::fallible`] where a task can
-/// outlive its session, such as a background task that awaits a foreground
-/// task during shutdown.
+/// outlive its session.
+///
+/// A session closed with [`LocalSession::close_at_exit`](crate::LocalSession::close_at_exit),
+/// as an application's main thread is at quit, leaves the await pending
+/// instead. Use [`Task::fallible`] to find out that such a task was cancelled.
 #[must_use]
 pub struct Task<T>(TaskState<T>);
 
@@ -621,7 +657,7 @@ impl<T> Future for FallibleTask<T> {
         match &mut self.get_mut().0 {
             FallibleTaskState::Ready(val) => Poll::Ready(val.take()),
             FallibleTaskState::Spawned(task) => Pin::new(task).poll(cx),
-            FallibleTaskState::Session(task) => task.poll_output(cx),
+            FallibleTaskState::Session(task) => task.poll_output(cx).map(Result::ok),
         }
     }
 }
@@ -647,9 +683,15 @@ impl<T> Future for Task<T> {
         match &mut self.get_mut().0 {
             TaskState::Ready(val) => Poll::Ready(val.take().unwrap()),
             TaskState::Spawned(task) => Pin::new(task).poll(cx),
-            TaskState::Session(task) => task
-                .poll_output(cx)
-                .map(|output| output.expect("task was polled after it was cancelled")),
+            TaskState::Session(task) => match task.poll_output(cx) {
+                Poll::Ready(Ok(output)) => Poll::Ready(output),
+                Poll::Ready(Err(Cancelled::AwaitPanics)) => {
+                    panic!("task was polled after it was cancelled")
+                }
+                // Nothing wakes this again: the session is gone and its thread
+                // runs no more tasks.
+                Poll::Ready(Err(Cancelled::AwaitPends)) | Poll::Pending => Poll::Pending,
+            },
         }
     }
 }

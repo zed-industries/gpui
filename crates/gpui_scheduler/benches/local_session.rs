@@ -3,7 +3,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use futures::FutureExt;
 use gpui_scheduler::{
     Clock, DedicatedExecutor, DedicatedOptions, Instant, LocalSession, Priority, Runnable,
-    RunnableMeta, Scheduler, SystemTime, Timer,
+    RunnableMeta, Scheduler, SystemTime, Timer, WakeStatus,
 };
 use std::{
     cell::Cell,
@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     task::{Poll, Waker},
     thread,
@@ -330,6 +330,102 @@ fn bench_cross_thread_wake(c: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+/// A session whose event loop is woken once for a burst of work, as on the
+/// native platforms and on dedicated threads, instead of once for each turn.
+/// Every iteration ends the way such a loop does: it rearms the wake.
+fn bench_coalesced(c: &mut Criterion<BenchMeasurement>) {
+    let mut group = c.benchmark_group("coalesced");
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+
+    let wakes = Arc::new(AtomicU64::new(0));
+    let new_session = || {
+        let wakes = wakes.clone();
+        LocalSession::with_wake(BenchScheduler::new(), move || {
+            wakes.fetch_add(1, Relaxed);
+        })
+    };
+
+    {
+        let session = new_session();
+        let executor = session.executor();
+        let local_value = Rc::new(42usize);
+        let warmup = executor.spawn(async { 0usize });
+        session.turn();
+        assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+        assert_eq!(warmup.now_or_never(), Some(0));
+
+        let report = MetricReport::new();
+        group.bench_function("spawn_and_finish", |b| {
+            report.iter(b, || {
+                let value = local_value.clone();
+                let task = executor.spawn(async move { black_box(*value) });
+                session.turn();
+                assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+                assert_eq!(task.now_or_never(), Some(42));
+            });
+        });
+        println!("coalesced/spawn_and_finish:");
+        report.print("  ");
+    }
+
+    // Each burst wakes every task. A quarter of the tasks in `mixed_lanes` asked
+    // for idle time, which a coalesced session interleaves with the others.
+    for (name, idle_every) in [("slice", None), ("mixed_lanes", Some(4))] {
+        let burst = 64usize;
+        let session = new_session();
+        let executor = session.executor();
+        let polls = Rc::new(Cell::new(0u64));
+        let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+        let tasks = (0..burst)
+            .map(|ix| {
+                let polls = polls.clone();
+                let mut waker_tx = Some(waker_tx.clone());
+                let future = future::poll_fn(move |cx| {
+                    polls.set(polls.get() + 1);
+                    if let Some(tx) = waker_tx.take() {
+                        tx.send(cx.waker().clone()).unwrap();
+                    }
+                    Poll::<()>::Pending
+                });
+                if idle_every.is_some_and(|idle_every| ix % idle_every == 0) {
+                    executor.spawn_when_idle(None, future)
+                } else {
+                    executor.spawn(future)
+                }
+            })
+            .collect::<Vec<_>>();
+        drop(waker_tx);
+        while session.turn() {}
+        assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+        let wakers = waker_rx.try_iter().collect::<Vec<Waker>>();
+        assert_eq!(wakers.len(), burst);
+
+        let report = MetricReport::new();
+        let wakes_before = wakes.load(Relaxed);
+        let bursts = Cell::new(0u64);
+        group.bench_with_input(BenchmarkId::new(name, burst), &burst, |b, _| {
+            report.iter(b, || {
+                let before = polls.get();
+                for waker in &wakers {
+                    waker.wake_by_ref();
+                }
+                while session.turn() {}
+                assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+                debug_assert_eq!(polls.get(), before + burst as u64);
+                bursts.set(bursts.get() + 1);
+            });
+        });
+        // Only the first wake of a burst reaches the event loop.
+        assert_eq!(wakes.load(Relaxed) - wakes_before, bursts.get());
+        println!("coalesced/{name}/{burst}:");
+        report.print("  ");
+        drop((tasks, wakers));
+    }
+
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
@@ -337,6 +433,7 @@ criterion_group! {
     targets = bench_spawn_and_finish,
         bench_wake_and_poll,
         bench_self_wake,
-        bench_cross_thread_wake
+        bench_cross_thread_wake,
+        bench_coalesced
 }
 criterion_main!(benches);

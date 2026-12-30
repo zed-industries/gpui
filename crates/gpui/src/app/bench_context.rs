@@ -1130,9 +1130,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Runs GPUI benchmark teardown.
     ///
-    /// Cancels any timers still armed on the shared dispatcher and drains the
-    /// work that cancellation unblocks so they can't fire during a later
-    /// benchmark; assumes no other `BenchAppContext` is live on this thread.
+    /// Cancels the foreground tasks that are still waiting, then any timers
+    /// still armed on the shared dispatcher, and drains the background work
+    /// that unblocks so none of it can run during a later benchmark; assumes
+    /// no other `BenchAppContext` is live on this thread.
     pub fn teardown(mut self) {
         self.run_until_idle();
         self.update(|cx| {
@@ -1143,11 +1144,14 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let dispatcher = &self.dispatcher;
         let session = &self.foreground_session;
 
+        // Foreground tasks can refer to the app, so they go first, as they do
+        // when a platform shuts down. Otherwise the timers cancelled below
+        // would wake some of them to run without it.
+        session.close();
         drop(self.app);
 
         for _ in 0..100 {
             if dispatcher.cancel_pending_timers() == 0 {
-                session.close();
                 return;
             }
             dispatcher.run_until_idle(session);
@@ -1271,7 +1275,7 @@ impl WindowContext for BenchWindowContext<'_, '_> {
 mod tests {
     #[cfg(feature = "test-support")]
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::{rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     use super::*;
     use crate::PlatformHeadlessRenderer;
@@ -1774,6 +1778,61 @@ mod tests {
         assert!(snapshot.gpu_frame_time.is_empty());
         assert_eq!(snapshot.gpu_vertex_invocations.samples, 0);
         assert_eq!(snapshot.gpu_fragment_invocations.samples, 0);
+    }
+
+    #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn teardown_cancels_parked_foreground_tasks_while_the_app_is_alive() {
+        let _trace_test_guard = TraceTestGuard::new();
+        let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
+        let report = BenchReport::default();
+        let name = "teardown_cancels_parked_foreground_tasks_while_the_app_is_alive";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        let teardowns = Rc::new(Cell::new(0));
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            cx.bench_task(|cx| cx.foreground_executor().spawn(async {}));
+
+            let app = Rc::downgrade(&cx.app.cell);
+            let app_alive_at_drop = Rc::new(Cell::new(None));
+            let polled_after_timer = Rc::new(Cell::new(false));
+            // Teardown cancels the timer, which wakes this task.
+            let timer = cx.background_executor().timer(Duration::from_secs(3600));
+            cx.foreground_executor()
+                .spawn({
+                    let on_drop = gpui_util::defer({
+                        let app_alive_at_drop = app_alive_at_drop.clone();
+                        move || app_alive_at_drop.set(Some(app.strong_count() > 0))
+                    });
+                    let polled_after_timer = polled_after_timer.clone();
+                    async move {
+                        let _on_drop = on_drop;
+                        timer.await;
+                        polled_after_timer.set(true);
+                    }
+                })
+                .detach();
+            cx.run_until_idle();
+            assert_eq!(app_alive_at_drop.get(), None);
+
+            cx.teardown();
+            assert!(!polled_after_timer.get());
+            assert_eq!(app_alive_at_drop.get(), Some(true));
+            teardowns.set(teardowns.get() + 1);
+        });
+        assert!(teardowns.get() > 0);
     }
 
     #[test]

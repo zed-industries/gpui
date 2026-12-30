@@ -1,4 +1,5 @@
 use crate::events::EventListenerHandle;
+use crate::idle_timeout::idle_request_timeout_millis;
 use futures::task::AtomicWaker;
 use gpui::{
     ForegroundExecutor, ForegroundSession, LocalDispatch, NextIdleTurn, PlatformDispatcher,
@@ -173,8 +174,9 @@ impl WebSessionSlot {
     }
 
     /// Keeps at most one `requestIdleCallback` armed on `window`, configured for
-    /// the session's earliest pending idle deadline so `TurnKind::Idle`'s
-    /// earliest-deadline-first pop order always matches the browser timeout.
+    /// the session's earliest pending idle deadline. When the browser gives up
+    /// waiting for idle time, that deadline has passed, and `TurnKind::Idle`
+    /// takes the work it belongs to first.
     fn sync_idle_callback(self: &Arc<Self>, window: &web_sys::Window) {
         debug_assert_eq!(std::thread::current().id(), self.main_thread_id);
         // SAFETY: Only called on `self.main_thread_id`; borrow ends immediately.
@@ -256,7 +258,7 @@ impl WebSessionSlot {
             NextIdleTurn::Deadline(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let options = web_sys::IdleRequestOptions::new();
-                options.set_timeout(remaining.as_millis().min(u32::MAX as u128) as u32);
+                options.set_timeout(idle_request_timeout_millis(remaining));
                 window.request_idle_callback_with_options(&callback_fn, &options)
             }
             NextIdleTurn::Untimed => window.request_idle_callback(&callback_fn),
@@ -671,9 +673,13 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
                 )
                 .ok();
         }
-        MainThreadItem::ForegroundTurn { slot, dispatch } => {
-            schedule_foreground_turn(window, slot, dispatch);
-        }
+        // A turn requested by a worker has already waited for the mailbox to
+        // drain, so take it here instead of behind another timer, which the
+        // browser also throttles in a hidden tab.
+        MainThreadItem::ForegroundTurn { slot, dispatch } => match dispatch {
+            LocalDispatch::Normal => slot.run_normal_turn(window),
+            LocalDispatch::WhenIdle { timeout: _ } => slot.sync_idle_callback(window),
+        },
     }
 }
 

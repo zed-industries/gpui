@@ -6,7 +6,7 @@ use crate::{
     Clock, Instant, LocalDispatch, Priority,
     local_session::{
         Lifetime, SessionState,
-        task::{PanicTarget, SessionTask, TaskHeader, TaskRef},
+        task::{Cancelled, PanicTarget, SessionTask, TaskHeader, TaskRef},
     },
 };
 use std::{
@@ -59,7 +59,9 @@ impl Lane {
 pub enum TurnKind {
     /// Work queued with [`LocalDispatch::Normal`], in order.
     Normal,
-    /// Work queued with [`LocalDispatch::WhenIdle`], earliest timeout first.
+    /// Work queued with [`LocalDispatch::WhenIdle`]. Work whose timeout has
+    /// run out goes first, earliest timeout first, and the rest follows in
+    /// order. A task that asks for another turn goes behind what is queued.
     Idle,
 }
 
@@ -69,7 +71,8 @@ pub(super) enum PopKind {
     Any,
     /// Work queued with [`LocalDispatch::Normal`], in order.
     Normal,
-    /// Work queued with [`LocalDispatch::WhenIdle`], earliest timeout first.
+    /// Work queued with [`LocalDispatch::WhenIdle`]: what has run out of its
+    /// timeout, earliest timeout first, then the rest in order.
     Idle,
 }
 
@@ -113,12 +116,17 @@ pub(super) enum NotifyCall {
 }
 
 impl NotifyCall {
+    /// Makes the call, which `inbox` asked for, outside of its lock.
     #[inline]
-    pub(super) fn fire(self) {
+    pub(super) fn fire(self, inbox: &Inbox) {
         match self {
             Self::None => {}
             Self::PerTurn(notify, dispatch) => notify(dispatch),
-            Self::Wake(wake) => wake(),
+            Self::Wake(wake) => {
+                let wake_failed = mem::DropGuard::new(inbox, |inbox| inbox.wake_failed());
+                wake();
+                mem::DropGuard::dismiss(wake_failed);
+            }
         }
     }
 }
@@ -194,23 +202,49 @@ impl TurnQueue {
         }
     }
 
+    /// `idle_now` is the time to hold idle timeouts against, which only
+    /// [`PopKind::Idle`] needs.
     #[inline]
-    fn pop(&mut self, kind: PopKind) -> Option<TaskRef> {
+    fn pop(&mut self, kind: PopKind, idle_now: Option<Instant>) -> Option<TaskRef> {
         match kind {
             PopKind::Normal => self.normal.pop_front().map(|(_, task)| task),
-            PopKind::Idle => {
-                if let Some(((_, order), task)) = self.idle_timed_by_deadline.pop_first() {
-                    self.idle_timed_by_order.remove(&order);
-                    return Some(task);
-                }
-                self.idle_untimed.pop_front().map(|(_, task)| task)
-            }
+            PopKind::Idle => self.pop_idle(idle_now),
             PopKind::Any => {
                 if self.idle_untimed.is_empty() && self.idle_timed_by_deadline.is_empty() {
                     return self.normal.pop_front().map(|(_, task)| task);
                 }
                 self.pop_any_mixed()
             }
+        }
+    }
+
+    /// Takes the idle work whose timeout ran out first, and without any, the
+    /// idle work queued first. Taking the earliest timeout regardless would
+    /// let a timed task that queues itself again on every poll, each time
+    /// with a new timeout, keep untimed work from ever running.
+    fn pop_idle(&mut self, now: Option<Instant>) -> Option<TaskRef> {
+        if let Some(earliest) = self.idle_timed_by_deadline.first_entry()
+            && now.is_some_and(|now| earliest.key().0 <= now)
+        {
+            let ((_, order), task) = earliest.remove_entry();
+            self.idle_timed_by_order.remove(&order);
+            return Some(task);
+        }
+        let untimed = self.idle_untimed.front().map(|&(order, _)| order);
+        let timed = self
+            .idle_timed_by_order
+            .first_key_value()
+            .map(|(&order, _)| order);
+        let timed_is_first = match (timed, untimed) {
+            (Some(timed), Some(untimed)) => timed < untimed,
+            (Some(_), None) => true,
+            (None, Some(_) | None) => false,
+        };
+        if timed_is_first {
+            let (order, deadline) = self.idle_timed_by_order.pop_first()?;
+            self.idle_timed_by_deadline.remove(&(deadline, order))
+        } else {
+            self.idle_untimed.pop_front().map(|(_, task)| task)
         }
     }
 
@@ -335,6 +369,9 @@ struct Queue {
     /// Tracks whether any [`SessionHandle`] is alive to submit new work.
     handles: Weak<HandleGuard>,
     phase: Phase,
+    /// What awaiting a cancelled task of this session does, which the close
+    /// that cancels them settles before it cancels the first.
+    cancelled: Cancelled,
 }
 
 /// What a session finds when it looks for work.
@@ -387,6 +424,7 @@ impl Inbox {
                 messages: TurnQueue::default(),
                 handles: Weak::new(),
                 phase,
+                cancelled: Cancelled::AwaitPanics,
             }),
             clock,
             lifetime,
@@ -428,10 +466,25 @@ impl Inbox {
         };
         let action = {
             let mut queue = self.queue.lock();
+            // Cancelling a task that is already queued promotes it under this
+            // lock. A cancel that came between the read above and this lock
+            // found nothing to promote, so look again now that the lock
+            // orders this push after it.
+            let (dispatch, lane) = match lane {
+                Lane::Normal => (dispatch, lane),
+                Lane::Idle { deadline: _ } => {
+                    if task.needs_normal_teardown() {
+                        (LocalDispatch::Normal, Lane::Normal)
+                    } else {
+                        (dispatch, lane)
+                    }
+                }
+            };
             let Queue {
                 messages,
                 handles: _,
                 phase,
+                cancelled: _,
             } = &mut *queue;
             match phase {
                 Phase::PerTurnOpen(notify) | Phase::PerTurnClosing(notify) => {
@@ -455,7 +508,7 @@ impl Inbox {
             }
         };
         match action {
-            Ok(call) => call.fire(),
+            Ok(call) => call.fire(self),
             Err(task) => drop(task),
         }
     }
@@ -469,6 +522,7 @@ impl Inbox {
                 messages,
                 handles: _,
                 phase,
+                cancelled: _,
             } = &mut *queue;
             match phase {
                 Phase::PerTurnOpen(notify) => {
@@ -489,13 +543,21 @@ impl Inbox {
                 | Phase::Closed => NotifyCall::None,
             }
         };
-        call.fire();
+        call.fire(self);
     }
 
     pub(super) fn next(&self, kind: PopKind) -> Next {
+        // Read before locking, so that a clock can take locks of its own.
+        let idle_now = match (kind, &self.clock) {
+            (PopKind::Idle, Some(clock)) => Some(clock.now()),
+            (PopKind::Idle, None) | (PopKind::Any | PopKind::Normal, _) => None,
+        };
         let mut queue = self.queue.lock();
         match &queue.phase {
-            Phase::PerTurnOpen(_) => queue.messages.pop(kind).map_or(Next::Empty, Next::Task),
+            Phase::PerTurnOpen(_) => queue
+                .messages
+                .pop(kind, idle_now)
+                .map_or(Next::Empty, Next::Task),
             Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 debug_assert_eq!(kind, PopKind::Any);
                 queue
@@ -517,6 +579,15 @@ impl Inbox {
     #[inline]
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Acquire)
+    }
+
+    /// What awaiting a cancelled task of this session does.
+    ///
+    /// Call this only after observing the cancellation, whether as
+    /// [`Self::is_closed`] or in the task's state. Before the session starts
+    /// to close, the answer can still change.
+    pub(super) fn cancelled(&self) -> Cancelled {
+        self.queue.lock().cancelled
     }
 
     /// Returns the number of turns currently queued in the inbox.
@@ -562,6 +633,7 @@ impl Inbox {
             messages,
             handles,
             phase,
+            cancelled: _,
         } = &mut *queue;
         match phase {
             Phase::WakeArmed(_) | Phase::WakePending(_) => {
@@ -601,6 +673,7 @@ impl Inbox {
             messages,
             handles,
             phase,
+            cancelled: _,
         } = &mut *queue;
         match phase {
             Phase::WakeArmed(_) | Phase::WakePending(_) => {
@@ -634,6 +707,24 @@ impl Inbox {
                 unreachable!("rearm_or_wake is only callable on Coalesced sessions")
             }
         }
+    }
+
+    /// Lets the next submission call `wake` again after a call to it panicked. The event loop
+    /// may never have heard of that call, and no submission wakes it while a wake is taken to be
+    /// in flight.
+    #[cold]
+    fn wake_failed(&self) {
+        let mut queue = self.queue.lock();
+        queue.phase = match mem::replace(&mut queue.phase, Phase::Draining) {
+            Phase::WakePending(wake) => Phase::WakeArmed(wake),
+            // A closing session is not submitted to again, and its owner closes it at the latest.
+            same @ (Phase::PerTurnOpen(_)
+            | Phase::PerTurnClosing(_)
+            | Phase::WakeArmed(_)
+            | Phase::WakeClosing(_)
+            | Phase::Draining
+            | Phase::Closed) => same,
+        };
     }
 
     /// Whether nothing is queued and no [`SessionHandle`] can queue anything.
@@ -683,6 +774,7 @@ impl Inbox {
             messages,
             handles,
             phase,
+            cancelled: _,
         } = &mut *queue;
         let may_be_finished = handles.strong_count() == 0 && messages.is_empty();
         if !may_be_finished {
@@ -710,7 +802,10 @@ impl Inbox {
 
     /// Drops everything the session owns, including what those destructors
     /// submit, then rejects further messages and drops the notifier.
-    pub(super) fn close(&self, drop_tasks: impl FnMut() -> DroppedTasks) {
+    ///
+    /// `cancelled` is what awaiting one of this session's tasks does from now
+    /// on. A close that is already under way or done keeps its own answer.
+    pub(super) fn close(&self, cancelled: Cancelled, drop_tasks: impl FnMut() -> DroppedTasks) {
         self.accepts_output.store(false, Release);
         let notifier = {
             let mut queue = self.queue.lock();
@@ -719,7 +814,10 @@ impl Inbox {
                 | Phase::PerTurnClosing(_)
                 | Phase::WakeArmed(_)
                 | Phase::WakePending(_)
-                | Phase::WakeClosing(_)) => notifier,
+                | Phase::WakeClosing(_)) => {
+                    queue.cancelled = cancelled;
+                    notifier
+                }
                 Phase::Draining => return,
                 Phase::Closed => {
                     queue.phase = Phase::Closed;
@@ -777,7 +875,7 @@ struct HandleGuard(Arc<Inbox>);
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        self.0.notify_if_maybe_finished().fire();
+        self.0.notify_if_maybe_finished().fire(&self.0);
     }
 }
 
@@ -805,6 +903,7 @@ impl SessionHandle {
 
     /// Cancels every task. Their futures are dropped in the session's next turn.
     pub(crate) fn cancel_all(self) {
-        self.0.0.start_closing().fire();
+        let inbox = &self.0.0;
+        inbox.start_closing().fire(inbox);
     }
 }

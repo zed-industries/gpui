@@ -23,8 +23,9 @@ Remove it from your dependency features. `gpui_platform_web` still uses
 Applications can keep using `executor.dedicated().spawn(...)` or `.executor()`.
 Dedicated task outputs still require `Send` but no longer need `Sync`.
 On real workers, panics propagate to the task's awaiter rather than stopping
-the session. Under `TestScheduler`, panics unwind the scheduler so detached
-tasks cannot silently swallow failed assertions.
+the session, including a panic from dropping the task's future. Under
+`TestScheduler`, panics unwind the scheduler so detached tasks cannot silently
+swallow failed assertions.
 
 Dropping a `DedicatedExecutor` still cancels its unfinished tasks, including
 detached ones. If a task is waiting for an external wake, its destructors now

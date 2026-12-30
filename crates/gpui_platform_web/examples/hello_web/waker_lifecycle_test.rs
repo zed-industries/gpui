@@ -1,13 +1,17 @@
 //! Exercises document-owned foreground wake delivery with real browser workers.
 //!
 //! The browser harness hides and restores the document while background tasks
-//! post foreground work through the production dispatcher.
+//! post foreground work through the production dispatcher. It also watches the
+//! timers and idle callbacks that the dispatcher arms for those turns.
 
 use gpui::{BackgroundExecutor, ForegroundExecutor};
 use gpui_platform_web::{WebDispatcher, WebForegroundSession};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 use wasm_bindgen::prelude::*;
 
@@ -20,6 +24,7 @@ pub struct WakerLifecycle {
     background: BackgroundExecutor,
     submitted: Arc<AtomicUsize>,
     delivered: Arc<AtomicUsize>,
+    idle_delivered: Arc<AtomicUsize>,
 }
 
 impl Default for WakerLifecycle {
@@ -43,6 +48,7 @@ impl WakerLifecycle {
             background,
             submitted: Arc::new(AtomicUsize::new(0)),
             delivered: Arc::new(AtomicUsize::new(0)),
+            idle_delivered: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -74,5 +80,21 @@ impl WakerLifecycle {
 
     pub fn delivered(&self) -> usize {
         self.delivered.load(Ordering::SeqCst)
+    }
+
+    /// Queues idle work on the window thread that stops waiting for idle
+    /// time after `timeout_micros`.
+    pub fn spawn_when_idle(&self, timeout_micros: u32) {
+        let delivered = self.idle_delivered.clone();
+        let timeout = Duration::from_micros(timeout_micros.into());
+        self.foreground
+            .spawn_when_idle(Some(timeout), async move {
+                delivered.fetch_add(1, Ordering::SeqCst);
+            })
+            .detach();
+    }
+
+    pub fn idle_delivered(&self) -> usize {
+        self.idle_delivered.load(Ordering::SeqCst)
     }
 }

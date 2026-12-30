@@ -11,7 +11,7 @@ mod tests;
 
 pub(crate) use inbox::SessionHandle;
 pub use inbox::{NextIdleTurn, TurnKind, WakeStatus};
-pub(crate) use task::{PanicTarget, SessionTask};
+pub(crate) use task::{Cancelled, PanicTarget, SessionTask};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::Clock;
@@ -103,7 +103,9 @@ impl<M: NotifyMode> UnstartedSession<M> {
     fn from_inbox(inbox: Arc<Inbox>) -> (SessionHandle, Self) {
         let handle = inbox.handle();
         let unstarted = Self {
-            inbox: DropGuard::new(inbox, |inbox| inbox.close(|| DroppedTasks::None)),
+            inbox: DropGuard::new(inbox, |inbox| {
+                inbox.close(Cancelled::AwaitPanics, || DroppedTasks::None)
+            }),
             _mode: PhantomData,
         };
         (handle, unstarted)
@@ -334,7 +336,12 @@ impl LocalSession<PerTurn> {
     /// `notify` is called once for each turn the session needs, with the policy
     /// to schedule that turn with. It can be called on any thread, including
     /// inside a wake callback or a turn, so it must not block or take the turn
-    /// itself. The session drops it when it closes.
+    /// itself. The session drops it when it closes, but a call that another
+    /// thread had already begun can still arrive after [`Self::close`] returns.
+    ///
+    /// `notify` should not panic. A panic unwinds into whatever queued the turn,
+    /// such as a [`Waker::wake`](std::task::Waker::wake) on another thread, and
+    /// the turn stays queued without the event loop having heard of it.
     ///
     /// The session stays open without work, until it is dropped or [closed](Self::close).
     pub fn new(
@@ -401,6 +408,12 @@ impl LocalSession<Coalesced> {
     /// the inbox is empty, or [`Self::rearm_or_wake`] when yielding back to an
     /// event loop while work may remain. `wake` may be called from any thread,
     /// including while a task is being polled, and must not block on the session.
+    /// A call that another thread had already begun can still arrive after
+    /// [`Self::close`] returns.
+    ///
+    /// `wake` should not panic. A panic unwinds into whatever queued the work,
+    /// such as a [`Waker::wake`](std::task::Waker::wake) on another thread. The
+    /// work stays queued, and the next submission calls `wake` again.
     ///
     /// [`LocalDispatch::WhenIdle`] work has no idle lane of its own here and its
     /// timeout is ignored. Turns take it at a low priority instead: while
@@ -436,7 +449,7 @@ impl LocalSession<Coalesced> {
     /// `wake` to schedule another slice when work remains.
     pub fn rearm_or_wake(&self) {
         match self.0.inbox.rearm_or_wake(self.close_when_unused()) {
-            RearmOrWake::Done(call) => call.fire(),
+            RearmOrWake::Done(call) => call.fire(&self.0.inbox),
             RearmOrWake::Unused => self.close(),
         }
     }
@@ -496,7 +509,9 @@ impl<M: NotifyMode> LocalSession<M> {
                 let task = DropGuard::new(task, |task| state.inbox.push(task));
                 let guard = around(task.metadata());
                 let task = DropGuard::dismiss(task);
-                task.run(&state);
+                // SAFETY: `task` came out of `state`'s inbox, which only holds tasks spawned on
+                // that inbox, and those belong to `state`.
+                unsafe { task.run(&state) };
                 drop(guard);
                 drop(state);
                 self.0.end_turn();
@@ -535,8 +550,25 @@ impl<M: NotifyMode> LocalSession<M> {
     ///
     /// Awaiting one of the cancelled [`Task`](crate::Task)s panics, on any
     /// thread, unless the awaiter used [`Task::fallible`](crate::Task::fallible).
+    /// [`Self::close_at_exit`] leaves it pending instead.
     pub fn close(&self) {
-        self.0.close();
+        self.0.close(Cancelled::AwaitPanics);
+    }
+
+    /// Closes the session like [`Self::close`], except that awaiting one of its
+    /// [`Task`](crate::Task)s stays pending instead of panicking. That holds
+    /// for the tasks this cancels and for tasks spawned on the session later.
+    /// [`Task::fallible`](crate::Task::fallible) still resolves to `None`.
+    ///
+    /// Use this where the session's thread stops running tasks for good while
+    /// other threads keep going, such as an application's main thread at quit.
+    /// Work on those threads that awaits a task of this session then stalls
+    /// until the process exits, where [`Self::close`] would make it panic.
+    ///
+    /// Does nothing to a session that is already closed or closing, whose
+    /// awaiters keep panicking.
+    pub fn close_at_exit(&self) {
+        self.0.close(Cancelled::AwaitPends);
     }
 }
 
@@ -667,7 +699,7 @@ impl SessionState {
             Lifetime::Owner => {}
             Lifetime::Work => {
                 if self.is_out_of_work() {
-                    self.close();
+                    self.close(Cancelled::AwaitPanics);
                 }
             }
         }
@@ -682,15 +714,15 @@ impl SessionState {
                     && self.tasks.get().is_empty()
                     && self.inbox.is_unused()
                 {
-                    self.close();
+                    self.close(Cancelled::AwaitPanics);
                 }
             }
         }
     }
 
-    fn close(&self) {
+    fn close(&self, cancelled: Cancelled) {
         self.closed.set(true);
-        self.inbox.close(|| {
+        self.inbox.close(cancelled, || {
             let mut dropped = DroppedTasks::None;
             while let Some(head) = self.tasks.get().head {
                 // SAFETY: `head` was linked into `self.tasks` with `SESSION_OWNED` on `self`.

@@ -56,7 +56,7 @@ impl MainThreadSession {
     /// # Safety
     ///
     /// `info` must be the `Rc::as_ptr(&state)` pointer installed on the main thread
-    /// by `AppleForegroundSession::with_slice_budget` for a source or observer that
+    /// by `AppleForegroundSession::with_budget` for a source or observer that
     /// has not yet been invalidated by `AppleForegroundSession::drop`.
     unsafe fn retain_from_info(info: *const c_void) -> Rc<Self> {
         let ptr = info.cast::<Self>();
@@ -141,11 +141,16 @@ pub struct AppleForegroundSession {
 
 impl AppleForegroundSession {
     pub fn new() -> Self {
-        Self::with_slice_budget(FOREGROUND_SLICE_BUDGET)
+        Self::with_budget(FOREGROUND_SLICE_BUDGET)
     }
 
-    #[doc(hidden)]
+    /// Creates a session that yields to the run loop after `slice_budget`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_slice_budget(slice_budget: Duration) -> Self {
+        Self::with_budget(slice_budget)
+    }
+
+    fn with_budget(slice_budget: Duration) -> Self {
         assert!(
             NSThread::isMainThread_class(),
             "AppleForegroundSession must be created on the main thread"
@@ -238,7 +243,7 @@ impl Drop for AppleForegroundSession {
     fn drop(&mut self) {
         debug_assert!(NSThread::isMainThread_class());
         self.waker.invalidate_source();
-        // SAFETY: `self.entry_observer` was created with `+1` ownership in `with_slice_budget`
+        // SAFETY: `self.entry_observer` was created with `+1` ownership in `with_budget`
         // and has not been released yet; invalidating on the main thread detaches it from
         // all `CFRunLoop` modes synchronously before `CFRelease` and before `self._state` drops.
         unsafe {

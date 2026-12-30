@@ -17,8 +17,8 @@ use crate::{
     Clock, Coalesced, Instant, LocalDispatch, LocalExecutor, LocalSession, NextIdleTurn, PerTurn,
     Scheduler, SessionId, TestClock, TestRuntime, WakeStatus,
     local_session::{
-        Lifetime, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask, ThreadHost,
-        TurnKind,
+        Cancelled, Lifetime, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask,
+        ThreadHost, TurnKind,
         inbox::{Inbox, PopKind},
     },
 };
@@ -72,7 +72,7 @@ enum HandlePoll {
     Pending,
     Output,
     Panicked,
-    Cancelled,
+    Cancelled(Cancelled),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +130,7 @@ enum Op {
     RearmWake,
     RearmOrWake,
     /// Closes the session, or drops its seed.
-    Close,
+    Close(Cancelled),
 }
 
 /// What a scripted future does.
@@ -267,6 +267,9 @@ struct Model {
     /// Started tasks whose futures the session holds, oldest first.
     started: Vec<TaskId>,
     tasks: Vec<ModelTask>,
+    /// What awaiting a cancelled task does, which is settled when the session
+    /// starts to close.
+    cancelled: Cancelled,
     /// Whether the session is still a seed.
     seed: bool,
     /// Whether the session exists, which it never does if its seed is dropped.
@@ -296,6 +299,7 @@ impl Model {
             normal_streak: 0,
             started: Vec::new(),
             tasks: Vec::new(),
+            cancelled: Cancelled::AwaitPanics,
             seed,
             session: !seed,
             // A seed comes with a handle.
@@ -397,9 +401,14 @@ impl Model {
             }
             Op::RearmWake => self.rearm_wake(),
             Op::RearmOrWake => self.rearm_or_wake(),
-            Op::Close => {
-                self.seed = false;
-                self.close();
+            Op::Close(cancelled) => {
+                // A dropped seed closes without a session to say how.
+                let cancelled = if mem::take(&mut self.seed) {
+                    Cancelled::AwaitPanics
+                } else {
+                    *cancelled
+                };
+                self.close(cancelled);
             }
         }
     }
@@ -470,14 +479,20 @@ impl Model {
                 })
                 .next()?,
             PopKind::Idle => {
-                let (index, _) = lanes
-                    .filter_map(|(index, lane)| match lane {
-                        Lane::Normal => None,
-                        Lane::Idle { deadline } => Some((index, deadline)),
-                    })
-                    // The earliest deadline, then the one queued first.
-                    .min_by_key(|(_, deadline)| deadline.unwrap_or(Duration::MAX))?;
-                index
+                let idle = lanes.filter_map(|(index, lane)| match lane {
+                    Lane::Normal => None,
+                    Lane::Idle { deadline } => Some((index, deadline)),
+                });
+                // The earliest deadline that has passed, then the one queued first.
+                let expired = idle
+                    .clone()
+                    .filter_map(|(index, deadline)| Some((index, deadline?)))
+                    .filter(|(_, deadline)| *deadline <= self.now)
+                    .min_by_key(|(_, deadline)| *deadline);
+                match expired {
+                    Some((index, _)) => index,
+                    None => idle.map(|(index, _)| index).next()?,
+                }
             }
         };
         self.queue.remove(index)
@@ -593,7 +608,7 @@ impl Model {
         match self.phase {
             Phase::Open => {}
             Phase::CancelRequested => {
-                self.close();
+                self.close(Cancelled::AwaitPanics);
                 self.events.push(Event::TurnRan(false));
                 return;
             }
@@ -626,7 +641,7 @@ impl Model {
     fn end_turn(&mut self) {
         // Turns and executors share the session, which keeps it open.
         if self.close_when_unused() && !self.handle && self.queue.is_empty() {
-            self.close();
+            self.close(Cancelled::AwaitPanics);
         }
     }
 
@@ -640,7 +655,7 @@ impl Model {
                     self.wake_armed = false;
                     WakeStatus::MoreWork
                 } else if self.close_when_unused() && !self.handle {
-                    self.close();
+                    self.close(Cancelled::AwaitPanics);
                     WakeStatus::Rearmed
                 } else {
                     self.wake_armed = true;
@@ -663,7 +678,7 @@ impl Model {
                     self.wake_armed = false;
                     self.events.push(Event::Woken);
                 } else if self.close_when_unused() && !self.handle {
-                    self.close();
+                    self.close(Cancelled::AwaitPanics);
                 } else {
                     self.wake_armed = true;
                 }
@@ -796,7 +811,7 @@ impl Model {
                 match task.stored.take() {
                     Some(Stored::Output) => (HandlePoll::Output, true),
                     Some(Stored::Panic) => (HandlePoll::Panicked, false),
-                    None => (HandlePoll::Cancelled, false),
+                    None => (HandlePoll::Cancelled(self.cancelled), false),
                 }
             }
         };
@@ -859,10 +874,11 @@ impl Model {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, cancelled: Cancelled) {
         if self.is_closed() {
             return;
         }
+        self.cancelled = cancelled;
         self.phase = Phase::Closing;
         while !self.started.is_empty() {
             let id = self.started.remove(0);
@@ -1188,10 +1204,12 @@ impl EnvSession {
         }
     }
 
-    fn close(&self) {
-        match self {
-            Self::PerTurn(session) => session.close(),
-            Self::Coalesced(session) => session.close(),
+    fn close(&self, cancelled: Cancelled) {
+        match (self, cancelled) {
+            (Self::PerTurn(session), Cancelled::AwaitPanics) => session.close(),
+            (Self::PerTurn(session), Cancelled::AwaitPends) => session.close_at_exit(),
+            (Self::Coalesced(session), Cancelled::AwaitPanics) => session.close(),
+            (Self::Coalesced(session), Cancelled::AwaitPends) => session.close_at_exit(),
         }
     }
 }
@@ -1389,11 +1407,11 @@ impl Env {
                     session.rearm_or_wake();
                 }
             }
-            Op::Close => {
+            Op::Close(cancelled) => {
                 let seed = self.seed.take();
                 drop(seed);
                 if let Some(session) = self.session.get() {
-                    session.close();
+                    session.close(*cancelled);
                 }
             }
         }
@@ -1483,11 +1501,11 @@ impl Env {
                 self.tasks.borrow_mut()[id] = Some(task);
                 (HandlePoll::Pending, None)
             }
-            Ok(Poll::Ready(Some(output))) => {
+            Ok(Poll::Ready(Ok(output))) => {
                 assert_eq!(output.0.0, id);
                 (HandlePoll::Output, Some(output))
             }
-            Ok(Poll::Ready(None)) => (HandlePoll::Cancelled, None),
+            Ok(Poll::Ready(Err(cancelled))) => (HandlePoll::Cancelled(cancelled), None),
             Err(payload) if payload.is::<ScriptedPanic>() => (HandlePoll::Panicked, None),
             Err(payload) => panic::resume_unwind(payload),
         };
@@ -1603,7 +1621,7 @@ fn check(
     if !close_first {
         release(&mut model)?;
     }
-    apply(&Op::Close, &mut model)?;
+    apply(&Op::Close(Cancelled::AwaitPanics), &mut model)?;
     // Futures can hand out handles and wakers while the session closes.
     release(&mut model)?;
     prop_assert_eq!(env.alive.get(), 0);
@@ -1683,7 +1701,7 @@ fn op(nesting: u32) -> BoxedStrategy<Op> {
         2 => Just(Op::DropExecutor),
         3 => Just(Op::RearmWake),
         2 => Just(Op::RearmOrWake),
-        1 => Just(Op::Close),
+        1 => prop_oneof![Just(Cancelled::AwaitPanics), Just(Cancelled::AwaitPends)].prop_map(Op::Close),
     ]
     .boxed()
 }

@@ -9,7 +9,7 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 /// Owns the main thread's local futures and runs turns with GPUI task profiling.
 ///
 /// Dropping or closing the session cancels all remaining main-thread tasks on
-/// the thread that owns it.
+/// the thread that owns it. See [`Self::close`] for what their awaiters find.
 pub struct ForegroundSession<M: NotifyMode = PerTurn> {
     session: Rc<LocalSession<M>>,
 }
@@ -18,8 +18,13 @@ impl ForegroundSession<PerTurn> {
     /// Creates a foreground session on the current thread backed by `dispatcher`.
     ///
     /// `notify` is called once for each turn the session needs, with its
-    /// [`LocalDispatch`] policy, from whichever thread scheduled the turn.
-    #[doc(hidden)]
+    /// [`LocalDispatch`] policy, from whichever thread scheduled the turn. The
+    /// platform's event loop answers each call with one [`Self::turn_kind`] or
+    /// [`Self::turn`] on this thread.
+    ///
+    /// `notify` should not panic, as that leaves a turn queued that the event
+    /// loop never hears of. A call that another thread had already begun can
+    /// still arrive after [`Self::close`] returns.
     pub fn new(
         dispatcher: Arc<dyn PlatformDispatcher>,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
@@ -49,7 +54,15 @@ impl ForegroundSession<PerTurn> {
 impl ForegroundSession<Coalesced> {
     /// Creates a foreground session on the current thread that coalesces wake
     /// notifications until [`Self::rearm_wake`] re-arms them.
-    #[doc(hidden)]
+    ///
+    /// `wake` is called from whichever thread queues work while no wake is in
+    /// flight. The platform's event loop answers it by calling [`Self::turn`]
+    /// on this thread until it returns `false`, then [`Self::rearm_wake`], or
+    /// [`Self::rearm_or_wake`] to yield with turns still queued.
+    ///
+    /// `wake` should not panic. If it does, the work stays queued and the next
+    /// submission calls `wake` again. A call that another thread had already
+    /// begun can still arrive after [`Self::close`] returns.
     pub fn with_wake(
         dispatcher: Arc<dyn PlatformDispatcher>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -100,10 +113,13 @@ impl<M: NotifyMode> ForegroundSession<M> {
 
     /// Cancels every task without polling it and rejects new ones.
     ///
-    /// Awaiting one of the cancelled [`Task`](crate::Task)s panics, on any
-    /// thread, unless the awaiter used [`Task::fallible`](crate::Task::fallible).
+    /// The main thread closes its session when the application quits, while
+    /// background work keeps running until the process exits. Awaiting one of
+    /// the cancelled [`Task`](crate::Task)s, or one spawned on this session
+    /// later, therefore stays pending instead of panicking as it does for other
+    /// sessions. [`Task::fallible`](crate::Task::fallible) resolves to `None`.
     pub fn close(&self) {
-        self.session.close();
+        self.session.close_at_exit();
     }
 }
 

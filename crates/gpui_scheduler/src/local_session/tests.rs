@@ -221,19 +221,24 @@ fn turns_match_the_policy_of_their_notification() {
     assert!(normal.is_ready());
     assert!(!session.turn_kind(TurnKind::Normal));
 
-    // The task that waits for the shortest time parks, then wakes as idle work.
+    // Idle turns take idle work in the order it was queued while no timeout
+    // has run out, and a task that parks wakes as idle work.
     assert!(session.turn_kind(TurnKind::Idle));
-    assert!(!in_an_hour.is_ready() && !in_a_day.is_ready() && !whenever.is_ready());
+    assert!(whenever.is_ready() && !in_a_day.is_ready() && !in_an_hour.is_ready());
+    assert!(session.turn_kind(TurnKind::Idle));
+    assert!(in_a_day.is_ready() && !in_an_hour.is_ready());
+    assert!(session.turn_kind(TurnKind::Idle));
+    assert!(!in_an_hour.is_ready());
+    assert!(!session.turn_kind(TurnKind::Idle));
     wake.send(()).unwrap();
     assert_eq!(turns.try_recv(), Ok(requested(hour)));
-    assert!(session.turn_kind(TurnKind::Idle));
-    assert!(in_an_hour.is_ready() && !in_a_day.is_ready());
 
     // Threads without idle time keep the submission order.
+    let normal = executor.spawn(async {});
     assert!(session.turn());
-    assert!(whenever.is_ready() && !in_a_day.is_ready());
+    assert!(in_an_hour.is_ready() && !normal.is_ready());
     assert!(session.turn());
-    assert!(in_a_day.is_ready());
+    assert!(normal.is_ready());
     assert!(!session.turn());
 }
 
@@ -403,7 +408,7 @@ fn cancelling_before_first_turn_skips_the_factory() {
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
         std::future::poll_fn(|cx| task.poll_output(cx)).now_or_never(),
-        Some(None)
+        Some(Err(Cancelled::AwaitPanics))
     );
 }
 
@@ -426,13 +431,95 @@ fn factory_panic_reaches_the_awaiter_without_stopping_the_session() {
     }
     assert_eq!(
         std::future::poll_fn(|cx| succeeded.poll_output(cx)).now_or_never(),
-        Some(Some(42))
+        Some(Ok(42))
     );
     let err = panic::catch_unwind(AssertUnwindSafe(|| {
         std::future::poll_fn(|cx| failed.poll_output(cx)).now_or_never()
     }))
     .unwrap_err();
     assert_eq!(err.downcast_ref::<&str>(), Some(&"factory boom"));
+}
+
+/// Panics when dropped, with `self.0` as the payload.
+struct PanicOnDrop(&'static str);
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic::panic_any(self.0);
+    }
+}
+
+#[test]
+fn destructor_panics_of_awaiter_tasks_do_not_stop_the_session() {
+    /// Holds `guard` until the future is dropped, unlike a local of an `async` block, which is
+    /// dropped by the poll that completes it.
+    fn holding<T: Clone>(guard: PanicOnDrop, poll: Poll<T>) -> impl Future<Output = T> + use<T> {
+        std::future::poll_fn(move |_| {
+            let _guard = &guard;
+            poll.clone()
+        })
+    }
+
+    let (dedicated, session) = dedicated_session();
+    let still_runs = || {
+        let task = dedicated.spawn(async { 7 });
+        while session.turn() {}
+        assert_eq!(task.now_or_never(), Some(7));
+    };
+
+    // The panic of a future that is dropped after it finished goes to the awaiter.
+    let finished = dedicated.spawn(holding(PanicOnDrop("finished"), Poll::Ready(1)));
+    while session.turn() {}
+    let payload = panic::catch_unwind(AssertUnwindSafe(|| finished.now_or_never())).unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"finished"));
+    still_runs();
+
+    // Without an awaiter it goes no further.
+    dedicated
+        .spawn(holding(PanicOnDrop("detached"), Poll::Ready(1)))
+        .detach();
+    still_runs();
+
+    // Nor does the panic of an output that nobody takes.
+    dedicated
+        .spawn(async { PanicOnDrop("detached output") })
+        .detach();
+    still_runs();
+
+    // A task cancelled while it is parked.
+    let parked = dedicated.spawn(holding(PanicOnDrop("parked"), Poll::<()>::Pending));
+    while session.turn() {}
+    drop(parked);
+    still_runs();
+
+    // A task cancelled before its first turn.
+    drop(dedicated.spawn(holding(PanicOnDrop("unstarted"), Poll::<()>::Pending)));
+    still_runs();
+
+    // Tasks the session cancels when it closes.
+    let closed = dedicated
+        .spawn(holding(PanicOnDrop("closed"), Poll::<()>::Pending))
+        .fallible();
+    while session.turn() {}
+    drop(dedicated);
+    while session.turn() {}
+    assert!(session.is_closed());
+    assert_eq!(closed.now_or_never(), Some(None));
+}
+
+#[test]
+fn destructor_panics_of_session_tasks_unwind_the_turn() {
+    let session = LocalSession::new(scheduler(), |_| {});
+    let executor = session.executor();
+    let guard = PanicOnDrop("session task");
+    let task = executor.spawn(std::future::poll_fn(move |_| {
+        let _guard = &guard;
+        Poll::Ready(1)
+    }));
+    let payload = panic::catch_unwind(AssertUnwindSafe(|| session.turn())).unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"session task"));
+    drop(task);
+    assert!(session.0.tasks.get().is_empty());
 }
 
 #[test]
@@ -704,6 +791,310 @@ fn concurrent_off_thread_wakes_cancellations_and_spawns() {
     }
     session.close();
     assert!(session.0.tasks.get().is_empty());
+}
+
+/// How [`race_session_end`] ends its session.
+#[derive(Clone, Copy, Debug)]
+enum SessionEnd {
+    Drop,
+    Close,
+    TurnsThenClose,
+}
+
+/// Ends a session on its thread while other threads wake, cancel and spawn its
+/// tasks, then checks that every future was dropped, the local ones on the
+/// session's thread, and that every awaiter got an answer.
+fn race_session_end<M: NotifyMode>(session: LocalSession<M>, end: SessionEnd) {
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        },
+        thread::ThreadId,
+    };
+
+    const LOCAL_TASKS: usize = 6;
+    const REMOTE_TASKS: usize = 6;
+
+    #[derive(Default)]
+    struct LocalDrops {
+        count: AtomicUsize,
+        off_thread: AtomicBool,
+    }
+
+    struct LocalOnly {
+        owner: ThreadId,
+        drops: Arc<LocalDrops>,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Drop for LocalOnly {
+        fn drop(&mut self) {
+            if std::thread::current().id() != self.owner {
+                self.drops.off_thread.store(true, SeqCst);
+            }
+            self.drops.count.fetch_add(1, SeqCst);
+        }
+    }
+
+    struct CountDrop(Arc<AtomicUsize>);
+
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+
+    let executor = session.executor();
+    let sender = executor.to_send();
+    let local_drops = Arc::new(LocalDrops::default());
+    let (waker_tx, waker_rx) = std::sync::mpsc::channel();
+    let mut kept = Vec::new();
+    let mut cancelled = Vec::new();
+    for ix in 0..LOCAL_TASKS {
+        let guard = LocalOnly {
+            owner: std::thread::current().id(),
+            drops: local_drops.clone(),
+            _not_send: PhantomData,
+        };
+        let waker_tx = waker_tx.clone();
+        let mut parked = false;
+        let task = executor.spawn(std::future::poll_fn(move |cx| {
+            let _guard = &guard;
+            if parked {
+                return Poll::Ready(ix);
+            }
+            parked = true;
+            waker_tx.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        }));
+        if ix % 2 == 0 {
+            kept.push((ix, task.fallible()));
+        } else {
+            cancelled.push(task);
+        }
+    }
+    drop(executor);
+    while session.turn() {}
+    let wakers = waker_rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(wakers.len(), LOCAL_TASKS);
+
+    let start = Arc::new(Barrier::new(4));
+    let waking = std::thread::spawn({
+        let start = start.clone();
+        move || {
+            start.wait();
+            for (ix, waker) in wakers.into_iter().enumerate() {
+                if ix % 3 == 0 {
+                    waker.wake_by_ref();
+                } else {
+                    waker.wake();
+                }
+            }
+        }
+    });
+    let cancelling = std::thread::spawn({
+        let start = start.clone();
+        move || {
+            start.wait();
+            drop(cancelled);
+        }
+    });
+    let remote_drops = Arc::new(AtomicUsize::new(0));
+    let spawning = std::thread::spawn({
+        let start = start.clone();
+        let remote_drops = remote_drops.clone();
+        move || {
+            start.wait();
+            (0..REMOTE_TASKS)
+                .map(|ix| {
+                    let guard = CountDrop(remote_drops.clone());
+                    let task = sender.spawn(async move {
+                        let _guard = guard;
+                        ix
+                    });
+                    (ix, task.fallible())
+                })
+                .collect::<Vec<_>>()
+        }
+    });
+
+    start.wait();
+    let session = match end {
+        SessionEnd::Drop => {
+            drop(session);
+            None
+        }
+        SessionEnd::Close => {
+            session.close();
+            Some(session)
+        }
+        SessionEnd::TurnsThenClose => {
+            for _ in 0..LOCAL_TASKS {
+                session.turn();
+            }
+            session.close();
+            Some(session)
+        }
+    };
+    waking.join().unwrap();
+    cancelling.join().unwrap();
+    let remote = spawning.join().unwrap();
+    if let Some(session) = session {
+        assert!(session.0.tasks.get().is_empty());
+        assert_eq!(session.pending_turns(), 0);
+    }
+
+    assert!(
+        !local_drops.off_thread.load(SeqCst),
+        "a local future was dropped off the session's thread"
+    );
+    assert_eq!(local_drops.count.load(SeqCst), LOCAL_TASKS);
+    assert_eq!(remote_drops.load(SeqCst), REMOTE_TASKS);
+    for (ix, task) in kept.into_iter().chain(remote) {
+        // Either the task finished before the session ended or it was cancelled.
+        let output = task.now_or_never().expect("the awaiter was left waiting");
+        assert!(output.is_none_or(|output| output == ix));
+    }
+}
+
+#[test]
+fn ending_a_session_races_off_thread_wakes_cancellations_and_spawns() {
+    let rounds = if cfg!(miri) { 2 } else { 100 };
+    for _ in 0..rounds {
+        for end in [
+            SessionEnd::Drop,
+            SessionEnd::Close,
+            SessionEnd::TurnsThenClose,
+        ] {
+            race_session_end(LocalSession::new(scheduler(), |_| {}), end);
+            race_session_end(LocalSession::with_wake(scheduler(), || {}), end);
+        }
+    }
+}
+
+/// When the thread of a coalesced session stops taking turns.
+#[derive(Clone, Copy, Debug)]
+enum Yield {
+    /// Once nothing is queued, as a dedicated thread does.
+    WhenEmpty,
+    /// After this many turns, as an event loop with a slice budget does.
+    AfterTurns(usize),
+}
+
+/// Drives a coalesced session that only takes turns after a wake, while
+/// other threads submit a round of work the moment the previous round has run.
+/// That is when the session's thread finds its queue empty and rearms.
+fn submit_concurrently_to_coalesced_session(yields: Yield) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    const SUBMITTERS: usize = 2;
+    // Only reached when a wake is lost.
+    const FAILURE_BOUND: Duration = Duration::from_secs(10);
+    let rounds = if cfg!(miri) { 20 } else { 500 };
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let (wake, woken) = std::sync::mpsc::channel();
+    let session = LocalSession::with_wake(scheduler(), {
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, SeqCst);
+            wake.send(()).ok();
+        }
+    });
+    let executor = session.executor();
+    let ran = Arc::new(AtomicUsize::new(0));
+    // Lets the submitters go when this thread gives up on them.
+    let stop = DropGuard::new(Arc::new(AtomicBool::new(false)), |stop| {
+        stop.store(true, SeqCst)
+    });
+    let submitters = (0..SUBMITTERS)
+        .map(|_| {
+            let sender = executor.to_send();
+            let (request, requests) = flume::unbounded::<()>();
+            // Sending a request wakes this task from the submitter's thread.
+            executor
+                .spawn({
+                    let ran = ran.clone();
+                    async move {
+                        while requests.recv_async().await.is_ok() {
+                            ran.fetch_add(1, SeqCst);
+                        }
+                    }
+                })
+                .detach();
+            let ran = ran.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for round in 0..rounds {
+                    // No submission of a later round can make up for a lost wake,
+                    // as every submitter waits for the whole round to run.
+                    while ran.load(SeqCst) < round * SUBMITTERS {
+                        if stop.load(SeqCst) {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                    if round % 2 == 0 {
+                        let ran = ran.clone();
+                        sender
+                            .spawn(async move {
+                                ran.fetch_add(1, SeqCst);
+                            })
+                            .detach();
+                    } else {
+                        request.send(()).unwrap();
+                    }
+                }
+                // Dropping `request` any earlier would queue its task once more.
+                while ran.load(SeqCst) < rounds * SUBMITTERS && !stop.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut armed = 1;
+    let finished = || ran.load(SeqCst) == rounds * SUBMITTERS;
+    while !finished() {
+        match yields {
+            Yield::WhenEmpty => {
+                while session.turn() {}
+                match session.rearm_wake() {
+                    WakeStatus::MoreWork => continue,
+                    WakeStatus::Rearmed => armed += 1,
+                }
+            }
+            Yield::AfterTurns(turns) => {
+                for _ in 0..turns {
+                    if !session.turn() {
+                        break;
+                    }
+                }
+                session.rearm_or_wake();
+            }
+        }
+        if !finished() {
+            woken
+                .recv_timeout(FAILURE_BOUND)
+                .expect("the session's thread was not woken for queued work");
+        }
+    }
+    match yields {
+        // Work only sends a wake to a session that is armed.
+        Yield::WhenEmpty => assert!(wakes.load(SeqCst) <= armed),
+        Yield::AfterTurns(_) => {}
+    }
+    for submitter in submitters {
+        submitter.join().unwrap();
+    }
+}
+
+#[test]
+fn coalesced_session_is_woken_for_work_from_concurrent_submitters() {
+    submit_concurrently_to_coalesced_session(Yield::WhenEmpty);
+    submit_concurrently_to_coalesced_session(Yield::AfterTurns(1));
+    submit_concurrently_to_coalesced_session(Yield::AfterTurns(3));
 }
 
 #[test]
@@ -1869,6 +2260,108 @@ fn off_thread_awaiters_wake_when_session_closes_and_cancelled_task_panics_on_awa
 }
 
 #[test]
+fn close_at_exit_leaves_awaiters_pending_and_resolves_fallible_ones() {
+    use std::sync::mpsc;
+    use std::task::{Context, Wake, Waker};
+
+    struct SendOnWake(mpsc::Sender<()>);
+
+    impl Wake for SendOnWake {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).ok();
+        }
+    }
+
+    struct DropOn(std::thread::ThreadId, mpsc::Sender<()>);
+
+    impl Drop for DropOn {
+        fn drop(&mut self) {
+            assert_eq!(std::thread::current().id(), self.0);
+            self.1.send(()).unwrap();
+        }
+    }
+
+    let noop = &mut Context::from_waker(Waker::noop());
+    let session = LocalSession::new(scheduler(), |_| {});
+    let executor = session.executor();
+    let (dropped, drops) = mpsc::channel();
+    let mut parked = executor.spawn({
+        let dropped = DropOn(std::thread::current().id(), dropped);
+        async move {
+            let _dropped = dropped;
+            std::future::pending::<i32>().await
+        }
+    });
+    let mut fallible = executor.spawn(std::future::pending::<i32>()).fallible();
+    session.turn();
+    session.turn();
+
+    // Like a background task that awaits the parked one across quit.
+    let (registered, registrations) = mpsc::channel();
+    let awaiter = std::thread::spawn(move || {
+        let (woken, wakes) = mpsc::channel();
+        let waker = Waker::from(Arc::new(SendOnWake(woken)));
+        let cx = &mut Context::from_waker(&waker);
+        assert!(parked.poll_unpin(cx).is_pending());
+        assert!(fallible.poll_unpin(cx).is_pending());
+        registered.send(()).unwrap();
+        // Closing wakes both, so the fallible one finds out.
+        wakes.recv().unwrap();
+        wakes.recv().unwrap();
+        assert_eq!(fallible.poll_unpin(cx), Poll::Ready(None));
+        assert!(parked.poll_unpin(cx).is_pending());
+        parked
+    });
+    registrations.recv().unwrap();
+
+    session.close_at_exit();
+    drops.try_recv().unwrap();
+    let mut parked = awaiter.join().unwrap();
+
+    // Tasks that arrive afterwards behave like the ones that were cancelled.
+    let mut local = executor.spawn(async { 1 });
+    assert!(local.poll_unpin(noop).is_pending());
+    assert_eq!(
+        executor.spawn(async { 1 }).fallible().poll_unpin(noop),
+        Poll::Ready(None)
+    );
+    let send_executor = executor.to_send();
+    let mut remote = std::thread::spawn(move || send_executor.spawn(async { 1 }))
+        .join()
+        .unwrap();
+    assert!(remote.poll_unpin(noop).is_pending());
+
+    // A later close doesn't turn the pending awaits into panics.
+    session.close();
+    drop(session);
+    for task in [&mut parked, &mut local, &mut remote] {
+        assert!(task.is_ready());
+        assert!(task.poll_unpin(noop).is_pending());
+    }
+}
+
+#[test]
+fn close_at_exit_after_close_keeps_the_panic() {
+    use std::task::{Context, Waker};
+
+    let noop = &mut Context::from_waker(Waker::noop());
+    let session = LocalSession::new(scheduler(), |_| {});
+    let executor = session.executor();
+    let cancelled = executor.spawn(std::future::pending::<i32>());
+    session.turn();
+    session.close();
+    session.close_at_exit();
+
+    for mut task in [cancelled, executor.spawn(async { 1 })] {
+        let err = panic::catch_unwind(AssertUnwindSafe(|| task.poll_unpin(noop))).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<&str>(),
+            Some(&"task was polled after it was cancelled")
+        );
+    }
+}
+
+#[test]
 fn try_join_followed_by_cancel_detach_or_session_panic_and_basic_permutations() {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -2144,55 +2637,47 @@ fn idle_turn_deadlines_follow_scheduler_clock() {
         let runtime = TestRuntime::new(Default::default());
         let clock = runtime.scheduler().clock();
         let scheduler: Arc<dyn Scheduler> = runtime.scheduler().clone();
-        let (notify, turns) = flume::unbounded();
         let (_dedicated, session) = if seeded {
-            let (dedicated, seed) = DedicatedExecutor::with_notify(scheduler, move |dispatch| {
-                notify.send(dispatch).ok();
-            });
+            let (dedicated, seed) = DedicatedExecutor::with_notify(scheduler, |_| {});
             (Some(dedicated), seed.start())
         } else {
-            let session = LocalSession::new(scheduler, move |dispatch| {
-                notify.send(dispatch).ok();
-            });
-            (None, session)
+            (None, LocalSession::new(scheduler, |_| {}))
         };
         let executor = session.executor();
+        let start = clock.now();
+        let at = |seconds| NextIdleTurn::Deadline(start + Duration::from_secs(seconds));
 
-        // `early` has a longer initial timeout (10s) at t=0, giving deadline t=10s.
+        let late = executor.spawn_when_idle(Some(Duration::from_secs(30)), async { "late" });
         let early = executor.spawn_when_idle(Some(Duration::from_secs(10)), async { "early" });
         clock.advance(Duration::from_secs(8));
-        // `later` has a shorter timeout (5s) at t=8s, giving deadline t=13s > t=10s.
-        let later = executor.spawn_when_idle(Some(Duration::from_secs(5)), async { "later" });
+        // Queued at t=8s, so its timeout runs out at t=12s.
         let (wake_tx, wake_rx) = oneshot::channel::<()>();
         let woken = executor.spawn_when_idle(Some(Duration::from_secs(4)), async move {
             wake_rx.await.unwrap();
             "woken"
         });
-        // `woken` at t=8s has deadline t=12s; run its first poll so it parks.
-        turns.drain();
+        assert_eq!(session.next_idle_turn(), at(10));
 
-        // Drain in deadline order: `early` (t=10s), `woken` poll 1 (t=12s, parks), `later` (t=13s).
+        // At t=12s `early` and `woken` have run out of time, in that order,
+        // and go ahead of `late`, which was queued before them.
+        clock.advance(Duration::from_secs(4));
         assert!(session.turn_kind(TurnKind::Idle));
         assert_eq!(early.now_or_never(), Some("early"));
-        assert!(!later.is_ready() && !woken.is_ready());
-
         assert!(session.turn_kind(TurnKind::Idle));
-        assert!(!later.is_ready() && !woken.is_ready());
+        assert!(!woken.is_ready() && !late.is_ready());
+        assert_eq!(session.next_idle_turn(), at(30));
 
-        // Advance to t=20s; wake `woken` off-thread (new deadline t=24s) after spawning `sooner` (deadline t=22s).
-        clock.advance(Duration::from_secs(12));
-        let sooner = executor.spawn_when_idle(Some(Duration::from_secs(2)), async { "sooner" });
+        // A wake counts the timeout from when it arrives, here t=12s.
         std::thread::spawn(move || wake_tx.send(()).unwrap())
             .join()
             .unwrap();
-
+        assert_eq!(session.next_idle_turn(), at(16));
+        clock.advance(Duration::from_secs(4));
         assert!(session.turn_kind(TurnKind::Idle));
-        assert_eq!(later.now_or_never(), Some("later"));
-        assert!(session.turn_kind(TurnKind::Idle));
-        assert_eq!(sooner.now_or_never(), Some("sooner"));
-        assert!(!woken.is_ready());
-        assert!(session.turn_kind(TurnKind::Idle));
+        assert!(!late.is_ready());
         assert_eq!(woken.now_or_never(), Some("woken"));
+        assert!(session.turn_kind(TurnKind::Idle));
+        assert_eq!(late.now_or_never(), Some("late"));
     }
 }
 
@@ -2228,6 +2713,8 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
         NextIdleTurn::Deadline(start + Duration::from_millis(10))
     );
 
+    // The timeout that has run out goes first, then the turn queued first.
+    clock.advance(Duration::from_millis(10));
     assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(session.pending_idle_turns(), 2);
     assert_eq!(
@@ -2237,10 +2724,11 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
 
     assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(session.pending_idle_turns(), 1);
-    assert_eq!(session.next_idle_turn(), NextIdleTurn::Untimed);
+    assert_eq!(
+        session.next_idle_turn(),
+        NextIdleTurn::Deadline(start + Duration::from_millis(50))
+    );
 
-    // Equal deadlines tie-break in FIFO order, and `turn()` preserves submission order
-    // across normal, untimed-idle, and timed-idle buckets.
     assert!(session.turn());
     assert!(session.turn());
     assert_eq!(session.pending_idle_turns(), 0);
@@ -2256,11 +2744,14 @@ fn idle_queue_queries_track_count_and_earliest_deadline() {
     executor
         .spawn_when_idle(Some(Duration::from_millis(20)), push("timed-2"))
         .detach();
+    // Timeouts that ran out together keep the order they were queued in.
+    clock.advance(Duration::from_millis(20));
     assert!(session.turn_kind(TurnKind::Idle));
     assert!(session.turn_kind(TurnKind::Idle));
     assert_eq!(*log.borrow(), ["timed-1", "timed-2"]);
     log.borrow_mut().clear();
 
+    // `turn()` keeps the submission order across normal, untimed and timed work.
     executor
         .spawn_when_idle(Some(Duration::from_millis(30)), push("any-timed"))
         .detach();
@@ -2330,6 +2821,69 @@ fn coalesced_wakes_fire_once_per_burst_and_rearm_atomically() {
     dedicated_session.turn();
     assert!(dedicated_session.is_closed());
     drop(send_exec);
+}
+
+#[test]
+fn panicking_wake_is_retried_by_the_next_submission() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::new(AtomicBool::new(false));
+    let session = LocalSession::with_wake(scheduler(), {
+        let wakes = wakes.clone();
+        let fail = fail.clone();
+        move || {
+            wakes.fetch_add(1, SeqCst);
+            if fail.swap(false, SeqCst) {
+                panic!("wake panicked");
+            }
+        }
+    });
+    let executor = session.executor();
+    let ran = Rc::new(Cell::new(0));
+    let spawn = || {
+        let ran = ran.clone();
+        executor
+            .spawn(async move { ran.set(ran.get() + 1) })
+            .detach();
+    };
+
+    let parked_waker = Rc::new(RefCell::new(None));
+    let parked = executor.spawn(std::future::poll_fn({
+        let parked_waker = parked_waker.clone();
+        move |cx| match parked_waker.replace(Some(cx.waker().clone())) {
+            None => Poll::Pending,
+            Some(_) => Poll::Ready(()),
+        }
+    }));
+    while session.turn() {}
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+    assert_eq!(wakes.load(SeqCst), 1);
+    let waker = parked_waker.borrow().clone().unwrap();
+
+    // The task is queued, but the event loop never heard of it.
+    fail.store(true, SeqCst);
+    panic::catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref())).unwrap_err();
+    assert_eq!(wakes.load(SeqCst), 2);
+    assert_eq!(session.pending_turns(), 1);
+    // So the next submission has to wake it, where one wake would otherwise cover both.
+    spawn();
+    assert_eq!(wakes.load(SeqCst), 3);
+    spawn();
+    assert_eq!(wakes.load(SeqCst), 3);
+
+    // The same goes for the wake of an event loop that yields with work left.
+    assert!(session.turn());
+    assert!(parked.is_ready());
+    fail.store(true, SeqCst);
+    panic::catch_unwind(AssertUnwindSafe(|| session.rearm_or_wake())).unwrap_err();
+    assert_eq!(wakes.load(SeqCst), 4);
+    spawn();
+    assert_eq!(wakes.load(SeqCst), 5);
+
+    while session.turn() {}
+    assert_eq!(ran.get(), 3);
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
 }
 
 #[test]
@@ -2577,6 +3131,189 @@ fn cancelled_and_abandoned_idle_tasks_teardown_on_the_normal_lane() {
     while session.turn_kind(TurnKind::Normal) {}
     assert_eq!(Arc::strong_count(&held_untimed), 1);
     assert_eq!(Arc::strong_count(&held_timed), 1);
+}
+
+/// Counts the calls to [`Clock::now`] and runs `hook` inside the next one.
+/// `Inbox::push` reads the clock for a timed idle task after it has read the
+/// task's dispatch and before it takes the queue lock, so the hook runs in
+/// exactly that window.
+struct HookClock {
+    clock: Arc<crate::TestClock>,
+    reads: std::sync::atomic::AtomicUsize,
+    hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            clock: Arc::new(crate::TestClock::new()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            hook: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// Returns how often the clock was read since the last call.
+    fn take_reads(&self) -> usize {
+        self.reads.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn session(
+        self: &Arc<Self>,
+        notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
+    ) -> LocalSession {
+        let inbox = Inbox::new(self.clone(), Lifetime::Owner, notify);
+        LocalSession::from_inbox(SessionId::next(), scheduler(), Box::new(ThreadHost), inbox)
+    }
+}
+
+impl Clock for HookClock {
+    fn utc_now(&self) -> std::time::SystemTime {
+        self.clock.utc_now()
+    }
+
+    fn now(&self) -> Instant {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hook = self.hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.clock.now()
+    }
+}
+
+#[test]
+fn idle_task_cancelled_while_its_wake_is_queued_tears_down_on_the_normal_lane() {
+    let clock = HookClock::new();
+    let (notify, turns) = flume::unbounded();
+    let session = clock.session(move |dispatch| {
+        notify.send(dispatch).ok();
+    });
+    let executor = session.executor();
+
+    let timeout = Some(Duration::from_secs(60));
+    let held = Arc::new(());
+    let held_in_task = held.clone();
+    let (waker_tx, waker_rx) = oneshot::channel();
+    let mut waker_tx = Some(waker_tx);
+    let task = executor.spawn_when_idle(
+        timeout,
+        std::future::poll_fn(move |cx| {
+            let _held = &held_in_task;
+            if let Some(tx) = waker_tx.take() {
+                tx.send(cx.waker().clone()).unwrap();
+            }
+            Poll::<()>::Pending
+        }),
+    );
+    assert_eq!(turns.try_recv(), Ok(LocalDispatch::WhenIdle { timeout }));
+    assert!(session.turn_kind(TurnKind::Idle));
+    let waker = waker_rx.now_or_never().unwrap().unwrap();
+    assert_eq!(Arc::strong_count(&held), 2);
+
+    // The wake picks the task's lane, and another thread cancels the task
+    // before the wake has put it in the queue.
+    *clock.hook.lock() = Some(Box::new(move || {
+        std::thread::spawn(move || drop(task)).join().unwrap();
+    }));
+    waker.wake();
+    assert!(clock.hook.lock().is_none());
+
+    assert_eq!(turns.drain().collect::<Vec<_>>(), [LocalDispatch::Normal]);
+    assert_eq!(session.pending_idle_turns(), 0);
+    assert_eq!(session.next_idle_turn(), NextIdleTurn::Empty);
+    assert!(session.turn_kind(TurnKind::Normal));
+    assert_eq!(Arc::strong_count(&held), 1);
+}
+
+#[test]
+fn only_idle_turns_and_timed_idle_work_read_the_clock() {
+    let clock = HookClock::new();
+    let session = clock.session(|_| {});
+    let executor = session.executor();
+
+    // Normal work, untimed idle work and the turns that aren't idle turns
+    // never ask for the time.
+    for _ in 0..2 {
+        executor.spawn(async {}).detach();
+        executor.spawn_when_idle(None, async {}).detach();
+    }
+    assert!(session.turn_kind(TurnKind::Normal));
+    while session.turn() {}
+    assert!(!session.turn_kind(TurnKind::Normal));
+    assert_eq!(clock.take_reads(), 0);
+
+    // A timed idle task reads it once for its deadline, and an idle turn
+    // once to see which deadlines have passed.
+    executor
+        .spawn_when_idle(Some(Duration::from_secs(1)), async {})
+        .detach();
+    assert_eq!(clock.take_reads(), 1);
+    executor.spawn(async {}).detach();
+    assert!(session.turn_kind(TurnKind::Normal));
+    assert_eq!(clock.take_reads(), 0);
+    assert!(session.turn_kind(TurnKind::Idle));
+    assert_eq!(clock.take_reads(), 1);
+}
+
+#[test]
+fn idle_turns_run_in_queue_order_until_a_timeout_runs_out() {
+    let runtime = TestRuntime::new(Default::default());
+    let clock = runtime.scheduler().clock();
+    let scheduler: Arc<dyn Scheduler> = runtime.scheduler().clone();
+    let session = LocalSession::new(scheduler, |_| {});
+    let executor = session.executor();
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let push = |label: &'static str| {
+        let log = log.clone();
+        async move { log.borrow_mut().push(label) }
+    };
+
+    // A timed idle task that asks for another turn every time it is polled
+    // doesn't keep older idle work from running.
+    let rewaking = executor.spawn_when_idle(Some(Duration::from_secs(10)), {
+        let log = log.clone();
+        std::future::poll_fn(move |cx| {
+            log.borrow_mut().push("rewaking");
+            cx.waker().wake_by_ref();
+            Poll::<()>::Pending
+        })
+    });
+    executor.spawn_when_idle(None, push("untimed")).detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_secs(20)), push("timed"))
+        .detach();
+    for _ in 0..4 {
+        assert!(session.turn_kind(TurnKind::Idle));
+    }
+    assert_eq!(*log.borrow(), ["rewaking", "untimed", "timed", "rewaking"]);
+    drop(rewaking);
+    while session.turn() {}
+    log.borrow_mut().clear();
+
+    // Once a timeout has run out, its task goes ahead of work queued before
+    // it, earliest timeout first.
+    executor.spawn_when_idle(None, push("untimed")).detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_secs(7)), push("expires-second"))
+        .detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_secs(5)), push("expires-first"))
+        .detach();
+    executor
+        .spawn_when_idle(Some(Duration::from_secs(60)), push("still-waiting"))
+        .detach();
+    clock.advance(Duration::from_secs(7));
+    while session.turn_kind(TurnKind::Idle) {}
+    assert_eq!(
+        *log.borrow(),
+        [
+            "expires-first",
+            "expires-second",
+            "untimed",
+            "still-waiting"
+        ]
+    );
 }
 
 #[test]

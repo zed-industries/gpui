@@ -229,7 +229,8 @@ cfg_select! {
                 CFRelease(observer.cast());
             });
 
-            let session = AppleForegroundSession::new();
+            // The real slice budget would split this work across passes on a slow machine.
+            let session = AppleForegroundSession::with_slice_budget(Duration::MAX);
             let executor = session.executor().clone();
             let completed = Rc::new(Cell::new(0usize));
 
@@ -561,7 +562,8 @@ cfg_select! {
         /// (matching per-task GCD dispatch), rather than retaining temporary Objective-C
         /// objects across every subsequent turn in the burst.
         fn slice_drains_autoreleased_objective_c_objects_without_nsapp() {
-            let session = AppleForegroundSession::new();
+            // Both turns must share a slice, which the real budget only makes likely.
+            let session = AppleForegroundSession::with_slice_budget(Duration::MAX);
             let weak_slot: Rc<RefCell<Option<ObjCWeak<NSObject>>>> = Rc::new(RefCell::new(None));
             let leaked_into_next_turn = Rc::new(Cell::new(true));
             let second_ran = Rc::new(Cell::new(false));
@@ -695,8 +697,11 @@ cfg_select! {
 
             // 3. Dropping `AppleForegroundSession` from inside one of its own running
             // tasks mid-slice must keep the active slice context alive, cancel queued
-            // siblings, and detach cleanly.
-            let self_drop_session = Rc::new(RefCell::new(Some(AppleForegroundSession::new())));
+            // siblings, and detach cleanly. The sibling has to be queued behind the
+            // dropping task in the same slice, which the real budget only makes likely.
+            let self_drop_session = Rc::new(RefCell::new(Some(
+                AppleForegroundSession::with_slice_budget(Duration::MAX),
+            )));
             let self_drop_executor = self_drop_session
                 .borrow()
                 .as_ref()

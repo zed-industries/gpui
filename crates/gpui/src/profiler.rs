@@ -723,7 +723,9 @@ impl Drop for ThreadTimings {
 
 #[doc(hidden)]
 /// Records that the task spawned at `spawned` from `location` started a poll.
-/// Called by the platform dispatchers, whose clock is the system clock.
+/// Called by [`ForegroundSession`](crate::ForegroundSession) for each foreground
+/// turn and by the platform dispatchers for the tasks they run themselves. The
+/// clock of both is the system clock.
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
     update_running_task_at(spawned, location, Instant::now());
 }
@@ -760,8 +762,8 @@ pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop
 }
 
 #[doc(hidden)]
-/// Records that the poll begun with [`update_running_task`] yielded. Called by
-/// the platform dispatchers, whose clock is the system clock.
+/// Records that the poll begun with [`update_running_task`] yielded. Its
+/// callers are the same, and so is their clock.
 pub fn save_task_timing() {
     save_task_timing_at(Instant::now());
 }
