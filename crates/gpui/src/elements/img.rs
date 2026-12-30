@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
+    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
     StyleRefinement, Styled, Task, Window, element::ElementBox, px,
@@ -345,7 +345,12 @@ impl Element for Img {
             Default::default(),
             window,
             cx,
-            |_, _, hitbox, window, cx| {
+            |style, _, hitbox, window, cx| {
+                // skip the replacement
+                if style.display == Display::None {
+                    return hitbox;
+                }
+
                 if let Some(replacement) = &mut request_layout.replacement {
                     replacement.prepaint(window, cx);
                 }
@@ -374,6 +379,11 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
+                // skip the image and its replacement
+                if style.display == Display::None {
+                    return;
+                }
+
                 let cache = window.resolve_image_cache(self.image_cache.as_ref());
                 if let Some(Ok(data)) = source.use_data(cache, window, cx) {
                     if data.frame_count() == 0 {
@@ -421,8 +431,8 @@ mod tests {
     use super::*;
     use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render,
-        Size, TestAppContext, canvas, div, point, px, relative, size,
+        AppContext as _, Context, Corners, DevicePixels, ImageCacheError, IntoElement,
+        ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px, relative, size,
     };
     use std::sync::Arc;
 
@@ -457,6 +467,19 @@ mod tests {
         cx.add_empty_window()
             .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 img(ImageSource::Render(test_image(0))).into_any_element()
+            });
+    }
+
+    #[gpui::test]
+    fn hidden_image_skips_its_fallback(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(|_: &mut Window, _: &mut App| {
+                    Some(Err(ImageCacheError::Asset("missing".into())))
+                })
+                .hidden()
+                .with_fallback(|| "fallback".into_any_element())
+                .into_any_element()
             });
     }
 
