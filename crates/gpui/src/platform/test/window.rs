@@ -19,6 +19,8 @@ use std::{
 mod simulation;
 
 pub(super) struct TestWindowState {
+    #[cfg(test)]
+    activation_sink: Option<Box<dyn Fn(String)>>,
     a11y_callbacks: Option<crate::A11yCallbacks>,
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
@@ -124,6 +126,10 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    #[cfg(test)]
+    pub(crate) fn set_activation_sink(&self, sink: impl Fn(String) + 'static) {
+        self.0.lock().activation_sink = Some(Box::new(sink));
+    }
     pub(super) fn from_state(state: Rc<Mutex<TestWindowState>>) -> Self {
         Self(state, None)
     }
@@ -154,6 +160,8 @@ impl TestWindow {
             WindowBounds::Fullscreen(_) => (false, true),
         };
         let state = TestWindowState {
+            #[cfg(test)]
+            activation_sink: None,
             a11y_callbacks: None,
             bounds: params.window_bounds.get_bounds(),
             display,
@@ -486,6 +494,28 @@ impl PlatformWindow for TestWindow {
                 .expect("platform dropped")
                 .prompt(msg, detail, answers),
         )
+    }
+
+    fn supports_activation_token(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.0.lock().activation_sink.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn activate_with_token(&self, token: String) -> bool {
+        #[cfg(test)]
+        if let Some(sink) = self.0.lock().activation_sink.as_ref() {
+            sink(token);
+            return true;
+        }
+        #[cfg(not(test))]
+        let _ = token;
+        false
     }
 
     fn activate(&self) {
