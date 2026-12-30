@@ -30,10 +30,6 @@ fn isolated_display_input_and_clipboard() {
     });
 }
 
-#[cfg_attr(
-    not(feature = "x11"),
-    allow(unused_variables, reason = "only an X11 check uses the platform")
-)]
 async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
@@ -47,6 +43,11 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
         std::env::var(display).unwrap()
     );
+
+    #[cfg(feature = "wayland")]
+    if compositor == "Wayland" {
+        check_fractional_scale_destroyed(platform, cx).await;
+    }
 
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
@@ -93,6 +94,30 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+// Destroying a wl_surface leaves its fractional scale object behind in the client and compositor.
+#[cfg(feature = "wayland")]
+async fn check_fractional_scale_destroyed(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    use wayland_client::Proxy as _;
+
+    let handle = open_window(cx, point(px(40.), px(40.)), |_| {
+        CountRenders(Rc::new(Cell::new(0)))
+    })
+    .await;
+    let scales = {
+        let connection = platform.connection.borrow();
+        let super::DisplayConnection::Wayland(connection) = &*connection else {
+            panic!("expected a Wayland connection");
+        };
+        connection.fractional_scales()
+    };
+    assert_eq!(scales.len(), 1, "the compositor supports fractional scales");
+    assert!(scales[0].is_alive());
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    assert!(!scales[0].is_alive());
 }
 
 #[cfg(feature = "x11")]

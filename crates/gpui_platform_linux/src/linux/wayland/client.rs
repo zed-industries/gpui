@@ -972,6 +972,19 @@ impl WaylandClientState {
 /// Not `Clone`: dropping it tears down the connection and its event-loop sources.
 pub(crate) struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
+#[cfg(test)]
+impl WaylandConnection {
+    /// The fractional scale objects of the open windows.
+    pub(crate) fn fractional_scales(&self) -> Vec<wp_fractional_scale_v1::WpFractionalScaleV1> {
+        let state = self.0.borrow();
+        state
+            .windows
+            .values()
+            .filter_map(WaylandWindowStatePtr::fractional_scale)
+            .collect()
+    }
+}
+
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
         let (loop_handle, registrations) = {
