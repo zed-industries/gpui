@@ -2756,7 +2756,9 @@ impl App {
             let callback = self.missing_glyph_callback.clone();
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
-                    cx.update(|cx| callback.invoke(&missing_glyphs, cx));
+                    // The app can be released before the last report arrives.
+                    cx.try_update(|cx| callback.invoke(&missing_glyphs, cx))
+                        .ok();
                 }
             })
             .detach();
@@ -4357,6 +4359,21 @@ mod test {
             .unwrap()
             .expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    fn missing_glyphs_reported_as_the_app_is_released_are_skipped(cx: &mut TestAppContext) {
+        let platform = crate::platform::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        app.update(|cx| {
+            cx.on_missing_glyphs(|_, _| panic!("the app was released"))
+                .detach();
+        });
+        cx.run_until_parked();
+        app.text_system()
+            .report_missing_glyphs_in_test(vec![missing_glyph("late")]);
+        drop(app);
+        cx.run_until_parked();
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
