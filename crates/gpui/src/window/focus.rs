@@ -52,25 +52,42 @@ pub struct FocusOutEvent {
     pub blurred: WeakFocusHandle,
 }
 
+// Keep the observed result, since prepaint can move focus between two reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusRead {
+    IsFocused(FocusId, bool),
+    ContainsFocused(FocusId, bool),
+    WithinFocused(FocusId, bool),
+    /// The focused handle itself, or its key context and actions.
+    Current,
+}
+
 impl FocusId {
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
-        window.focus == Some(*self)
+        let focused = window.focus == Some(*self);
+        window.record_focus_read(FocusRead::IsFocused(*self, focused));
+        focused
     }
 
     /// Obtains whether the element associated with this handle contains the focused
     /// element or is itself focused.
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        window
-            .focused(cx)
-            .is_some_and(|focused| self.contains(focused.id, window))
+        let contains = window
+            .focused_untracked(cx)
+            .is_some_and(|focused| self.contains(focused.id, window));
+        window.record_focus_read(FocusRead::ContainsFocused(*self, contains));
+        contains
     }
 
     /// Obtains whether the element associated with this handle is contained within the
     /// focused element or is itself focused.
     pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = window.focused(cx);
-        focused.is_some_and(|focused| focused.id.contains(*self, window))
+        let within = window
+            .focused_untracked(cx)
+            .is_some_and(|focused| focused.id.contains(*self, window));
+        window.record_focus_read(FocusRead::WithinFocused(*self, within));
+        within
     }
 
     /// Obtains whether this handle contains the given handle in the most recently rendered frame.
@@ -169,6 +186,11 @@ impl Window {
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        self.record_focus_read(FocusRead::Current);
+        self.focused_untracked(cx)
+    }
+
+    fn focused_untracked(&self, cx: &App) -> Option<FocusHandle> {
         self.focus.and_then(|id| cx.focus_handle_for_id(id))
     }
 
@@ -195,7 +217,7 @@ impl Window {
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.invalidate_focus_change();
     }
 
     /// Remove focus from all elements within this context's window.
@@ -206,12 +228,41 @@ impl Window {
             return;
         }
 
-        if self.focus.is_some() {
-            self.focus_generation.advance();
-        }
-        self.focus = None;
+        let had_focus = self.focus.take().is_some();
         self.sync_native_view_focus();
-        self.refresh();
+        if had_focus {
+            self.focus_generation.advance();
+            self.invalidate_focus_change();
+        }
+    }
+
+    pub(super) fn record_focus_read(&self, read: FocusRead) {
+        self.rendered_frame.records.record_focus_read(read);
+    }
+
+    pub(super) fn invalidate_focus_change(&mut self) {
+        if !self.invalidator.not_drawing() {
+            return;
+        }
+
+        // set_focus_handle reads is_focused for each mount. Walk from the record
+        // that used the result, even if the reader was only measured or the output
+        // was deferred. Its dispatch ancestors include all enclosing cached views.
+        let tree = &self.rendered_frame.dispatch_tree;
+        self.rendered_frame.records.for_each_focus_reader(
+            |&read| match read {
+                FocusRead::IsFocused(handle, was) => (self.focus == Some(handle)) != was,
+                FocusRead::ContainsFocused(handle, was) => {
+                    self.focus.is_some_and(|id| tree.focus_contains(handle, id)) != was
+                }
+                FocusRead::WithinFocused(handle, was) => {
+                    self.focus.is_some_and(|id| tree.focus_contains(id, handle)) != was
+                }
+                FocusRead::Current => true,
+            },
+            |node| self.dirty_views.extend(tree.view_path_from_node(node)),
+        );
+        self.request_redraw();
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
