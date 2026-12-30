@@ -905,6 +905,22 @@ impl X11WindowState {
     fn content_size(&self) -> Size<Pixels> {
         self.bounds.size
     }
+
+    fn update_a11y_bounds(&mut self) {
+        let Some(adapter) = self.accesskit_adapter.as_mut() else {
+            return;
+        };
+        let bounds = self.bounds.to_device_pixels(self.scale_factor);
+        let bounds = accesskit::Rect::new(
+            bounds.left().0.into(),
+            bounds.top().0.into(),
+            bounds.right().0.into(),
+            bounds.bottom().0.into(),
+        );
+        // Node bounds start at the corner of the X11 window, so don't leave out the insets
+        // of client-side decorations here.
+        adapter.set_root_window_bounds(bounds, bounds);
+    }
 }
 
 pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
@@ -1320,6 +1336,7 @@ impl X11WindowStatePtr {
                 }
             }
             state.bounds.size = bounds.size;
+            state.update_a11y_bounds();
 
             let did_move = state.bounds.origin != previous_origin;
 
@@ -2181,7 +2198,9 @@ impl PlatformWindow for X11Window {
         let adapter =
             accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
 
-        self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
+        let mut state = self.0.state.borrow_mut();
+        state.accesskit_adapter = Some(adapter);
+        state.update_a11y_bounds();
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
@@ -2192,33 +2211,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn a11y_update_window_bounds(&self) {
-        let mut state = self.0.state.borrow_mut();
-        let scale = state.scale_factor;
-        let bounds = state.bounds;
-        let [left, right, top, bottom] = state.last_insets;
-
-        let x = f32::from(bounds.origin.x);
-        let y = f32::from(bounds.origin.y);
-        let width = f32::from(bounds.size.width);
-        let height = f32::from(bounds.size.height);
-
-        let outer = accesskit::Rect {
-            x0: (x * scale) as f64,
-            y0: (y * scale) as f64,
-            x1: ((x + width) * scale) as f64,
-            y1: ((y + height) * scale) as f64,
-        };
-
-        let inner = accesskit::Rect {
-            x0: (x * scale) as f64 + left as f64,
-            y0: (y * scale) as f64 + top as f64,
-            x1: ((x + width) * scale) as f64 - right as f64,
-            y1: ((y + height) * scale) as f64 - bottom as f64,
-        };
-
-        if let Some(adapter) = state.accesskit_adapter.as_mut() {
-            adapter.set_root_window_bounds(outer, inner);
-        }
+        self.0.state.borrow_mut().update_a11y_bounds();
     }
 }
 
@@ -2247,6 +2240,14 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+impl X11WindowStatePtr {
+    // AccessKit has no getter for the bounds it was given, but prints them.
+    pub(crate) fn accesskit_state(&self) -> String {
+        format!("{:?}", self.state.borrow().accesskit_adapter)
     }
 }
 
