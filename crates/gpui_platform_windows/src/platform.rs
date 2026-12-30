@@ -25,7 +25,6 @@ use windows::{
         Security::Credentials::*,
         System::{
             Com::*,
-            Ole::*,
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
@@ -50,7 +49,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{OleApartment, get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -79,6 +78,8 @@ pub struct WindowsPlatform {
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
     text_scale_listener: RefCell<Option<TextScaleListener>>,
+    /// Declared last, so that the fields above release their COM objects first.
+    _ole: OleApartment,
 }
 
 struct TextScaleListener {
@@ -240,9 +241,7 @@ impl WindowsPlatform {
     fn create(headless: bool) -> Result<Self> {
         let power_subscription = power::Registration::subscribe();
         keep_winrt_factories_loaded()?;
-        unsafe {
-            OleInitialize(None).context("unable to initialize Windows OLE")?;
-        }
+        let ole = OleApartment::new().context("unable to initialize Windows OLE")?;
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?);
 
@@ -289,23 +288,11 @@ impl WindowsPlatform {
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
 
-        let window_resources = if headless {
-            None
-        } else {
-            Some(WindowResources::new(
-                &inner,
-                foreground_executor.clone(),
-                handle,
-                validation_number,
-                inner.windows.clone(),
-                load_icon().unwrap_or_default(),
-            )?)
-        };
-
-        Ok(Self {
+        // From here on, dropping the platform on an error destroys its window.
+        let mut platform = Self {
             inner,
             handle,
-            window_resources,
+            window_resources: None,
             headless_windows: HeadlessWindows::new(foreground_executor.clone()),
             windowing_unavailable: RefCell::new(None),
             initial_windowing: RefCell::new(None),
@@ -318,7 +305,19 @@ impl WindowsPlatform {
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
             text_scale_listener: RefCell::new(None),
-        })
+            _ole: ole,
+        };
+        if !headless {
+            platform.window_resources = Some(WindowResources::new(
+                &platform.inner,
+                platform.foreground_executor.clone(),
+                handle,
+                validation_number,
+                platform.inner.windows.clone(),
+                load_icon().unwrap_or_default(),
+            )?);
+        }
+        Ok(platform)
     }
 
     #[cfg(test)]
@@ -1602,7 +1601,6 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
-            OleUninitialize();
         }
     }
 }
@@ -2076,6 +2074,41 @@ mod tests {
             .detach();
         drop(platform);
         assert_eq!(Rc::strong_count(&held), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_releases_what_it_holds_before_uninitializing_ole() -> anyhow::Result<()>
+    {
+        use std::{cell::Cell, mem::DropGuard, rc::Rc};
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+
+        fn in_single_threaded_apartment() -> bool {
+            let mut apartment = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: Both pointers are valid for the call.
+            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }.is_ok()
+                && matches!(apartment, APTTYPE_STA | APTTYPE_MAINSTA)
+        }
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let ole_initialized_at_release = Rc::new(Cell::new(None));
+        // Stands in for a COM object, such as the drop target helper.
+        let held = DropGuard::new(ole_initialized_at_release.clone(), |initialized| {
+            initialized.set(Some(in_single_threaded_apartment()));
+        });
+        gpui::Platform::on_open_urls(
+            &platform,
+            Box::new(move |_| {
+                let _held = &held;
+            }),
+        );
+        assert!(in_single_threaded_apartment());
+        drop(platform);
+        assert_eq!(ole_initialized_at_release.get(), Some(true));
+        assert!(!in_single_threaded_apartment());
         Ok(())
     }
 
