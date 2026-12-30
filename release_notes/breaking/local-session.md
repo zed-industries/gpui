@@ -6,9 +6,10 @@ place of `Arc<TestScheduler>`. `Scheduler::schedule_local`, `Scheduler::block`,
 `Task::from_async_task`, `RunnableMeta::new_with_callers_location`,
 `TestScheduler::allocate_session_id`, `gpui::TimerResolutionGuard`,
 `gpui::ForegroundExecutor::new(dispatcher)`, `gpui_scheduler::Yield`,
-`TestAppBuilder::with_scheduler`, `gpui::ForegroundExecutor::block_test` and
-the `advance_clock`, `tick` and `run_until_parked` methods on
-`gpui::BackgroundExecutor` are removed, and `Clock` now requires `Send + Sync`.
+`TestAppBuilder::with_scheduler`, `gpui::ForegroundExecutor::block_test`, the
+`gpui::TestForegroundExecutorExt` trait and the `advance_clock`, `tick` and
+`run_until_parked` methods on `gpui::BackgroundExecutor` are removed, and
+`Clock` now requires `Send + Sync`.
 `LocalExecutor::spawn_dedicated` and `DedicatedExecutor::new` are deprecated.
 [Migrate local sessions and test drivers](#migration).
 
@@ -103,10 +104,10 @@ In tests and benchmarks:
   work, `clock()` and `rng()`. `TestScheduler::parking_allowed()`,
   `TestScheduler::num_cpus_override()` and the inherent
   `TestScheduler::is_main_thread()` (use `Scheduler::is_main_thread`) are
-  removed. `TestSchedulerConfig` is now `#[non_exhaustive]`, so replace struct
-  literals such as `TestSchedulerConfig { seed, ..Default::default() }` with
-  `TestSchedulerConfig::with_seed(seed)`, or start from
-  `TestSchedulerConfig::default()` and assign the fields you change.
+  removed. `TestSchedulerConfig` has a new `log_clock` field, which prints
+  clock advances and expired timers. Struct literals that name every field
+  need it: add `log_clock: false`, or end the literal with
+  `..Default::default()` to keep the `DEBUG_SCHEDULER` default.
   `TestScheduler::allocate_session_id` is removed because sessions get their
   IDs when they are created, and `LocalExecutor::session_id()` now needs the
   `test-support` feature.
@@ -130,7 +131,8 @@ In tests and benchmarks:
   `run()` on the `TestDriver`.
 - Replace `foreground.block_test(future)` with `cx.driver().block_on(future)`.
   Like `block_test`, it keeps running the tasks of every session, including
-  the caller's.
+  the caller's. Remove imports of `gpui::TestForegroundExecutorExt`: the trait
+  only provided `block_test` and is gone with it, also from `gpui::prelude`.
 - `TestBackgroundExecutorExt::simulate_random_delay` and
   `TestScheduler::yield_random` now return `impl Future<Output = ()> + Send + Sync`
   instead of `gpui_scheduler::Yield`.

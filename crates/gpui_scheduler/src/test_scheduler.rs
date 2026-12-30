@@ -1037,7 +1037,6 @@ impl Scheduler for TestScheduler {
 }
 
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct TestSchedulerConfig {
     pub seed: u64,
     pub randomize_order: bool,
