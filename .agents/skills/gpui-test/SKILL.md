@@ -103,7 +103,7 @@ Prefer env vars over editing the test when narrowing a reproduction.
 
    When the harness prints `failing seed: <seed>`, switch to `SEED=<seed>` for all future debugging.
 
-5. If the failure is `Parking forbidden`, rerun with pending traces.
+5. If the failure is `Parking forbidden`, read the pending tasks the panic lists, each with its state and spawn location. If that doesn't explain the wait, rerun with pending traces.
 
    ```sh
    PENDING_TRACES=1 cargo -q test -p <crate-name> <test_name> -- --nocapture

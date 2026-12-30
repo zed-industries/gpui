@@ -3423,3 +3423,68 @@ fn dropping_the_last_local_executor_outside_a_turn_closes_work_sessions() {
     assert!(!owned_session.is_closed());
     assert!(!owner_rx.is_disconnected());
 }
+
+#[test]
+fn tasks_describes_each_task_until_it_leaves_the_session() {
+    use crate::TaskStatus::{Cancelled, Idle, Polling, Scheduled};
+
+    let session = Rc::new(LocalSession::new(scheduler(), |_| {}));
+    let executor = session.executor();
+    let statuses = |session: &LocalSession| {
+        let tasks = session.tasks();
+        tasks
+            .iter()
+            .map(|task| (task.status, task.polls))
+            .collect::<Vec<_>>()
+    };
+
+    let (wake, woken) = oneshot::channel::<()>();
+    let seen_while_polling = Rc::new(RefCell::new(Vec::new()));
+    let spawn_line = line!() + 1;
+    let waiting = executor.spawn({
+        let session = Rc::downgrade(&session);
+        let seen_while_polling = seen_while_polling.clone();
+        async move {
+            let session = session.upgrade().unwrap();
+            seen_while_polling.borrow_mut().extend(session.tasks());
+            drop(session);
+            woken.await.ok();
+        }
+    });
+    let parked = executor.spawn(std::future::pending::<()>());
+
+    let tasks = session.tasks();
+    assert_eq!(statuses(&session), [(Scheduled, 0), (Scheduled, 0)]);
+    assert_ne!(tasks[0].id, tasks[1].id);
+    assert_eq!(tasks[0].location.file(), file!());
+    assert_eq!(tasks[0].location.line(), spawn_line);
+    assert_eq!(tasks[0].dispatch, LocalDispatch::Normal);
+
+    assert!(session.turn());
+    let seen: Vec<_> = seen_while_polling
+        .borrow()
+        .iter()
+        .map(|task| (task.id, task.status, task.polls))
+        .collect();
+    assert_eq!(
+        seen,
+        [(tasks[0].id, Polling, 1), (tasks[1].id, Scheduled, 0)]
+    );
+    assert_eq!(statuses(&session), [(Idle, 1), (Scheduled, 0)]);
+
+    assert!(session.turn());
+    assert_eq!(statuses(&session), [(Idle, 1), (Idle, 1)]);
+
+    wake.send(()).unwrap();
+    assert_eq!(statuses(&session), [(Scheduled, 1), (Idle, 1)]);
+
+    drop(parked);
+    assert_eq!(statuses(&session), [(Scheduled, 1), (Cancelled, 1)]);
+
+    assert!(session.turn());
+    assert!(waiting.is_ready());
+    assert_eq!(statuses(&session), [(Cancelled, 1)]);
+
+    assert!(session.turn());
+    assert_eq!(statuses(&session), []);
+}

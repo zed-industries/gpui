@@ -6,6 +6,10 @@ use crate::{
     LocalDispatch, RunnableMeta,
     local_session::{SessionState, inbox::Inbox},
 };
+#[cfg(any(test, feature = "task-inspection"))]
+use crate::{TaskSnapshot, TaskStatus};
+#[cfg(any(test, feature = "task-inspection"))]
+use std::sync::atomic::AtomicU32;
 use std::{
     any::Any,
     cell::UnsafeCell,
@@ -132,6 +136,9 @@ pub(super) struct TaskHeader {
     state: AtomicU64,
     awaiter: UnsafeCell<Option<Waker>>,
     poll_state: UnsafeCell<PollState>,
+    /// How often the future has been polled. Only the session's thread writes it.
+    #[cfg(any(test, feature = "task-inspection"))]
+    polls: AtomicU32,
     pub(super) prev: UnsafeCell<Option<NonNull<TaskHeader>>>,
     pub(super) next: UnsafeCell<Option<NonNull<TaskHeader>>>,
     pub(super) linked: UnsafeCell<bool>,
@@ -189,6 +196,8 @@ impl TaskHeader {
                 state: AtomicU64::new(SESSION_OWNED | QUEUED | (2 * REF_ONE)),
                 awaiter: UnsafeCell::new(None),
                 poll_state: UnsafeCell::new(PollState::Idle),
+                #[cfg(any(test, feature = "task-inspection"))]
+                polls: AtomicU32::new(0),
                 prev: UnsafeCell::new(None),
                 next: UnsafeCell::new(None),
                 linked: UnsafeCell::new(false),
@@ -236,6 +245,8 @@ impl TaskHeader {
                 state: AtomicU64::new(UNSTARTED | QUEUED | panic_flag | (2 * REF_ONE)),
                 awaiter: UnsafeCell::new(None),
                 poll_state: UnsafeCell::new(PollState::Idle),
+                #[cfg(any(test, feature = "task-inspection"))]
+                polls: AtomicU32::new(0),
                 prev: UnsafeCell::new(None),
                 next: UnsafeCell::new(None),
                 linked: UnsafeCell::new(false),
@@ -276,6 +287,33 @@ impl TaskHeader {
         debug_assert!(Arc::ptr_eq(&self.inbox, session.inbox()));
         // SAFETY: Same thread-ownership witness as `poll_state`, and no reference escapes this call.
         unsafe { mem::replace(&mut *self.poll_state.get(), next) }
+    }
+
+    /// Describes the task as it is now, on `session`'s owning thread.
+    ///
+    /// # Safety
+    ///
+    /// `self` must belong to `session` (`Arc::ptr_eq(&self.inbox, session.inbox())`).
+    #[cfg(any(test, feature = "task-inspection"))]
+    pub(super) unsafe fn snapshot(&self, session: &SessionState) -> TaskSnapshot {
+        debug_assert!(Arc::ptr_eq(&self.inbox, session.inbox()));
+        // SAFETY: The caller guarantees that `self` belongs to `session`.
+        let poll_state = unsafe { self.poll_state(session) };
+        let state = self.state.load(Acquire);
+        let status = match poll_state {
+            PollState::Running | PollState::RunningWoken => TaskStatus::Polling,
+            PollState::Idle if state & CANCELLED != 0 => TaskStatus::Cancelled,
+            PollState::Idle if state & QUEUED != 0 => TaskStatus::Scheduled,
+            PollState::Idle => TaskStatus::Idle,
+        };
+        TaskSnapshot {
+            id: self.metadata.id(),
+            location: self.metadata.location(),
+            spawned: self.metadata.spawned(),
+            dispatch: self.dispatch,
+            status,
+            polls: self.polls.load(Relaxed),
+        }
     }
 
     /// Drops an idle task's future in-place on `session`'s thread during `SessionState::close`,
@@ -1027,6 +1065,11 @@ where
         // throughout `poll`, and `ManuallyDrop` avoids releasing the borrowed ref.
         let waker = mem::ManuallyDrop::new(unsafe { Waker::from_raw(raw_waker) });
         let mut cx = Context::from_waker(&waker);
+
+        #[cfg(any(test, feature = "task-inspection"))]
+        header
+            .polls
+            .store(header.polls.load(Relaxed).saturating_add(1), Relaxed);
 
         // SAFETY: We hold `poll_state == Running` on `session`'s thread; no re-entrant operation
         // touches `Stage` while `Running`, and `future` remains pinned inside `stage` until dropped.

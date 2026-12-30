@@ -131,8 +131,9 @@ is `150`.
 
 If a test fails with `Parking forbidden`, check for futures waiting on work the
 scheduler can't drive, such as real network I/O. Prefer replacing external
-systems with test doubles. Rerun with `PENDING_TRACES=1` to see each pending
-task's creation site.
+systems with test doubles. The panic lists each pending task with its state and
+the location that spawned it. Rerun with `PENDING_TRACES=1` to also see where
+each one is waiting.
 
 Import `gpui::prelude::*` or `gpui::TestBackgroundExecutorExt as _` for
 executor controls. For a test that waits on work GPUI doesn't control, call

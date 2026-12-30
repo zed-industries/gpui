@@ -534,6 +534,16 @@ impl<M: NotifyMode> LocalSession<M> {
         self.0.inbox.len()
     }
 
+    /// Describes the session's tasks, oldest first.
+    ///
+    /// A task submitted from another thread is listed once its first turn has
+    /// started it. Finished tasks aren't listed, even while their
+    /// [`Task`](crate::Task) handle still holds the output.
+    #[cfg(any(test, feature = "task-inspection"))]
+    pub fn tasks(&self) -> Vec<crate::TaskSnapshot> {
+        self.0.task_snapshots()
+    }
+
     /// Returns whether the session has been closed.
     pub fn is_closed(&self) -> bool {
         self.0.is_closed() || self.0.inbox.is_closed()
@@ -624,6 +634,24 @@ impl SessionState {
         F::Output: 'static,
     {
         TaskHeader::spawn_local(self, future, dispatch)
+    }
+
+    #[cfg(any(test, feature = "task-inspection"))]
+    fn task_snapshots(&self) -> Vec<crate::TaskSnapshot> {
+        let list = self.tasks.get();
+        let mut snapshots = Vec::with_capacity(list.len);
+        let mut next = list.head;
+        while let Some(raw) = next {
+            // SAFETY: A linked task holds `SESSION_OWNED`, which keeps it alive, and belongs to
+            // `self`. `next` is only accessed on this `!Send` session's thread, and nothing here
+            // runs code that could unlink a task.
+            unsafe {
+                let header = raw.as_ref();
+                snapshots.push(header.snapshot(self));
+                next = *header.next.get();
+            }
+        }
+        snapshots
     }
 
     /// Appends `raw` to `self.tasks`.

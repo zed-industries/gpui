@@ -23,7 +23,16 @@ features = ["test-support"]
 
 [features]
 # `TestScheduler`, `TestRuntime` and `TestClock`.
-test-support = ["dep:backtrace", "dep:blocking", "dep:gpui_util", "dep:indexmap", "dep:rand"]
+test-support = [
+    "dep:backtrace",
+    "dep:blocking",
+    "dep:gpui_util",
+    "dep:indexmap",
+    "dep:rand",
+    "task-inspection",
+]
+# `TaskId` and `LocalSession::tasks`. Each task stores its id and counts its polls.
+task-inspection = []
 # The `SEED` and `ITERATIONS` handling that benchmarks share with tests.
 bench-support = []
 #[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]

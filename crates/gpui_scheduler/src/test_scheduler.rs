@@ -724,6 +724,7 @@ impl TestDriver {
     fn run_and_track(&self, runnable: Runnable<RunnableMeta>) {
         let key = runnable.waker().data().addr();
         let waker = runnable.weak_waker();
+        let metadata = *runnable.metadata();
         self.state.lock().parked.swap_remove(&key);
         runnable.run();
 
@@ -734,7 +735,7 @@ impl TestDriver {
         let mut state = self.state.lock();
         match state.phase {
             Phase::Running => {
-                state.parked.insert(key, waker);
+                state.parked.insert(key, (waker, metadata));
             }
             Phase::Closing | Phase::Closed | Phase::Finished => {
                 // The task dropped the runtime while it ran, so it is the only
@@ -794,7 +795,7 @@ impl TestDriver {
             drop(runnables);
             drop(unstarted_sessions);
             // Waking a task queues it, and the next iteration drops the queue.
-            for waker in parked.into_values() {
+            for (waker, _) in parked.into_values() {
                 if let Some(waker) = waker.upgrade() {
                     waker.wake();
                 }
@@ -917,18 +918,58 @@ impl TestDriver {
             false
         } else if cfg!(miri) {
             // miri cannot debug print backtraces with `miri-disable-isolation` enabled
-            panic!("Parking forbidden.");
+            panic!("Parking forbidden. {}", self.pending_tasks());
         } else if self.state.lock().capture_pending_traces {
             let mut pending_traces = String::new();
             for (_, trace) in mem::take(&mut self.state.lock().pending_traces) {
                 writeln!(pending_traces, "{:?}", exclude_wakers_from_trace(trace)).unwrap();
             }
-            panic!("Parking forbidden. Pending traces:\n{}", pending_traces);
+            panic!(
+                "Parking forbidden. {}Pending traces:\n{}",
+                self.pending_tasks(),
+                pending_traces
+            );
         } else {
             panic!(
-                "Parking forbidden. Re-run with {PENDING_TRACES_VAR_NAME}=1 to show pending traces"
+                "Parking forbidden. {}Re-run with {PENDING_TRACES_VAR_NAME}=1 to show pending traces",
+                self.pending_tasks()
             );
         }
+    }
+
+    /// Lists the tasks that haven't finished, for the panic that reports that
+    /// none of them can make progress.
+    fn pending_tasks(&self) -> String {
+        let mut pending = String::from("Pending tasks:\n");
+        // Copied out, so that no session is used while `sessions` is borrowed.
+        let sessions: Vec<_> = self
+            .0
+            .sessions
+            .borrow()
+            .iter()
+            .map(|(session_id, session)| (*session_id, session.clone()))
+            .collect();
+        for (session_id, session) in sessions {
+            for task in session.tasks() {
+                writeln!(pending, "  {session_id:?}: {task}").unwrap();
+            }
+        }
+        // Copied out as well: dropping an upgraded waker can schedule its task,
+        // which takes the lock.
+        let parked: Vec<_> = self.state.lock().parked.values().cloned().collect();
+        for (waker, metadata) in parked {
+            // Finished tasks and those that nothing can wake no longer upgrade.
+            if waker.upgrade().is_some() {
+                writeln!(
+                    pending,
+                    "  background: task {} spawned at {}",
+                    metadata.id(),
+                    metadata.location()
+                )
+                .unwrap();
+            }
+        }
+        pending
     }
 }
 
@@ -1152,7 +1193,7 @@ struct SchedulerState {
     /// Tasks whose last poll was pending, keyed by the address of the task.
     /// A `WeakWaker` keeps that address from being reused. Addresses vary
     /// between runs, so this needs a map whose iteration order ignores them.
-    parked: IndexMap<usize, WeakWaker>,
+    parked: IndexMap<usize, (WeakWaker, RunnableMeta)>,
     /// Dedicated sessions, started from any thread, that haven't had a turn yet.
     unstarted_sessions: BTreeMap<SessionId, UnstartedSession>,
     blocked_sessions: Vec<SessionId>,
