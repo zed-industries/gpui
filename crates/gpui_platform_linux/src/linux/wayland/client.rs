@@ -368,6 +368,8 @@ pub(crate) struct Output {
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
+    /// Shared by the open windows. Released with the last one, so that an app that keeps running
+    /// without windows doesn't keep the device.
     pub(super) gpu_context: GpuContext,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
@@ -910,6 +912,9 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        if state.windows.is_empty() {
+            state.gpu_context.take();
+        }
     }
 }
 
@@ -1355,6 +1360,17 @@ impl WaylandConnection {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn gpu_state(&self) -> (bool, Option<(u32, u32)>) {
+        let state = self.0.borrow();
+        let has_context = state.gpu_context.borrow().is_some();
+        let hint = state.compositor_gpu;
+        (
+            has_context,
+            hint.map(|hint| (hint.vendor_id, hint.device_id)),
+        )
+    }
+
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
     }
@@ -1431,7 +1447,7 @@ impl WaylandConnection {
         });
 
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
             handle,

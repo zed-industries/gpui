@@ -30,10 +30,6 @@ fn isolated_display_input_and_clipboard() {
     });
 }
 
-#[cfg_attr(
-    not(feature = "x11"),
-    allow(unused_variables, reason = "only an X11 check uses the platform")
-)]
 async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
@@ -47,6 +43,8 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
         std::env::var(display).unwrap()
     );
+
+    check_gpu_context_lifetime(platform, cx).await;
 
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
@@ -93,6 +91,26 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+/// Windows share one GPU context, which goes with the last of them. The next window makes a new
+/// one, still preferring the compositor's GPU.
+async fn check_gpu_context_lifetime(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    let gpu_state = || platform.connection.borrow().gpu_state();
+    let (has_context, compositor_gpu) = gpu_state();
+    assert!(!has_context);
+
+    for _ in 0..2 {
+        let first = open_window(cx, point(px(40.), px(40.)), |_| gpui::Empty).await;
+        let second = open_window(cx, point(px(80.), px(80.)), |_| gpui::Empty).await;
+        assert_eq!(gpu_state(), (true, compositor_gpu));
+        for (window, has_context) in [(first, true), (second, false)] {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            assert_eq!(gpu_state(), (has_context, compositor_gpu));
+        }
+    }
 }
 
 #[cfg(feature = "x11")]

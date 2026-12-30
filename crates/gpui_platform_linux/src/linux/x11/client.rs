@@ -201,6 +201,8 @@ pub(crate) struct X11ClientState {
     pub(crate) current_count: usize,
     pub(crate) pinch_scale: f32,
 
+    /// Shared by the open windows. Released with the last one, so that an app that keeps running
+    /// without windows doesn't keep the device.
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
@@ -281,6 +283,9 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        if state.windows.is_empty() {
+            state.gpu_context.take();
+        }
     }
 
     pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -669,6 +674,17 @@ impl X11Client {
             }
         }));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_state(&self) -> (bool, Option<(u32, u32)>) {
+        let state = self.0.borrow();
+        let has_context = state.gpu_context.borrow().is_some();
+        let hint = state.compositor_gpu;
+        (
+            has_context,
+            hint.map(|hint| (hint.vendor_id, hint.device_id)),
+        )
     }
 
     pub(crate) fn has_windows(&self) -> bool {
@@ -1711,7 +1727,7 @@ impl X11Client {
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database

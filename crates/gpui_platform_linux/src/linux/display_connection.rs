@@ -111,6 +111,12 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.has_windows(), headless(windows) => !windows.is_empty())
     }
 
+    /// Whether the connection holds a GPU context, and the compositor GPU a new one prefers.
+    #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+    pub(crate) fn gpu_state(&self) -> (bool, Option<(u32, u32)>) {
+        dispatch!(self, connection => connection.gpu_state(), headless => (false, None))
+    }
+
     /// The environment this connection was made in, or `None` while headless.
     pub(crate) fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         dispatch!(self, connection => Some(connection.graphical_environment()), headless => None)
