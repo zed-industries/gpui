@@ -14,7 +14,9 @@ cargo test "${backend[@]}" --no-run
 
 run_tests() {
     cargo test "${platform[@]}" --test native --test lifecycle
-    cargo test "${backend[@]}" isolated_display_input_and_clipboard -- --ignored
+    # The display test's 30s timer can't fire if the event loop stalls. Bound
+    # the prebuilt test and its helpers, and keep the last step in the CI log.
+    timeout --verbose -k 5s 60s cargo test "${backend[@]}" isolated_display_input_and_clipboard -- --ignored --nocapture
 }
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
