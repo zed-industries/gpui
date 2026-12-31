@@ -321,18 +321,17 @@ impl KeyBindingContextPredicate {
             // (Pane > Pane) > Editor // should not match?
             // Pane > !Workspace <-- should match?
             // !Workspace        <-- shouldn't match?
-            Self::Descendant(parent, child) => {
-                for i in 0..contexts.len() - 1 {
-                    // [Workspace >  Pane], [Editor]
-                    if parent.eval_inner(&contexts[..=i], all_contexts) {
-                        if !child.eval_inner(&contexts[i + 1..], &contexts[i + 1..]) {
-                            return false;
-                        }
-                        return true;
-                    }
-                }
-                false
-            }
+            //
+            // Any matching parent will do: with `Pane > !Modal`, a pane inside a modal
+            // matches even though the pane around that modal doesn't.
+            Self::Descendant(parent, child) => (1..contexts.len()).any(|child_start| {
+                // [Workspace >  Pane], [Editor]
+                //
+                // `depth_of` leaves deeper contexts out of `contexts`, but a negated
+                // child has to see those too.
+                parent.eval_inner(&contexts[..child_start], all_contexts)
+                    && child.eval_inner(&contexts[child_start..], &all_contexts[child_start..])
+            }),
             Self::And(left, right) => {
                 left.eval_inner(contexts, all_contexts) && right.eval_inner(contexts, all_contexts)
             }

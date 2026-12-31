@@ -862,6 +862,36 @@ mod tests {
     }
 
     #[test]
+    fn test_negated_child_context_excludes_only_contexts_below_its_parent() {
+        #[track_caller]
+        fn assert_enabled(context_stack: &str, enabled: bool) {
+            let keymap = Keymap::new(vec![KeyBinding::new(
+                "ctrl-a",
+                ActionAlpha,
+                Some("Pane > !Modal"),
+            )]);
+            let context_stack = context_stack
+                .split(" > ")
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            let (bindings, _) =
+                keymap.bindings_for_input(&[Keystroke::parse("ctrl-a").unwrap()], &context_stack);
+            assert_eq!(!bindings.is_empty(), enabled);
+        }
+
+        assert_enabled("Pane > Editor", true);
+        assert_enabled("Modal > Pane > Editor", true);
+        assert_enabled("Pane > Modal > Pane > Editor", true);
+
+        assert_enabled("Pane > Modal", false);
+        assert_enabled("Pane > Modal > Editor", false);
+
+        // The binding must not match at the depth of a context above the modal.
+        assert_enabled("Pane > Editor > Modal", false);
+        assert_enabled("Pane > Modal > Pane > Editor > Modal", false);
+    }
+
+    #[test]
     fn test_bindings_for_action() {
         let bindings = [
             KeyBinding::new("ctrl-a", ActionAlpha {}, Some("pane")),
