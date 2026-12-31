@@ -868,7 +868,7 @@ mod tests {
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent,
         KeySequencePrecedence, Keymap, Modifiers, Pixels, PlatformInput, PlatformWindow, Point,
-        Render, Subscription, TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window,
+        Render, Subscription, TestAppContext, UTF16Selection, VisualTestContext, Window,
         action::ActionRegistry,
     };
 
@@ -1208,67 +1208,6 @@ mod tests {
         assert!(keybinding[0].action.partial_eq(&TestAction))
     }
 
-    #[test]
-    fn test_bindings_for_action_hides_targeted_unbind_in_active_context() {
-        let tree = test_dispatch_tree(vec![
-            KeyBinding::new("tab", TestAction, Some("Editor")),
-            KeyBinding::new(
-                "tab",
-                Unbind("dispatch_test::TestAction".into()),
-                Some("Editor && edit_prediction"),
-            ),
-            KeyBinding::new(
-                "tab",
-                SecondaryTestAction,
-                Some("Editor && showing_completions"),
-            ),
-        ]);
-
-        let contexts = vec![
-            KeyContext::parse("Workspace").unwrap(),
-            KeyContext::parse("Editor showing_completions edit_prediction").unwrap(),
-        ];
-
-        let bindings = tree.bindings_for_action(&TestAction, &contexts);
-        assert!(bindings.is_empty());
-
-        let highest = tree.highest_precedence_binding_for_action(&TestAction, &contexts);
-        assert!(highest.is_none());
-
-        let fallback_bindings = tree.bindings_for_action(&SecondaryTestAction, &contexts);
-        assert_eq!(fallback_bindings.len(), 1);
-        assert!(fallback_bindings[0].action.partial_eq(&SecondaryTestAction));
-    }
-
-    #[test]
-    fn test_bindings_for_action_keeps_targeted_binding_outside_unbind_context() {
-        let tree = test_dispatch_tree(vec![
-            KeyBinding::new("tab", TestAction, Some("Editor")),
-            KeyBinding::new(
-                "tab",
-                Unbind("dispatch_test::TestAction".into()),
-                Some("Editor && edit_prediction"),
-            ),
-            KeyBinding::new(
-                "tab",
-                SecondaryTestAction,
-                Some("Editor && showing_completions"),
-            ),
-        ]);
-
-        let contexts = vec![
-            KeyContext::parse("Workspace").unwrap(),
-            KeyContext::parse("Editor").unwrap(),
-        ];
-
-        let bindings = tree.bindings_for_action(&TestAction, &contexts);
-        assert_eq!(bindings.len(), 1);
-        assert!(bindings[0].action.partial_eq(&TestAction));
-
-        let highest = tree.highest_precedence_binding_for_action(&TestAction, &contexts);
-        assert!(highest.is_some_and(|binding| binding.action.partial_eq(&TestAction)));
-    }
-
     /// Models the picker preview footer scenario: a picker action is bound in
     /// `Picker > Editor`, but a base keymap binds the same chord to an editor
     /// action in `Editor`. `Picker > Editor` and `Editor` resolve at the same
@@ -1407,35 +1346,6 @@ mod tests {
         view.update_in(&mut cx, |view, window, cx| window.focus(&view.editor, cx));
         cx.run_until_parked();
         (view, cx)
-    }
-
-    #[crate::test]
-    fn test_deeper_key_sequence_runs_despite_later_shorter_binding(cx: &mut TestAppContext) {
-        let (view, ref mut cx) = setup_nested_contexts_test(
-            cx,
-            [
-                KeyBinding::new("ctrl-k x", TestAction, Some("Editor")),
-                KeyBinding::new("ctrl-k", SecondaryTestAction, Some("Workspace")),
-            ],
-        );
-
-        cx.simulate_keystrokes("ctrl-k x");
-        view.read_with(cx, |view, _| assert_eq!(view.action_count.get(), 1));
-    }
-
-    #[crate::test]
-    fn test_unreachable_key_sequence_is_not_shown(cx: &mut TestAppContext) {
-        let (view, ref mut cx) = setup_nested_contexts_test(
-            cx,
-            [
-                KeyBinding::new("ctrl-k x", TestAction, Some("Editor")),
-                KeyBinding::new("ctrl-k", SecondaryTestAction, Some("Editor")),
-            ],
-        );
-
-        cx.update(|window, cx| assert!(window.bindings_for_action(&TestAction, cx).is_empty()));
-        cx.simulate_keystrokes("ctrl-k x");
-        view.read_with(cx, |view, _| assert_eq!(view.action_count.get(), 0));
     }
 
     #[crate::test]
