@@ -418,7 +418,8 @@ pub(crate) struct WaylandClientState {
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
     clipboard: Clipboard,
-    data_offers: Vec<DataOffer<WlDataOffer>>,
+    /// Offers not yet assigned to the clipboard or a drag.
+    pub(crate) pending_data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     cursor: Cursor,
     startup_activation_token: Option<String>,
@@ -635,6 +636,14 @@ impl WaylandClientState {
             return;
         };
         activation.activate(startup_activation_token, surface);
+    }
+
+    fn take_pending_data_offer(&mut self, offer: &WlDataOffer) -> Option<DataOffer<WlDataOffer>> {
+        let ix = self
+            .pending_data_offers
+            .iter()
+            .position(|pending| pending.inner.id() == offer.id())?;
+        Some(self.pending_data_offers.remove(ix))
     }
 }
 
@@ -970,7 +979,7 @@ impl WaylandClientState {
 /// A connection to the Wayland compositor.
 ///
 /// Not `Clone`: dropping it tears down the connection and its event-loop sources.
-pub(crate) struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
+pub(crate) struct WaylandConnection(pub(crate) Rc<RefCell<WaylandClientState>>);
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
@@ -1221,7 +1230,7 @@ impl WaylandConnection {
             cursor_style: None,
             cursor_hidden_window: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
-            data_offers: Vec::new(),
+            pending_data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
             startup_activation_token: activation_token,
@@ -3025,23 +3034,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         match event {
             // Clipboard
             wl_data_device::Event::DataOffer { id: data_offer } => {
-                state.data_offers.push(DataOffer::new(data_offer));
-                if state.data_offers.len() > 2 {
-                    // At most we store a clipboard offer and a drag and drop offer.
-                    state.data_offers.remove(0).inner.destroy();
-                }
+                state.pending_data_offers.push(DataOffer::new(data_offer));
             }
             wl_data_device::Event::Selection { id: data_offer } => {
-                if let Some(offer) = data_offer {
-                    let offer = state
-                        .data_offers
-                        .iter()
-                        .find(|wrapper| wrapper.inner.id() == offer.id());
-                    let offer = offer.cloned();
-                    state.clipboard.set_offer(offer);
-                } else {
-                    state.clipboard.set_offer(None);
-                }
+                let offer = data_offer.and_then(|offer| state.take_pending_data_offer(&offer));
+                state.clipboard.set_offer(offer);
             }
 
             // Drag and drop
@@ -3054,7 +3051,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 if let Some(data_offer) = data_offer {
+                    state.take_pending_data_offer(&data_offer);
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                        data_offer.destroy();
                         return;
                     };
                     let uri_read_generation =
@@ -3092,6 +3091,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 Ok(list) => list,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
@@ -3187,7 +3187,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
 
             // Clipboard
             if let Some(offer) = state
-                .data_offers
+                .pending_data_offers
                 .iter_mut()
                 .find(|wrapper| wrapper.inner.id() == data_offer.id())
             {

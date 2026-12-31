@@ -168,7 +168,9 @@ impl Clipboard {
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
-        self.current_offer = data_offer;
+        if let Some(replaced) = std::mem::replace(&mut self.current_offer, data_offer) {
+            replaced.inner.destroy();
+        }
     }
 
     pub(super) fn set_primary_offer(

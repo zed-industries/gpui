@@ -14,6 +14,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
 mod compose;
+#[cfg(feature = "wayland")]
+mod wayland_drag;
 
 #[test]
 #[ignore = "requires a private display and input devices"]
@@ -30,10 +32,6 @@ fn isolated_display_input_and_clipboard() {
     });
 }
 
-#[cfg_attr(
-    not(feature = "x11"),
-    allow(unused_variables, reason = "only an X11 check uses the platform")
-)]
 async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
@@ -88,6 +86,10 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_unreadable_keymap(platform, handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+    }
+    #[cfg(feature = "wayland")]
+    if compositor == "Wayland" {
+        wayland_drag::check(platform, cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())
