@@ -605,6 +605,95 @@ impl ShadowCase {
     }
 }
 
+pub(crate) fn backdrop_blurs() -> SceneSpec {
+    SceneSpec::new(
+        "backdrop_blurs",
+        "Panels that blur the red and blue stripes and the text behind them, over the \
+         checkerboard. Rows set the blur radius. Columns: the blur alone; under a translucent \
+         background; with rounded corners and a border; at half opacity, where the sharp stripes \
+         show through the blurred ones; with an accent square painted on top, which must stay \
+         sharp and not tint the blur around it; and a second blur over the right half of the \
+         first, which must be smoother than the left half. The stripes above and below each \
+         panel must stay sharp up to its edge.",
+        size(px(760.), px(360.)),
+        |palette, _, cx| {
+            let palette = *palette;
+            element_view(cx, move |_, _| {
+                let columns = [
+                    "blur",
+                    "tinted",
+                    "rounded",
+                    "opacity 0.5",
+                    "content",
+                    "nested",
+                ];
+                let mut grid = Grid::new(&palette, size(px(80.), px(80.)), columns);
+                for radius in [2., 6., 16.] {
+                    let radius = px(radius);
+                    let panel = || {
+                        div()
+                            .absolute()
+                            .left(px(8.))
+                            .top(px(16.))
+                            .w(px(56.))
+                            .h(px(40.))
+                            .backdrop_blur(radius)
+                    };
+                    let panels = [
+                        panel(),
+                        panel().bg(palette.surface.opacity(0.5)),
+                        panel()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(palette.accent),
+                        panel().opacity(0.5),
+                        panel()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(16.)).bg(palette.accent)),
+                        panel().child(
+                            div()
+                                .absolute()
+                                .left(px(28.))
+                                .size_full()
+                                .w(px(28.))
+                                .backdrop_blur(radius),
+                        ),
+                    ];
+                    let cells = panels.map(|panel| {
+                        let stripe = |left: f32, color: u32| {
+                            div()
+                                .absolute()
+                                .left(px(left))
+                                .w(px(12.))
+                                .h_full()
+                                .bg(rgb(color))
+                        };
+                        div()
+                            .relative()
+                            .size(px(72.))
+                            .child(stripe(12., 0xff0000))
+                            .child(stripe(48., 0x0000ff))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(26.))
+                                    .left(px(8.))
+                                    .text_size(px(14.))
+                                    .text_color(palette.text)
+                                    .child("Backdrop"),
+                            )
+                            .child(panel)
+                    });
+                    grid = grid.row(format!("{radius}"), cells);
+                }
+                scene_root(&palette, "backdrop_blurs").child(grid)
+            })
+        },
+    )
+}
+
 pub(crate) fn opacity_blend() -> SceneSpec {
     SceneSpec::new(
         "opacity_blend",

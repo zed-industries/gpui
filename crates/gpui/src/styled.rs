@@ -771,6 +771,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Blurs what was painted behind this element, within its bounds and
+    /// rounded corners, like CSS `backdrop-filter: blur()`. `radius` is the
+    /// Gaussian standard deviation. Give the element a translucent background
+    /// to tint the blurred backdrop.
+    fn backdrop_blur(mut self, radius: impl Into<crate::Pixels>) -> Self {
+        self.style().backdrop_blur = Some(radius.into());
+        self
+    }
+
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {

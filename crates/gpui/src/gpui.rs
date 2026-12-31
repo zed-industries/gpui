@@ -295,10 +295,11 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+    BackdropBlur, BackdropBlurParams, BackdropBlurPlan, BackdropBlurScratchSizes, BorderStyle,
+    ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
     PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    PrimitiveBatch, Quad, Scene, SceneSegment, Shadow, SpriteAnimationId, SubpixelSprite,
+    Underline, quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{

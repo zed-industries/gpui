@@ -1358,3 +1358,130 @@ bool has_border(Edges_ScaledPixels border_widths) {
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
+
+// Matches `gpui::BackdropBlurParams`.
+struct BlurParams {
+  float4 bounds;
+  float4 clip;
+  float4 corner_radii;
+  float2 sample_origin;
+  float2 source_size;
+  float2 texture_size;
+  float2 direction;
+  float2 viewport;
+  float sigma;
+  float factor;
+  float opacity;
+  uint premultiplied;
+  float2 pad;
+};
+
+struct BlurVertexOutput {
+  float4 position [[position]];
+};
+
+constant int BLUR_MAX_KERNEL_RADIUS = 48;
+
+constexpr sampler blur_sampler(mag_filter::linear, min_filter::linear,
+                               address::clamp_to_edge);
+
+vertex BlurVertexOutput backdrop_blur_fullscreen_vertex(uint vertex_id [[vertex_id]]) {
+  float2 uv = float2(float((vertex_id << 1) & 2u), float(vertex_id & 2u));
+  BlurVertexOutput output;
+  output.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+  return output;
+}
+
+static float4 blur_load(texture2d<float> source, constant BlurParams &params,
+                        int2 position) {
+  int2 last = int2(params.source_size) - int2(1, 1);
+  int2 clamped = clamp(position, int2(0, 0), last);
+  return source.read(uint2(clamped));
+}
+
+fragment float4 backdrop_blur_downsample_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &params [[buffer(0)]],
+    texture2d<float> source [[texture(0)]]) {
+  int factor = max(int(params.factor), 1);
+  int2 origin = int2(floor(input.position.xy)) * factor;
+  float4 sum = float4(0.0);
+  for (int y = 0; y < factor; y++) {
+    for (int x = 0; x < factor; x++) {
+      sum += blur_load(source, params, origin + int2(x, y));
+    }
+  }
+  return sum / float(factor * factor);
+}
+
+fragment float4 backdrop_blur_gaussian_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &params [[buffer(0)]],
+    texture2d<float> source [[texture(0)]]) {
+  int2 center = int2(floor(input.position.xy));
+  float sigma = params.sigma;
+  if (sigma <= 0.0) {
+    return blur_load(source, params, center);
+  }
+  int radius = min(int(ceil(sigma * 3.0)), BLUR_MAX_KERNEL_RADIUS);
+  int2 stride = int2(params.direction);
+  float falloff = -0.5 / (sigma * sigma);
+  float4 sum = float4(0.0);
+  float weight_sum = 0.0;
+  for (int offset = -radius; offset <= radius; offset++) {
+    float d = float(offset);
+    float weight = exp(d * d * falloff);
+    sum += blur_load(source, params, center + stride * offset) * weight;
+    weight_sum += weight;
+  }
+  return sum / weight_sum;
+}
+
+vertex BlurVertexOutput backdrop_blur_composite_vertex(
+    uint vertex_id [[vertex_id]], constant BlurParams &params [[buffer(0)]]) {
+  float2 top_left = max(params.bounds.xy, params.clip.xy);
+  float2 bottom_right = min(params.bounds.xy + params.bounds.zw,
+                            params.clip.xy + params.clip.zw);
+  float2 size = max(bottom_right - top_left, float2(0.0));
+  float2 unit = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  // `device` is an address space keyword in Metal, so it can't name a variable.
+  float2 corner = top_left + unit * size;
+  float2 ndc = corner / params.viewport * float2(2.0, -2.0) + float2(-1.0, 1.0);
+  BlurVertexOutput output;
+  output.position = float4(ndc, 0.0, 1.0);
+  return output;
+}
+
+static float blur_bounds_sdf(float2 position, constant BlurParams &params) {
+  float2 half_size = params.bounds.zw * 0.5;
+  float2 center_to_point = position - (params.bounds.xy + half_size);
+  float radius;
+  if (center_to_point.x < 0.0) {
+    radius = center_to_point.y < 0.0 ? params.corner_radii.x : params.corner_radii.w;
+  } else {
+    radius = center_to_point.y < 0.0 ? params.corner_radii.y : params.corner_radii.z;
+  }
+  float2 corner_center_to_point = abs(center_to_point) - half_size + radius;
+  if (radius == 0.0) {
+    return max(corner_center_to_point.x, corner_center_to_point.y);
+  }
+  float outside = length(max(float2(0.0), corner_center_to_point));
+  float inside = min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+  return outside + inside - radius;
+}
+
+fragment float4 backdrop_blur_composite_fragment(
+    BlurVertexOutput input [[stage_in]],
+    constant BlurParams &params [[buffer(0)]],
+    texture2d<float> source [[texture(0)]]) {
+  float coverage = saturate(0.5 - blur_bounds_sdf(input.position.xy, params));
+  float alpha = coverage * params.opacity;
+  if (alpha <= 0.0) {
+    discard_fragment();
+  }
+  float2 texel = (input.position.xy - params.sample_origin) / params.factor;
+  float2 clamped = clamp(texel, float2(0.5), params.source_size - float2(0.5));
+  float4 color = source.sample(blur_sampler, clamped / params.texture_size, level(0.0));
+  float multiplier = params.premultiplied != 0u ? alpha : 1.0;
+  return float4(color.rgb * multiplier, alpha);
+}

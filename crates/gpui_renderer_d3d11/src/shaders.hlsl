@@ -1425,3 +1425,126 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Backdrop blur
+**
+*/
+
+// Matches `gpui::BackdropBlurParams`.
+cbuffer BlurParams: register(b2) {
+    float4 blur_bounds;
+    float4 blur_clip;
+    float4 blur_corner_radii;
+    float2 blur_sample_origin;
+    float2 blur_source_size;
+    float2 blur_texture_size;
+    float2 blur_direction;
+    float2 blur_viewport;
+    float blur_sigma;
+    float blur_factor;
+    float blur_opacity;
+    uint blur_premultiplied;
+    float2 blur_pad;
+};
+
+Texture2D<float4> blur_source: register(t4);
+SamplerState blur_sampler: register(s0);
+
+static const int BLUR_MAX_KERNEL_RADIUS = 48;
+
+// Covers the viewport with one triangle.
+float4 blur_fullscreen_vertex(uint vertex_id) {
+    float2 uv = float2(float((vertex_id << 1) & 2), float(vertex_id & 2));
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 backdrop_blur_downsample_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 backdrop_blur_gaussian_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 blur_load(int2 position) {
+    int2 last = int2(blur_source_size) - int2(1, 1);
+    return blur_source.Load(int3(clamp(position, int2(0, 0), last), 0));
+}
+
+float4 backdrop_blur_downsample_fragment(float4 position: SV_Position): SV_Target {
+    int factor = max(int(blur_factor), 1);
+    int2 origin = int2(floor(position.xy)) * factor;
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [loop]
+    for (int y = 0; y < factor; y++) {
+        [loop]
+        for (int x = 0; x < factor; x++) {
+            sum += blur_load(origin + int2(x, y));
+        }
+    }
+    return sum / float(factor * factor);
+}
+
+float4 backdrop_blur_gaussian_fragment(float4 position: SV_Position): SV_Target {
+    int2 center = int2(floor(position.xy));
+    float sigma = blur_sigma;
+    if (sigma <= 0.0) {
+        return blur_load(center);
+    }
+    int radius = min(int(ceil(sigma * 3.0)), BLUR_MAX_KERNEL_RADIUS);
+    int2 stride = int2(blur_direction);
+    float falloff = -0.5 / (sigma * sigma);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float weight_sum = 0.0;
+    [loop]
+    for (int offset = -radius; offset <= radius; offset++) {
+        float d = float(offset);
+        float weight = exp(d * d * falloff);
+        sum += blur_load(center + stride * offset) * weight;
+        weight_sum += weight;
+    }
+    return sum / weight_sum;
+}
+
+float4 backdrop_blur_composite_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    float2 top_left = max(blur_bounds.xy, blur_clip.xy);
+    float2 bottom_right = min(blur_bounds.xy + blur_bounds.zw, blur_clip.xy + blur_clip.zw);
+    float2 size = max(bottom_right - top_left, float2(0.0, 0.0));
+    float2 unit = float2(float(vertex_id & 1), 0.5 * float(vertex_id & 2));
+    float2 device = top_left + unit * size;
+    float2 ndc = device / blur_viewport * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    return float4(ndc, 0.0, 1.0);
+}
+
+float blur_bounds_sdf(float2 position) {
+    float2 half_size = blur_bounds.zw * 0.5;
+    float2 center_to_point = position - (blur_bounds.xy + half_size);
+    float radius;
+    if (center_to_point.x < 0.0) {
+        radius = center_to_point.y < 0.0 ? blur_corner_radii.x : blur_corner_radii.w;
+    } else {
+        radius = center_to_point.y < 0.0 ? blur_corner_radii.y : blur_corner_radii.z;
+    }
+    float2 corner_center_to_point = abs(center_to_point) - half_size + radius;
+    if (radius == 0.0) {
+        return max(corner_center_to_point.x, corner_center_to_point.y);
+    }
+    float outside = length(max(float2(0.0, 0.0), corner_center_to_point));
+    float inside = min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+    return outside + inside - radius;
+}
+
+float4 backdrop_blur_composite_fragment(float4 position: SV_Position): SV_Target {
+    float coverage = saturate(0.5 - blur_bounds_sdf(position.xy));
+    float alpha = coverage * blur_opacity;
+    if (alpha <= 0.0) {
+        discard;
+    }
+    float2 texel = (position.xy - blur_sample_origin) / blur_factor;
+    float2 clamped = clamp(texel, float2(0.5, 0.5), blur_source_size - float2(0.5, 0.5));
+    float4 color = blur_source.SampleLevel(blur_sampler, clamped / blur_texture_size, 0.0);
+    float multiplier = blur_premultiplied != 0 ? alpha : 1.0;
+    return float4(color.rgb * multiplier, alpha);
+}
