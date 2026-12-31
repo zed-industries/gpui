@@ -2,13 +2,16 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use objc2::{class, msg_send, rc::Retained};
+use objc2::{class, msg_send, rc::Retained, runtime::ProtocolObject};
 #[expect(
     deprecated,
     reason = "Preserve the existing file-copy pasteboard format"
 )]
 use objc2_app_kit::NSFilenamesPboardType;
-use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardNameFind, NSPasteboardTypeHTML,
+    NSPasteboardTypeRTF, NSPasteboardTypeString,
+};
 use objc2_foundation::{NSArray, NSData, NSString};
 use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
@@ -65,6 +68,8 @@ impl Pasteboard {
         &self,
         image_preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
+        let mut entries = Vec::new();
+        let include_image;
         // SAFETY: The property list and its elements are checked before using their typed APIs.
         unsafe {
             // Check for file paths first
@@ -89,27 +94,30 @@ impl Pasteboard {
                     }
                 }
                 if !paths.is_empty() {
-                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
-
-                    // Also include the string representation so text editors can
-                    // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
-                        entries.push(string_item);
-                    }
-
-                    return Some(ClipboardItem { entries });
+                    entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(paths)));
                 }
             }
 
-            // Next, check for a plain string.
-            if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
-            }
+            entries.extend(self.read_string_from_pasteboard());
+            // Browsers can offer an image with HTML describing it. Only paths
+            // and plain text take precedence over an image.
+            include_image = entries.is_empty();
+            let read = |kind| String::from_utf8(self.data_for_type(kind)?).ok();
+            entries.extend(read(NSPasteboardTypeHTML).map(ClipboardEntry::Html));
+            entries.extend(read(NSPasteboardTypeRTF).map(ClipboardEntry::Rtf));
         }
 
-        self.read_image(image_preferences).map(ClipboardItem::from)
+        if include_image {
+            entries.extend(
+                self.read_image(image_preferences)
+                    .map(ClipboardEntry::Image),
+            );
+        }
+        (!entries.is_empty()).then_some(ClipboardItem { entries })
+    }
+
+    pub(crate) fn read_custom_format(&self, format: &str) -> Option<Vec<u8>> {
+        self.data_for_type(&NSString::from_str(format))
     }
 
     fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
@@ -165,6 +173,7 @@ impl Pasteboard {
             return;
         }
 
+        let output = NSPasteboardItem::new();
         let mut filenames = Vec::new();
         let mut text: Option<ClipboardString> = None;
         for entry in item.entries {
@@ -188,17 +197,41 @@ impl Pasteboard {
                         text = Some(string);
                     }
                 }
+                ClipboardEntry::Html(html) => {
+                    // SAFETY: AppKit supplies an immutable pasteboard type constant.
+                    output.setData_forType(&NSData::with_bytes(html.as_bytes()), unsafe {
+                        NSPasteboardTypeHTML
+                    });
+                }
+                ClipboardEntry::Rtf(rtf) => {
+                    // SAFETY: AppKit supplies an immutable pasteboard type constant.
+                    output.setData_forType(&NSData::with_bytes(rtf.as_bytes()), unsafe {
+                        NSPasteboardTypeRTF
+                    });
+                }
+                ClipboardEntry::Custom { format, data } => {
+                    if format.is_empty() || format.contains('\0') {
+                        continue;
+                    }
+                    output
+                        .setData_forType(&NSData::with_bytes(&data), &NSString::from_str(&format));
+                }
                 // Images are only supported as standalone clipboard items.
                 ClipboardEntry::Image(_) => {}
             }
         }
 
+        if let Some(text) = text {
+            self.write_plaintext(&output, &text);
+        }
         self.inner.clearContents();
+        if !output.types().is_empty() {
+            self.inner
+                .writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*output)]));
+        }
+        // The legacy filenames type is not a UTI, so NSPasteboardItem rejects it.
         if !filenames.is_empty() {
             self.write_files(&filenames);
-        }
-        if let Some(text) = text {
-            self.write_plaintext(&text);
         }
     }
 
@@ -216,22 +249,19 @@ impl Pasteboard {
         }
     }
 
-    fn write_plaintext(&self, string: &ClipboardString) {
+    fn write_plaintext(&self, output: &NSPasteboardItem, string: &ClipboardString) {
         // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
         unsafe {
             let text_bytes = NSData::with_bytes(string.text.as_bytes());
-            self.inner
-                .setData_forType(Some(&text_bytes), NSPasteboardTypeString);
+            output.setData_forType(&text_bytes, NSPasteboardTypeString);
 
             if let Some(metadata) = string.metadata.as_ref() {
                 let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
                 let hash_bytes = NSData::with_bytes(&hash_bytes);
-                self.inner
-                    .setData_forType(Some(&hash_bytes), &self.text_hash_type);
+                output.setData_forType(&hash_bytes, &self.text_hash_type);
 
                 let metadata_bytes = NSData::with_bytes(metadata.as_bytes());
-                self.inner
-                    .setData_forType(Some(&metadata_bytes), &self.metadata_type);
+                output.setData_forType(&metadata_bytes, &self.metadata_type);
             }
         }
     }
@@ -332,6 +362,31 @@ mod tests {
             // SAFETY: Only this fixture owns the unique pasteboard and won't use it again.
             let _: () = unsafe { msg_send![&*self.0.inner, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn rich_text_and_custom_data_share_one_item() {
+        let board = TestPasteboard::unique();
+        let format = "dev.gpui.test";
+        let mut item = ClipboardItem::new_string_with_metadata("hello".into(), "metadata".into());
+        item.entries
+            .push(ClipboardEntry::Html("<b>hello</b>".into()));
+        item.entries
+            .push(ClipboardEntry::Rtf(r"{\rtf1 hello}".into()));
+        let mut offered = item.clone();
+        offered.entries.push(ClipboardEntry::Custom {
+            format: format.into(),
+            data: vec![0, 255, 0],
+        });
+        board.write(offered);
+        assert_eq!(board.read(), Some(item));
+        assert_eq!(board.0.read_custom_format(format), Some(vec![0, 255, 0]));
+        board.write(ClipboardItem::new_html("<i>only</i>".into()));
+        assert_eq!(
+            board.read(),
+            Some(ClipboardItem::new_html("<i>only</i>".into()))
+        );
+        assert_eq!(board.0.read_custom_format(format), None);
     }
 
     #[test]
@@ -601,6 +656,25 @@ mod tests {
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn copied_image_keeps_html_and_png() {
+        let pasteboard = TestPasteboard::unique();
+        let html = "<img src='example.png'>";
+        let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
+        // SAFETY: Both pasteboard types are immutable AppKit constants.
+        let (html_type, png_type) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypePNG) };
+        let board = &pasteboard.0.inner;
+        assert!(board.setData_forType(Some(&NSData::with_bytes(html.as_bytes())), html_type));
+        assert!(board.setData_forType(Some(&NSData::with_bytes(png.bytes())), png_type));
+        assert_eq!(
+            pasteboard.read().unwrap().entries,
+            [
+                ClipboardEntry::Html(html.into()),
+                ClipboardEntry::Image(png)
+            ]
+        );
     }
 
     #[test]
