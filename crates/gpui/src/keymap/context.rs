@@ -180,7 +180,8 @@ pub enum KeyBindingContextPredicate {
     Identifier(SharedString),
     /// A predicate that will match a given key-value pair.
     Equal(SharedString, SharedString),
-    /// A predicate that will match a given key-value pair not being present.
+    /// A predicate that will match a given key-value pair not being present in any context,
+    /// like [`Self::Not`] around [`Self::Equal`].
     NotEqual(SharedString, SharedString),
     /// A predicate that will match a given predicate appearing below another predicate.
     /// in the element tree
@@ -303,10 +304,9 @@ impl KeyBindingContextPredicate {
                 .get(left)
                 .map(|value| value == right)
                 .unwrap_or(false),
-            Self::NotEqual(left, right) => context
-                .get(left)
-                .map(|value| value != right)
-                .unwrap_or(true),
+            Self::NotEqual(left, right) => !all_contexts
+                .iter()
+                .any(|context| context.get(left) == Some(right)),
             Self::Not(pred) => {
                 for i in 0..all_contexts.len() {
                     if pred.eval_inner(&all_contexts[..=i], all_contexts) {
@@ -735,6 +735,27 @@ mod tests {
             let b = KeyBindingContextPredicate::parse(b).unwrap();
             assert_eq!(a.is_superset(&b), result, "({a:?}).is_superset({b:?})");
         }
+    }
+
+    #[test]
+    fn test_not_equal_is_a_negated_equal() {
+        #[track_caller]
+        fn assert_depth(context_stack: &str, expected: Option<usize>) {
+            let context_stack = context_stack
+                .split(" > ")
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            for source in ["mode != full", "!(mode == full)"] {
+                let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+                assert_eq!(predicate.depth_of(&context_stack), expected, "{source}");
+            }
+        }
+
+        assert_depth("Editor", Some(1));
+        assert_depth("Editor mode=single > Menu", Some(2));
+        assert_depth("Editor mode=full", None);
+        assert_depth("Editor mode=full > Menu", None);
+        assert_depth("Workspace > Editor mode=full", None);
     }
 
     #[test]
