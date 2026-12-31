@@ -84,6 +84,22 @@ fn binding_is_unbound(disabled_binding: &KeyBinding, binding: &KeyBinding) -> bo
             .is_some_and(|unbind| unbind.0.as_ref() == binding.action.name())
 }
 
+/// The typed `input` followed by the keystrokes that complete `binding`.
+///
+/// Uses the typed input rather than the binding's own keystrokes. A typed keystroke can match
+/// through its physical key, like `alt-s`, or the character it produced, like `ß`.
+fn full_input<'a>(
+    input: &'a [impl AsKeystroke],
+    binding: &'a KeyBinding,
+) -> SmallVec<[&'a Keystroke; 4]> {
+    let remaining = &binding.keystrokes[input.len()..];
+    input
+        .iter()
+        .map(AsKeystroke::as_keystroke)
+        .chain(remaining.iter().map(AsKeystroke::as_keystroke))
+        .collect()
+}
+
 impl Keymap {
     /// Create a new keymap with the given bindings.
     pub fn new(bindings: Vec<KeyBinding>) -> Self {
@@ -183,8 +199,9 @@ impl Keymap {
 
     /// Returns bindings that dispatch this action in the given context, in registration order.
     ///
-    /// Leaves out bindings shadowed by one with higher precedence, although those run if nothing
-    /// handles the higher-precedence action. [`Window::bindings_for_action`] includes them.
+    /// Leaves out multi-key bindings that can't be reached because a shorter binding runs first.
+    /// Also leaves out bindings shadowed by one with higher precedence, although those run if
+    /// nothing handles the higher-precedence action. [`Window::bindings_for_action`] includes them.
     ///
     /// [`Window::bindings_for_action`]: crate::Window::bindings_for_action
     pub fn bindings_for_action_in_context<'a>(
@@ -204,6 +221,10 @@ impl Keymap {
         is_available: impl Fn(&dyn Action) -> bool + 'a,
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
+            if !self.is_key_sequence_reachable(binding.keystrokes(), 0, context) {
+                return false;
+            }
+
             let candidates = self.resolve_bindings_for_input(
                 binding.keystrokes(),
                 context,
@@ -255,6 +276,22 @@ impl Keymap {
         input: &[impl AsKeystroke],
         context_stack: &[KeyContext],
     ) -> (SmallVec<[KeyBinding; 1]>, bool) {
+        let (bindings, pending) = self.match_input(input, context_stack);
+        (
+            bindings
+                .into_iter()
+                .map(|(_, binding)| binding.clone())
+                .collect(),
+            pending,
+        )
+    }
+
+    /// Same as [`Self::bindings_for_input`], but borrows the bindings and includes their precedence.
+    fn match_input(
+        &self,
+        input: &[impl AsKeystroke],
+        context_stack: &[KeyContext],
+    ) -> (SmallVec<[(BindingPrecedence, &KeyBinding); 1]>, bool) {
         let mut bindings_matching_input = SmallVec::<[(usize, &KeyBinding); 4]>::new();
         let mut bindings_extending_input = Vec::new();
         for (ix, binding) in self.bindings().enumerate() {
@@ -280,13 +317,21 @@ impl Keymap {
                     )
             });
 
-        (
-            bindings
-                .into_iter()
-                .map(|(_, binding)| binding.clone())
-                .collect(),
-            pending,
-        )
+        (bindings, pending)
+    }
+
+    /// Whether typing `keystrokes` gets to the last one, given that the first `typed` keystrokes
+    /// are already pending. It doesn't if a shorter binding runs first.
+    fn is_key_sequence_reachable(
+        &self,
+        keystrokes: &[impl AsKeystroke],
+        typed: usize,
+        context_stack: &[KeyContext],
+    ) -> bool {
+        (typed + 1..keystrokes.len()).all(|len| {
+            let (_, pending) = self.match_input(&keystrokes[..len], context_stack);
+            pending
+        })
     }
 
     /// Finds the bindings for exactly `input` that dispatch would run, highest precedence first.
@@ -372,20 +417,8 @@ impl Keymap {
         context_stack: &[KeyContext],
         bindings_extending_input: &[(usize, &KeyBinding)],
     ) -> bool {
-        // Use the typed input rather than the binding's own keystrokes. A typed keystroke
-        // can match through its physical key, like `alt-s`, or the character it produced,
-        // like `ß`.
-        let full_input = input
-            .iter()
-            .map(AsKeystroke::as_keystroke)
-            .chain(
-                binding.keystrokes[input.len()..]
-                    .iter()
-                    .map(AsKeystroke::as_keystroke),
-            )
-            .collect::<SmallVec<[&Keystroke; 4]>>();
         self.resolve_bindings_for_input(
-            &full_input,
+            &full_input(input, binding),
             context_stack,
             bindings_extending_input.iter().copied(),
         )
@@ -417,12 +450,18 @@ impl Keymap {
 
     /// Find the bindings that can follow the current input sequence, in precedence order. Only
     /// includes bindings that dispatch would run for their full keystrokes, so bindings disabled
-    /// with `null` or `Unbind` are left out.
+    /// with `null` or `Unbind` are left out. So are bindings that can't be reached because a shorter
+    /// binding runs first.
     pub fn possible_next_bindings_for_input(
         &self,
         input: &[Keystroke],
         context_stack: &[KeyContext],
     ) -> Vec<KeyBinding> {
+        let (_, pending) = self.match_input(input, context_stack);
+        if !pending {
+            return Vec::new();
+        }
+
         // Keeps `null` and `Unbind` bindings, which can disable candidates.
         let bindings_extending_input = self
             .bindings()
@@ -436,12 +475,16 @@ impl Keymap {
 
         let mut candidates = self
             .enabled_bindings(&bindings_extending_input, context_stack)
-            .filter(|&candidate| {
+            .filter(|&(precedence, binding)| {
                 self.dispatches_after_input(
-                    candidate,
+                    (precedence, binding),
                     input,
                     context_stack,
                     &bindings_extending_input,
+                ) && self.is_key_sequence_reachable(
+                    &full_input(input, binding),
+                    input.len(),
+                    context_stack,
                 )
             })
             .collect::<Vec<_>>();
@@ -1007,6 +1050,62 @@ mod tests {
             KeyBinding::new("ctrl-k x", ActionAlpha, Some("Workspace")),
         ]);
         assert_waits_for_longer_binding(&keymap, false);
+    }
+
+    #[test]
+    fn test_bindings_for_action_exclude_unreachable_key_sequences() {
+        #[track_caller]
+        fn assert_shown(keymap: &Keymap, expected: bool) {
+            let context_stack =
+                ["Workspace", "Editor"].map(|name| KeyContext::parse(name).unwrap());
+            let shown = keymap
+                .bindings_for_action_in_context(&ActionBeta, &context_stack)
+                .next()
+                .is_some();
+            assert_eq!(shown, expected);
+        }
+        let binding = |keystrokes, context| KeyBinding::new(keystrokes, ActionAlpha, Some(context));
+        let sequence = |context| KeyBinding::new("ctrl-k x y", ActionBeta, Some(context));
+
+        for prefix in ["ctrl-k", "ctrl-k x"] {
+            let preempted = Keymap::new(vec![sequence("Editor"), binding(prefix, "Editor")]);
+            assert_shown(&preempted, false);
+
+            let deeper = Keymap::new(vec![sequence("Editor"), binding(prefix, "Workspace")]);
+            assert_shown(&deeper, true);
+
+            let null = KeyBinding::new(prefix, NoAction, Some("Editor"));
+            let disabled_prefix =
+                Keymap::new(vec![sequence("Editor"), binding(prefix, "Editor"), null]);
+            assert_shown(&disabled_prefix, true);
+
+            let mut later = Keymap::new(vec![binding(prefix, "Editor"), sequence("Workspace")]);
+            assert_shown(&later, true);
+            later.set_key_sequence_precedence(KeySequencePrecedence::DeepestThenLatest);
+            assert_shown(&later, false);
+        }
+    }
+
+    #[test]
+    fn test_possible_next_bindings_exclude_unreachable_key_sequences() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-k x y", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-k x", ActionBeta, Some("Editor")),
+            KeyBinding::new("ctrl-j x", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-j", ActionBeta, Some("Editor")),
+        ]);
+        let possible_next = |input: &'static str| {
+            describe_bindings(&keymap.possible_next_bindings_for_input(
+                &[Keystroke::parse(input).unwrap()],
+                &[KeyContext::parse("Editor").unwrap()],
+            ))
+        };
+
+        assert_eq!(
+            possible_next("ctrl-k"),
+            [("ctrl-k x".to_string(), "test_only::ActionBeta")]
+        );
+        assert_eq!(possible_next("ctrl-j"), []);
     }
 
     #[test]

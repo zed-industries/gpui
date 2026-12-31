@@ -1424,6 +1424,21 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_unreachable_key_sequence_is_not_shown(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-k x", TestAction, Some("Editor")),
+                KeyBinding::new("ctrl-k", SecondaryTestAction, Some("Editor")),
+            ],
+        );
+
+        cx.update(|window, cx| assert!(window.bindings_for_action(&TestAction, cx).is_empty()));
+        cx.simulate_keystrokes("ctrl-k x");
+        view.read_with(cx, |view, _| assert_eq!(view.action_count.get(), 0));
+    }
+
+    #[crate::test]
     fn test_app_sets_key_sequence_precedence(cx: &mut TestAppContext) {
         let (view, ref mut cx) = setup_nested_contexts_test(
             cx,

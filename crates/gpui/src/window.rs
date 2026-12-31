@@ -7615,6 +7615,8 @@ impl Window {
     /// If a binding with higher precedence uses the same keystrokes, the binding is only included
     /// if nothing on the focus path and no global handler handles the other binding's action. A
     /// handler that calls [`App::propagate`] still counts as handling it.
+    ///
+    /// Multi-key bindings that can't be reached because a shorter binding runs first are left out.
     pub fn bindings_for_action(&self, action: &dyn Action, cx: &App) -> Vec<KeyBinding> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
