@@ -206,11 +206,12 @@ impl TestBinding {
     }
 
     fn disables(&self, other: &Self) -> bool {
-        match self.bound_to {
-            BoundTo::Null => self.source <= other.source,
+        let names_other = match self.bound_to {
+            BoundTo::Null => true,
             BoundTo::UnbindAlpha => other.bound_to == BoundTo::Alpha,
             BoundTo::Alpha | BoundTo::Beta => false,
-        }
+        };
+        names_other && self.source <= other.source
     }
 }
 
@@ -242,13 +243,7 @@ fn test_bindings() -> impl Strategy<Value = Vec<TestBinding>> {
             keys,
             bound_to,
             context,
-            // A `null` also cancels an `Unbind` from a weaker source. Nothing documents what
-            // happens to the action then, so don't generate that.
-            source: if bound_to == BoundTo::UnbindAlpha {
-                0
-            } else {
-                source
-            },
+            source,
         });
     vec(binding, 0..7)
 }

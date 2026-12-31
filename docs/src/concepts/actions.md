@@ -152,6 +152,23 @@ keymaps override defaults.
 GPUI dispatches the winning binding's action. If no handler handles it, GPUI
 tries the next matching binding.
 
+### Disable a binding {#disable-binding}
+
+Bind a keystroke to one of these actions to disable other bindings for it:
+
+- `NoAction` disables all of them. Keymap files usually write it as `null`.
+- `Unbind("editor::NewLine".into())` disables only those for the named action.
+
+Both only affect bindings that they would win over, as described above. A
+`NoAction` in `Editor` disables a `Workspace` binding inside editors, but not
+elsewhere, and a `NoAction` in `Workspace` doesn't disable an `Editor` binding.
+
+If you load keymaps from several sources, mark their bindings with
+`.with_meta(KeyBindingMetaIndex(...))`, where a smaller number is a stronger
+source. Neither action disables bindings from a stronger source than its own, so
+a default keymap can't disable a user's binding. Bindings without a source count
+as the strongest.
+
 ### Multi-key bindings {#multi-key-bindings}
 
 A keystroke can match one binding and also start a longer one, like `ctrl-k` and

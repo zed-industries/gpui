@@ -75,18 +75,22 @@ fn disabled_binding_matches_context(disabled_binding: &KeyBinding, binding: &Key
     }
 }
 
-/// Smaller is stronger. Bindings without a meta are treated as user bindings.
-fn source_rank(binding: &KeyBinding) -> u32 {
-    binding.meta.map_or(0, |meta| meta.0)
-}
+/// Whether `disabling_binding` is a `null` or `Unbind` that applies to `binding`, given that both
+/// match the same input and that `disabling_binding` has higher precedence.
+fn disables(disabling_binding: &KeyBinding, binding: &KeyBinding) -> bool {
+    // Smaller is stronger. Bindings without a meta are treated as user bindings.
+    let source = |binding: &KeyBinding| binding.meta.map_or(0, |meta| meta.0);
+    if source(binding) < source(disabling_binding) {
+        return false;
+    }
 
-fn binding_is_unbound(disabled_binding: &KeyBinding, binding: &KeyBinding) -> bool {
-    disabled_binding.keystrokes == binding.keystrokes
-        && disabled_binding
-            .action()
-            .as_any()
-            .downcast_ref::<Unbind>()
-            .is_some_and(|unbind| unbind.0.as_ref() == binding.action.name())
+    is_no_action(&*disabling_binding.action)
+        || disabling_binding.keystrokes == binding.keystrokes
+            && disabling_binding
+                .action()
+                .as_any()
+                .downcast_ref::<Unbind>()
+                .is_some_and(|unbind| unbind.0.as_ref() == binding.action.name())
 }
 
 /// The typed `input` followed by the keystrokes that complete `binding`.
@@ -185,15 +189,8 @@ impl Keymap {
                         continue;
                     }
 
-                    if is_no_action(&*disabled_binding.action) {
-                        if source_rank(binding) >= source_rank(disabled_binding)
-                            && disabled_binding_matches_context(disabled_binding, binding)
-                        {
-                            return None;
-                        }
-                    } else if is_unbind(&*disabled_binding.action)
+                    if disables(disabled_binding, binding)
                         && disabled_binding_matches_context(disabled_binding, binding)
-                        && binding_is_unbound(disabled_binding, binding)
                     {
                         return None;
                     }
@@ -274,10 +271,11 @@ impl Keymap {
     /// In the case of multiple bindings at the same depth, the ones added to the keymap later take
     /// precedence. User bindings are added after built-in bindings so that they take precedence.
     ///
-    /// If a binding has been disabled with `"x": null` it will not be returned. Disabled bindings
+    /// If a binding has been disabled with `"x": null` or [`Unbind`] it will not be returned. Both
     /// are evaluated with the same precedence rules so you can disable a rule in a given context
-    /// only. A disabled binding only suppresses bindings from sources with equal or weaker
-    /// precedence: a base keymap null hides default bindings, but user bindings still apply.
+    /// only. They only disable bindings from sources with equal or weaker precedence: a base keymap
+    /// null hides default bindings, but user bindings still apply. The [`KeyBindingMetaIndex`] is
+    /// the source, where a smaller index is stronger and a binding without one is a user binding.
     pub fn bindings_for_input(
         &self,
         input: &[impl AsKeystroke],
@@ -368,33 +366,17 @@ impl Keymap {
             .collect::<SmallVec<[_; 1]>>();
         matched_bindings.sort_by_key(|&(precedence, _)| Reverse(precedence));
 
-        let mut unbound_bindings: Vec<&KeyBinding> = Vec::new();
-        // A `NoAction` binding suppresses out-ranked bindings from sources with
-        // equal or weaker precedence, while bindings from stronger sources (a
-        // smaller meta, e.g. a user binding vs a base keymap null) still apply.
-        // Bindings without a meta are treated as user bindings.
-        let mut no_action_meta: Option<u32> = None;
-
-        matched_bindings.retain(|(_, binding)| {
-            let binding = *binding;
-            let meta = source_rank(binding);
-            if is_no_action(&*binding.action) {
-                no_action_meta = Some(no_action_meta.map_or(meta, |existing| existing.min(meta)));
+        // Sorted by precedence, so these outrank the bindings that follow. One that is itself
+        // disabled can stay: whatever disabled it also disables everything it would.
+        let mut disabling_bindings: Vec<&KeyBinding> = Vec::new();
+        matched_bindings.retain(|&mut (_, binding)| {
+            if is_no_action(&*binding.action) || is_unbind(&*binding.action) {
+                disabling_bindings.push(binding);
                 return false;
             }
-
-            if no_action_meta.is_some_and(|no_action_meta| meta >= no_action_meta) {
-                return false;
-            }
-
-            if is_unbind(&*binding.action) {
-                unbound_bindings.push(binding);
-                return false;
-            }
-
-            !unbound_bindings
+            !disabling_bindings
                 .iter()
-                .any(|disabled_binding| binding_is_unbound(disabled_binding, binding))
+                .any(|disabling_binding| disables(disabling_binding, binding))
         });
         matched_bindings
     }
@@ -628,6 +610,44 @@ mod tests {
     }
 
     #[test]
+    fn test_unbind_disables_equal_or_weaker_sources_only() {
+        let alpha = || KeyBinding::new("tab", ActionAlpha, Some("Workspace"));
+        let unbind = || {
+            KeyBinding::new(
+                "tab",
+                Unbind("test_only::ActionAlpha".into()),
+                Some("Editor"),
+            )
+        };
+        let null = || KeyBinding::new("tab", NoAction, Some("Editor"));
+
+        let contexts = "Workspace > Editor";
+        assert_tab_runs(
+            contexts,
+            [alpha().with_meta(BASE), unbind().with_meta(BASE)],
+            &[],
+        );
+        assert_tab_runs(
+            contexts,
+            [alpha().with_meta(USER), unbind().with_meta(BASE)],
+            &[&ActionAlpha],
+        );
+
+        // A null never brings back what an `Unbind` disables.
+        for null_source in [USER, VIM, BASE, DEFAULT] {
+            assert_tab_runs(
+                contexts,
+                [
+                    alpha().with_meta(BASE),
+                    unbind().with_meta(BASE),
+                    null().with_meta(null_source),
+                ],
+                &[],
+            );
+        }
+    }
+
+    #[test]
     fn test_unbind_disables_only_the_named_action() {
         assert_tab_runs(
             "Editor showing_completions edit_prediction",
@@ -754,6 +774,13 @@ mod tests {
             [
                 alpha("Editor").with_meta(BASE),
                 null("Editor").with_meta(DEFAULT),
+            ],
+            true,
+        );
+        assert_listed(
+            [
+                alpha("Editor").with_meta(BASE),
+                unbind("Editor").with_meta(DEFAULT),
             ],
             true,
         );
