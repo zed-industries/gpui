@@ -353,7 +353,11 @@ impl KeyBindingContextPredicate {
         }
 
         match other {
-            KeyBindingContextPredicate::Descendant(_, child) => self.is_superset(child),
+            // `other` only applies `child` to the contexts below the parent, so what holds for
+            // `child` may not hold for `self`, which also sees the contexts above it.
+            KeyBindingContextPredicate::Descendant(_, child) => {
+                !self.depends_on_outer_contexts() && self.is_superset(child)
+            }
             KeyBindingContextPredicate::And(left, right) => {
                 self.is_superset(left) || self.is_superset(right)
             }
@@ -362,6 +366,19 @@ impl KeyBindingContextPredicate {
             KeyBindingContextPredicate::NotEqual(_, _) => false,
             KeyBindingContextPredicate::Not(_) => false,
             KeyBindingContextPredicate::Or(_, _) => false,
+        }
+    }
+
+    /// Whether adding contexts above a matching context stack can stop this predicate from
+    /// matching. Only negations do that. A negation below a `>` ignores what is above its parent.
+    fn depends_on_outer_contexts(&self) -> bool {
+        match self {
+            Self::Identifier(_) | Self::Equal(..) => false,
+            Self::NotEqual(..) | Self::Not(_) => true,
+            Self::Descendant(parent, _) => parent.depends_on_outer_contexts(),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.depends_on_outer_contexts() || right.depends_on_outer_contexts()
+            }
         }
     }
 
@@ -725,6 +742,16 @@ mod tests {
 
         assert_is_superset("editor", "something > editor", true);
         assert_is_superset("editor", "editor > menu", false);
+
+        assert_is_superset("!modal", "pane && !modal", true);
+        assert_is_superset("editor", "pane > (editor && !modal)", true);
+        assert_is_superset("!modal || editor", "pane > editor", true);
+        assert_is_superset("pane > !modal", "workspace > (pane > !modal)", true);
+
+        // The right side allows a modal above the pane.
+        assert_is_superset("!modal", "pane > !modal", false);
+        assert_is_superset("mode != full", "pane > mode != full", false);
+        assert_is_superset("editor && !modal", "pane > (editor && !modal)", false);
 
         assert_is_superset("foo || bar || baz", "bar", true);
         assert_is_superset("foo || bar || baz", "quux", false);
