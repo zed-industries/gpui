@@ -18,7 +18,7 @@ use super::{
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
-    EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    EntityId, FocusId, MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
@@ -187,6 +187,15 @@ pub(crate) struct FrameRecordsCheckpoint {
     touched_states_in_tx: usize,
 }
 
+#[derive(Clone, Copy)]
+struct NativeViewHitboxRecord {
+    id: NativeViewId,
+    hitbox_ix: usize,
+    focus_id: FocusId,
+    focus_node: Option<DispatchNodeId>,
+    is_visible: bool,
+}
+
 /// Cap on pooled non-root [`FrameRecord`]s retained for buffer capacity reuse across frames.
 const MAX_RECORD_POOL: usize = 2048;
 
@@ -217,7 +226,7 @@ pub(crate) struct FrameRecords {
     tab_stops: SparseMap<SmallVec<[(u32, TabStopOperation); 2]>>,
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
-    native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
+    native_view_hitboxes: SparseMap<SmallVec<[(u32, NativeViewHitboxRecord); 1]>>,
     timed_redraws: SparseMap<SmallVec<[TimedRedraw; 1]>>,
     /// Hitboxes under the pointer whose element rejects the active drag.
     drag_rejections: SparseMap<SmallVec<[HitboxId; 1]>>,
@@ -794,10 +803,25 @@ impl FrameRecords {
         &mut self,
         native_view_id: NativeViewId,
         hitbox_ix: usize,
+        focus_id: FocusId,
+        focus_node: Option<DispatchNodeId>,
+        is_visible: bool,
     ) {
         let after = self.records[self.current].prepaint_children.len() as u32;
-        Self::sparse_entry(&mut self.native_view_hitboxes, self.current)
-            .push((after, (native_view_id, hitbox_ix)));
+        Self::sparse_entry(&mut self.native_view_hitboxes, self.current).push((
+            after,
+            NativeViewHitboxRecord {
+                id: native_view_id,
+                hitbox_ix,
+                focus_id,
+                focus_node,
+                is_visible,
+            },
+        ));
+    }
+
+    pub(crate) fn has_native_view_hitboxes(&self) -> bool {
+        !self.native_view_hitboxes.is_empty()
     }
 
     pub(crate) fn push_drag_rejection(&mut self, hitbox: HitboxId) {
@@ -1375,24 +1399,22 @@ impl FrameRecords {
         if self.native_view_hitboxes.is_empty() {
             return;
         }
-        let mut ordered = SmallVec::<[(FrameRecordId, NativeViewId, usize); 4]>::new();
+        let mut ordered = SmallVec::<[(FrameRecordId, NativeViewHitboxRecord); 4]>::new();
         self.walk_sparse_fwd(
             self.root,
             |r| &r.prepaint_children,
             &self.native_view_hitboxes,
-            &mut |record_id, &(native_id, hitbox_ix)| {
-                ordered.push((record_id, native_id, hitbox_ix))
-            },
+            &mut |record_id, &entry| ordered.push((record_id, entry)),
         );
         let mut seen = FxHashSet::default();
-        for (record_id, native_id, hitbox_ix) in ordered {
+        for (record_id, entry) in ordered {
             if let Some(hitbox) = self
                 .records
                 .get_mut(record_id)
-                .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
+                .and_then(|record| record.hitboxes.get_mut(entry.hitbox_ix))
                 .map(|owned| &mut owned.hitbox)
             {
-                hitbox.behavior = if seen.insert(native_id) {
+                hitbox.behavior = if entry.is_visible && seen.insert(entry.id) {
                     crate::HitboxBehavior::BlockMouse
                 } else {
                     crate::HitboxBehavior::Normal
@@ -1401,37 +1423,45 @@ impl FrameRecords {
         }
     }
 
-    /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
-    /// Returns whether any hitbox behavior changed.
-    pub(crate) fn reconcile_native_view_hitboxes(&mut self, kept: &FxHashSet<HitboxId>) -> bool {
+    /// Syncs native-view hitbox blocking with the native views that survived scene finishing,
+    /// returning whether any hitbox behavior changed and the focus nodes of the kept views.
+    pub(crate) fn reconcile_native_view_hitboxes(
+        &mut self,
+        kept: &FxHashSet<HitboxId>,
+    ) -> (bool, SmallVec<[(FocusId, DispatchNodeId); 4]>) {
+        let mut focus_nodes = SmallVec::new();
         if self.native_view_hitboxes.is_empty() {
-            return false;
+            return (false, focus_nodes);
         }
-        let mut ordered = SmallVec::<[(FrameRecordId, usize); 4]>::new();
+        let mut ordered = SmallVec::<[(FrameRecordId, NativeViewHitboxRecord); 4]>::new();
         self.walk_sparse_fwd(
             self.root,
             |r| &r.prepaint_children,
             &self.native_view_hitboxes,
-            &mut |record_id, &(_, hitbox_ix)| ordered.push((record_id, hitbox_ix)),
+            &mut |record_id, &entry| ordered.push((record_id, entry)),
         );
         let mut changed = false;
-        for (record_id, hitbox_ix) in ordered {
+        for (record_id, entry) in ordered {
             if let Some(hitbox) = self
                 .records
                 .get_mut(record_id)
-                .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
+                .and_then(|record| record.hitboxes.get_mut(entry.hitbox_ix))
                 .map(|owned| &mut owned.hitbox)
             {
-                let behavior = if kept.contains(&hitbox.id) {
+                let is_kept = kept.contains(&hitbox.id);
+                let behavior = if is_kept {
                     crate::HitboxBehavior::BlockMouse
                 } else {
                     crate::HitboxBehavior::Normal
                 };
                 changed |= hitbox.behavior != behavior;
                 hitbox.behavior = behavior;
+                if is_kept && let Some(focus_node) = entry.focus_node {
+                    focus_nodes.push((entry.focus_id, focus_node));
+                }
             }
         }
-        changed
+        (changed, focus_nodes)
     }
 
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
