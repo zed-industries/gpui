@@ -257,4 +257,91 @@ mod tests {
             [Edit::ReplaceAndMark, Edit::ReplaceAndMark]
         );
     }
+
+    #[cfg(feature = "x11")]
+    mod xim {
+        use super::{Field, Handler, ImeInput, composing, handler};
+        use crate::linux::x11::XimComposition;
+        use gpui::{PlatformInputHandler, TestAppContext};
+
+        /// The server time wraps around right after the click.
+        const PRESSED_AT: u32 = u32::MAX;
+
+        /// Composes "kana" before "ABCDE", then shift-clicks the end.
+        fn shift_click_while_composing(
+            cx: &mut TestAppContext,
+        ) -> (PlatformInputHandler, Handler, XimComposition) {
+            let field = Field {
+                text: "ABCDE".into(),
+                selected: 0..0,
+                marked: None,
+            };
+            let (mut platform, handler) = handler(cx, field);
+            let mut composition = XimComposition::default();
+            composition.preedit("kana".into()).dispatch(&mut platform);
+            assert_eq!(*handler.field.borrow(), composing());
+            composition.keep_on_press(PRESSED_AT);
+            composition.reset();
+            ImeInput::UnmarkText.dispatch(&mut platform);
+            handler.field.borrow_mut().selected = 4..9;
+            (platform, handler, composition)
+        }
+
+        fn commit(
+            composition: &mut XimComposition,
+            text: &str,
+            platform: &mut PlatformInputHandler,
+        ) {
+            if let Some(input) = composition.commit(text.into()) {
+                input.dispatch(platform);
+            }
+        }
+
+        /// IBus answers the reset with an empty preedit and a commit.
+        #[gpui::test]
+        fn committing_the_preedit_after_a_press_keeps_the_selection(cx: &mut TestAppContext) {
+            let (mut platform, handler, mut composition) = shift_click_while_composing(cx);
+            // The Shift of the click can still be on its way back, and a key that
+            // the engine makes up has no time.
+            composition.key_returned(PRESSED_AT - 1);
+            composition.key_returned(x11rb::CURRENT_TIME);
+            composition.preedit(String::new()).dispatch(&mut platform);
+            commit(&mut composition, "kana", &mut platform);
+            let expected = Field {
+                text: "kanaABCDE".into(),
+                selected: 4..9,
+                marked: None,
+            };
+            assert_eq!(*handler.field.borrow(), expected);
+
+            // Only the answer to the reset is dropped.
+            commit(&mut composition, "kana", &mut platform);
+            assert_eq!(handler.field.borrow().text, "kanakana");
+        }
+
+        /// fcitx5 doesn't commit after a reset, so the next commit is new text.
+        #[gpui::test]
+        fn text_committed_after_a_press_is_inserted(cx: &mut TestAppContext) {
+            type Step = fn(&mut XimComposition, &mut PlatformInputHandler);
+            let other_text: Step = |composition, platform| commit(composition, "x", platform);
+            let after_key: Step = |composition, platform| {
+                composition.key_returned(PRESSED_AT.wrapping_add(2));
+                commit(composition, "kana", platform);
+            };
+            let after_preedit: Step = |composition, platform| {
+                composition.preedit("ka".into()).dispatch(platform);
+                commit(composition, "kana", platform);
+            };
+            for (step, expected) in [
+                (other_text, "kanax"),
+                (after_key, "kanakana"),
+                (after_preedit, "kanakana"),
+            ] {
+                let (mut platform, handler, mut composition) = shift_click_while_composing(cx);
+                composition.preedit(String::new()).dispatch(&mut platform);
+                step(&mut composition, &mut platform);
+                assert_eq!(handler.field.borrow().text, expected);
+            }
+        }
+    }
 }
