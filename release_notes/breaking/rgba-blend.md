@@ -2,7 +2,7 @@ gpui: `Rgba::blend` and `Hsla::blend` now account for background alpha when comp
 
 ## Update color blending
 
-Compositing over a non-opaque background now preserves the foreground's alpha instead of keeping the background's alpha.
+Compositing over a non-opaque background now accounts for both colors’ alpha values instead of keeping the background’s alpha.
 
 If you blended over a transparent base and forced the result opaque, make the base opaque before blending to keep the tint:
 
