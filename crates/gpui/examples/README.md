@@ -134,6 +134,7 @@ clipboard.
 
 ## Windows and application behavior
 
+- `anchored_popup` demonstrates menus and tooltips as popup windows anchored to their parent.
 - `move_entity_between_windows` shows moving an entity between windows.
 - `on_window_close_quit` demonstrates quitting when a window closes.
 - `set_menus` shows application menu setup.
