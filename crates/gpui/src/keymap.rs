@@ -75,6 +75,11 @@ fn disabled_binding_matches_context(disabled_binding: &KeyBinding, binding: &Key
     }
 }
 
+/// Smaller is stronger. Bindings without a meta are treated as user bindings.
+fn source_rank(binding: &KeyBinding) -> u32 {
+    binding.meta.map_or(0, |meta| meta.0)
+}
+
 fn binding_is_unbound(disabled_binding: &KeyBinding, binding: &KeyBinding) -> bool {
     disabled_binding.keystrokes == binding.keystrokes
         && disabled_binding
@@ -181,7 +186,9 @@ impl Keymap {
                     }
 
                     if is_no_action(&*disabled_binding.action) {
-                        if disabled_binding_matches_context(disabled_binding, binding) {
+                        if source_rank(binding) >= source_rank(disabled_binding)
+                            && disabled_binding_matches_context(disabled_binding, binding)
+                        {
                             return None;
                         }
                     } else if is_unbind(&*disabled_binding.action)
@@ -370,7 +377,7 @@ impl Keymap {
 
         matched_bindings.retain(|(_, binding)| {
             let binding = *binding;
-            let meta = binding.meta.map_or(0, |meta| meta.0);
+            let meta = source_rank(binding);
             if is_no_action(&*binding.action) {
                 no_action_meta = Some(no_action_meta.map_or(meta, |existing| existing.min(meta)));
                 return false;
