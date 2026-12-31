@@ -412,8 +412,10 @@ impl KeyBindingContextPredicate {
                 Ok((KeyBindingContextPredicate::Not(Box::new(predicate)), source))
             }
             _ if is_identifier_char(next) => {
+                // Values like `g?` contain Vim operators, but `>` after a name is the
+                // child operator.
                 let len = source
-                    .find(|c: char| !is_identifier_char(c) && !is_vim_operator_char(c))
+                    .find(|c: char| c == '>' || !is_identifier_char(c) && !is_vim_operator_char(c))
                     .unwrap_or(source.len());
                 let (identifier, rest) = source.split_at(len);
                 source = skip_whitespace(rest);
@@ -605,6 +607,30 @@ mod tests {
                 .to_string(),
             "operands of == must be identifiers"
         );
+    }
+
+    #[test]
+    fn test_parse_child_operator_without_spaces() {
+        assert_eq!(
+            KeyBindingContextPredicate::parse("Pane>Editor").unwrap(),
+            Descendant(
+                Box::new(Identifier("Pane".into())),
+                Box::new(Identifier("Editor".into()))
+            )
+        );
+
+        // These are also Vim operators, which can be values.
+        for (source, operator) in [
+            ("vim_operator == >", ">"),
+            ("vim_operator==>", ">"),
+            ("vim_operator == g?", "g?"),
+            ("vim_operator == g~", "g~"),
+        ] {
+            assert_eq!(
+                KeyBindingContextPredicate::parse(source).unwrap(),
+                Equal("vim_operator".into(), operator.into())
+            );
+        }
     }
 
     #[test]
