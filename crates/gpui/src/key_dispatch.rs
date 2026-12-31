@@ -601,6 +601,44 @@ impl DispatchTree {
             .cloned()
     }
 
+    /// Like [`Self::bindings_for_action`] while `target` is focused. Also includes a binding that
+    /// runs because `is_available` returns false for the actions of the bindings that shadow it.
+    pub(crate) fn bindings_for_action_on_node(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+        is_available: impl Fn(&dyn Action) -> bool,
+    ) -> Vec<KeyBinding> {
+        self.keymap
+            .borrow()
+            .bindings_for_available_action(action, &self.context_stack(target), is_available)
+            .cloned()
+            .collect()
+    }
+
+    /// The last result of [`Self::bindings_for_action_on_node`], but more efficient than getting
+    /// all bindings.
+    pub(crate) fn highest_precedence_binding_for_action_on_node(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+        is_available: impl Fn(&dyn Action) -> bool,
+    ) -> Option<KeyBinding> {
+        self.keymap
+            .borrow()
+            .bindings_for_available_action(action, &self.context_stack(target), is_available)
+            .next_back()
+            .cloned()
+    }
+
+    /// The key contexts from the root to `target`.
+    pub(crate) fn context_stack(&self, target: Option<DispatchNodeId>) -> Vec<KeyContext> {
+        self.dispatch_path(target)
+            .iter()
+            .filter_map(|node_id| self.node(*node_id).context.clone())
+            .collect()
+    }
+
     pub(crate) fn bindings_for_input(
         &self,
         input: &[Keystroke],
@@ -1407,6 +1445,84 @@ mod tests {
         cx.simulate_keystrokes("ctrl-k");
         assert_eq!(action_count.get(), 1);
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+    }
+
+    #[crate::test]
+    fn test_bindings_for_action_include_fallback_for_unhandled_action(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("tab", TestAction, Some("Workspace")),
+                KeyBinding::new("tab", SecondaryTestAction, Some("Editor")),
+            ],
+        );
+        let (editor, action_count) = view.read_with(cx, |view, _| {
+            (view.editor.clone(), view.action_count.clone())
+        });
+
+        // Whether `tab` is shown for `TestAction` has to match what pressing it does.
+        let assert_tab_runs_test_action = |cx: &mut VisualTestContext, expected: bool| {
+            cx.update(|window, cx| {
+                let action = &TestAction;
+                let shown = [
+                    !window.bindings_for_action(action, cx).is_empty(),
+                    !window
+                        .bindings_for_action_in(action, &editor, cx)
+                        .is_empty(),
+                    window
+                        .highest_precedence_binding_for_action(action, cx)
+                        .is_some(),
+                    window
+                        .highest_precedence_binding_for_action_in(action, &editor, cx)
+                        .is_some(),
+                ];
+                assert_eq!(shown, [expected; 4]);
+                assert_eq!(
+                    window.bindings_for_action(&SecondaryTestAction, cx).len(),
+                    1
+                );
+            });
+            action_count.set(0);
+            cx.simulate_keystrokes("tab");
+            assert_eq!(action_count.get(), usize::from(expected));
+        };
+
+        assert_tab_runs_test_action(cx, true);
+
+        view.update(cx, |view, cx| {
+            view.editor_handles_secondary_action = true;
+            cx.notify();
+        });
+        cx.run_frame();
+        assert_tab_runs_test_action(cx, false);
+
+        view.update(cx, |view, cx| {
+            view.editor_handles_secondary_action = false;
+            cx.notify();
+        });
+        cx.run_frame();
+        assert_tab_runs_test_action(cx, true);
+
+        cx.update(|_, cx| {
+            cx.on_action(|_: &SecondaryTestAction, _| {});
+        });
+        assert_tab_runs_test_action(cx, false);
+    }
+
+    #[crate::test]
+    fn test_global_action_stays_available_while_its_handler_runs(cx: &mut TestAppContext) {
+        let (_, ref mut cx) =
+            setup_nested_contexts_test(cx, [KeyBinding::new("tab", SecondaryTestAction, None)]);
+        let available = Rc::new(Cell::new(None));
+        cx.update(|_, cx| {
+            let available = available.clone();
+            cx.on_action(move |action: &SecondaryTestAction, cx| {
+                available.set(Some(cx.has_global_action_listener(action)));
+            });
+        });
+
+        cx.simulate_keystrokes("tab");
+        assert_eq!(available.get(), Some(true));
     }
 
     #[crate::test]

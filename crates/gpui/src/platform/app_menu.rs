@@ -284,7 +284,7 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
                     let window = cx.windows.get(handle.window_id())?.as_ref()?;
                     return Some(MenuCommandState {
                         enabled: window.is_action_available(action, cx),
-                        binding: window.highest_precedence_binding_for_action(action),
+                        binding: window.highest_precedence_binding_for_action(action, cx),
                     });
                 }
                 Some(MenuCommandState {

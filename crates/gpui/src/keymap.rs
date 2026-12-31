@@ -182,19 +182,41 @@ impl Keymap {
     }
 
     /// Returns bindings that dispatch this action in the given context, in registration order.
+    ///
+    /// Leaves out bindings shadowed by one with higher precedence, although those run if nothing
+    /// handles the higher-precedence action. [`Window::bindings_for_action`] includes them.
+    ///
+    /// [`Window::bindings_for_action`]: crate::Window::bindings_for_action
     pub fn bindings_for_action_in_context<'a>(
         &'a self,
         action: &'a dyn Action,
         context: &'a [KeyContext],
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
+        self.bindings_for_available_action(action, context, |_| true)
+    }
+
+    /// Like [`Self::bindings_for_action_in_context`], but also includes a shadowed binding if
+    /// `is_available` returns false for the actions of all bindings that shadow it.
+    pub(crate) fn bindings_for_available_action<'a>(
+        &'a self,
+        action: &'a dyn Action,
+        context: &'a [KeyContext],
+        is_available: impl Fn(&dyn Action) -> bool + 'a,
+    ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
-            self.resolve_bindings_for_input(
+            let candidates = self.resolve_bindings_for_input(
                 binding.keystrokes(),
                 context,
                 self.bindings().enumerate(),
-            )
-            .first()
-            .is_some_and(|(_, winner)| winner.action().partial_eq(action))
+            );
+            let first = candidates.first();
+            let first_available = candidates
+                .iter()
+                .find(|(_, candidate)| is_available(candidate.action()));
+            [first, first_available]
+                .into_iter()
+                .flatten()
+                .any(|(_, candidate)| candidate.action().partial_eq(action))
         })
     }
 

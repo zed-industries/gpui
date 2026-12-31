@@ -6439,7 +6439,7 @@ impl Window {
     /// Return a key binding string for an action, to display in the UI. Uses the highest precedence
     /// binding for the action (last binding added to the keymap).
     pub fn keystroke_text_for(&self, action: &dyn Action, cx: &App) -> String {
-        self.highest_precedence_binding_for_action(action)
+        self.highest_precedence_binding_for_action(action, cx)
             .map(|binding| {
                 binding
                     .keystrokes()
@@ -7598,12 +7598,7 @@ impl Window {
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        dispatch_tree
-            .dispatch_path(node_id)
-            .iter()
-            .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
-            .collect()
+        self.rendered_frame.dispatch_tree.context_stack(node_id)
     }
 
     /// Returns all available actions for the focused element.
@@ -7616,18 +7611,32 @@ impl Window {
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
     /// returned in the order they were added. For display, the last binding should take precedence.
-    pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
+    ///
+    /// If a binding with higher precedence uses the same keystrokes, the binding is only included
+    /// if nothing on the focus path and no global handler handles the other binding's action. A
+    /// handler that calls [`App::propagate`] still counts as handling it.
+    pub fn bindings_for_action(&self, action: &dyn Action, cx: &App) -> Vec<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action(action, &self.context_stack())
+            .bindings_for_action_on_node(action, node_id, |action| {
+                self.is_action_available_on_node(action, node_id, cx)
+            })
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
     /// element. This is more efficient than getting the last result of `bindings_for_action`.
-    pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
+    pub fn highest_precedence_binding_for_action(
+        &self,
+        action: &dyn Action,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action(action, &self.context_stack())
+            .highest_precedence_binding_for_action_on_node(action, node_id, |action| {
+                self.is_action_available_on_node(action, node_id, cx)
+            })
     }
 
     /// Returns the key bindings for an action in a context.
@@ -7658,12 +7667,15 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Vec<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let Some(context_stack) = self.context_stack_for_focus_handle(focus_handle) else {
+        let Some(node_id) = dispatch_tree.focusable_node_id(focus_handle.id) else {
             return vec![];
         };
-        dispatch_tree.bindings_for_action(action, &context_stack)
+        dispatch_tree.bindings_for_action_on_node(action, Some(node_id), |action| {
+            self.is_action_available_on_node(action, Some(node_id), cx)
+        })
     }
 
     /// Returns the highest precedence key binding that would invoke an action on the given focus
@@ -7673,10 +7685,15 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Option<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let context_stack = self.context_stack_for_focus_handle(focus_handle)?;
-        dispatch_tree.highest_precedence_binding_for_action(action, &context_stack)
+        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
+        dispatch_tree.highest_precedence_binding_for_action_on_node(
+            action,
+            Some(node_id),
+            |action| self.is_action_available_on_node(action, Some(node_id), cx),
+        )
     }
 
     /// Find the bindings that can follow the current input sequence for the current context stack.
@@ -7684,20 +7701,6 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .possible_next_bindings_for_input(input, &self.context_stack())
-    }
-
-    fn context_stack_for_focus_handle(
-        &self,
-        focus_handle: &FocusHandle,
-    ) -> Option<Vec<KeyContext>> {
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
-        let context_stack: Vec<_> = dispatch_tree
-            .dispatch_path(Some(node_id))
-            .into_iter()
-            .filter_map(|node_id| dispatch_tree.node(node_id).context.clone())
-            .collect();
-        Some(context_stack)
     }
 
     /// Returns a generic event listener that invokes the given listener with the view and context associated with the given view handle.
@@ -13021,11 +13024,11 @@ mod tests {
                 let parent_focus = cx.focus_handle();
                 let child_focus = cx.focus_handle();
                 window.focus(&child_focus, cx);
-                FnView(Box::new(move |window, _| {
+                FnView(Box::new(move |window, cx| {
                     saw_bindings.set(
-                        !window.bindings_for_action(&ScopedAction).is_empty()
+                        !window.bindings_for_action(&ScopedAction, cx).is_empty()
                             && window
-                                .highest_precedence_binding_for_action(&ScopedAction)
+                                .highest_precedence_binding_for_action(&ScopedAction, cx)
                                 .is_some(),
                     );
                     let (pf, sc, sctx) = (
