@@ -49,8 +49,7 @@ jobs:
           r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
           r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
-      - &linux_deps
-        name: Install Linux dependencies
+      - name: Install Linux dependencies
         uses: ./.github/actions/linux-deps
       - &install_nextest
         name: Install nextest
@@ -140,7 +139,9 @@ jobs:
     steps:
       - *checkout
       - *setup
-      - *linux_deps
+      - name: Install Linux dependencies
+        uses: ./.github/actions/linux-deps
+        with: { link: 'false' }
       - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
       - *cache_stats
 

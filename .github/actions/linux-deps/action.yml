@@ -1,12 +1,25 @@
 name: Install GPUI Linux dependencies
 description: Install the native development libraries needed to build GPUI on Ubuntu
+inputs:
+  link:
+    description: Whether the job links native GPUI binaries
+    default: 'true'
 
 runs:
   using: composite
   steps:
     - name: Install system packages
       shell: bash
+      env:
+        LINK_NATIVE: ${{ inputs.link }}
       run: |
+        # Clippy, rustdoc and Miri don't link the desktop backends. The
+        # fontconfig build script still probes the system library.
+        if [[ "$LINK_NATIVE" == false ]] && pkg-config --exists fontconfig; then
+          echo "Found fontconfig; no desktop libraries needed for this check."
+          exit 0
+        fi
+
         # Ubuntu mirrors occasionally serve indexes mid-sync, which fails with
         # a hash/size mismatch. Retry with a delay to let the sync finish.
         for attempt in 1 2 3; do

@@ -108,6 +108,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-deps
+        with: { link: 'false' }
       - run: rustup toolchain install nightly-2026-10-31 --profile minimal --component miri --component rust-src
       - run: cargo +nightly-2026-10-31 miri clean
       - run: cargo +nightly-2026-10-31 miri test --locked -p gpui_scheduler
@@ -147,6 +148,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-deps
+        with: { link: 'false' }
       - uses: ./.github/actions/ci-setup
         with:
           r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
