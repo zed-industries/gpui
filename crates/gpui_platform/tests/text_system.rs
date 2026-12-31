@@ -14,7 +14,9 @@ use gpui::{
 use std::{
     borrow::Cow,
     mem,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
@@ -2100,6 +2102,70 @@ fn graphemes_no_font_covers_are_reported() -> Result<()> {
     }];
     text_system.layout_line(&text, px(16.), &runs);
     assert_eq!(sink.take(), []);
+    Ok(())
+}
+
+/// Text systems hold no locks while they report missing glyphs, so a sink can load a font for them,
+/// shape text again or remove itself.
+#[test]
+fn missing_glyph_sinks_can_use_the_text_system() -> Result<()> {
+    struct ReentrantSink {
+        text_system: Arc<dyn PlatformTextSystem>,
+        result: mpsc::Sender<Result<Vec<MissingGlyph>>>,
+    }
+
+    impl ReentrantSink {
+        fn use_text_system(&self) -> Result<()> {
+            self.text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+            assert!(
+                self.text_system
+                    .all_font_names()
+                    .contains(&"Lilex".to_owned())
+            );
+            let font_id = self.text_system.font_id(&font("Lilex"))?;
+            self.text_system
+                .glyph_for_char(font_id, 'a')
+                .context("missing glyph")?;
+            self.text_system
+                .layout_line("a", px(16.), &[FontRun { font_id, len: 1 }]);
+            self.text_system.set_missing_glyph_sink(None);
+            Ok(())
+        }
+    }
+
+    impl MissingGlyphSink for ReentrantSink {
+        fn report(&self, missing_glyphs: Vec<MissingGlyph>) {
+            let result = self.use_text_system().map(|()| missing_glyphs);
+            self.result.send(result).ok();
+        }
+    }
+
+    let text_system = text_system_with_ibm_plex()?;
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let (result, results) = mpsc::channel();
+    text_system.set_missing_glyph_sink(Some(Arc::new(ReentrantSink {
+        text_system: text_system.clone(),
+        result,
+    })));
+
+    // A thread of its own, so a deadlock fails the test instead of hanging it.
+    thread::spawn(move || {
+        let runs = [FontRun {
+            font_id,
+            len: UNCOVERED_GRAPHEME.len(),
+        }];
+        text_system.layout_line(UNCOVERED_GRAPHEME, px(16.), &runs);
+    });
+    let missing_glyphs = results
+        .recv_timeout(Duration::from_secs(30))
+        .context("the sink didn't finish using the text system")??;
+    assert_eq!(
+        missing_glyphs,
+        [MissingGlyph::new(
+            UNCOVERED_GRAPHEME.into(),
+            FallbackFontClass::Proportional
+        )]
+    );
     Ok(())
 }
 

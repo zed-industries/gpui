@@ -173,6 +173,8 @@ impl MissingGlyph {
 /// Accepts missing glyphs detected by a platform text system.
 pub trait MissingGlyphSink: Send + Sync {
     /// Reports grapheme clusters that exhausted font fallback.
+    ///
+    /// Text systems call this without holding their locks, so it may call back into them.
     fn report(&self, missing_glyphs: Vec<MissingGlyph>);
 }
 

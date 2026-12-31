@@ -370,9 +370,15 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
-            .layout_line(text, font_size, font_runs, &self.sized_fonts)
+        let mut state = self.state.write();
+        let (layout, missing_text_indices) =
+            state.layout_line(text, font_size, font_runs, &self.sized_fonts);
+        let report = state.missing_glyph_report(text, font_runs, missing_text_indices);
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
+        }
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -766,13 +772,30 @@ impl SizedFonts {
 }
 
 impl AppleTextSystemState {
+    /// The graphemes at `missing_text_indices`, and the sink to report them to after unlocking this
+    /// state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        missing_text_indices: Vec<usize>,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+                self.fallback_font_class(font_id)
+            });
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
+    }
+
+    /// Shapes `text`, and returns the text indices of glyphs that no font covers with the layout.
     fn layout_line(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
-    ) -> LineLayout {
+    ) -> (LineLayout, Vec<usize>) {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
@@ -950,24 +973,16 @@ impl AppleTextSystemState {
         if runs.last().is_some_and(|run| run.glyphs.is_empty()) {
             runs.pop();
         }
-        if let Some(sink) = &self.missing_glyph_sink {
-            let missing_glyphs =
-                MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
-                    self.fallback_font_class(font_id)
-                });
-            if !missing_glyphs.is_empty() {
-                sink.report(missing_glyphs);
-            }
-        }
         let typographic_bounds = line.get_typographic_bounds();
-        LineLayout {
+        let layout = LineLayout {
             runs,
             font_size,
             width: typographic_bounds.width.into(),
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
-        }
+        };
+        (layout, missing_text_indices)
     }
 }
 

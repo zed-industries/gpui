@@ -461,7 +461,14 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, runs)
+        let mut state = self.0.write();
+        let layout = state.layout_line(text, font_size, runs);
+        let report = state.missing_glyph_report(text, runs, &layout);
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
+        }
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -1288,18 +1295,6 @@ impl CosmicTextSystemState {
             }
         }
 
-        let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
-            self.missing_glyphs(
-                text,
-                font_runs,
-                layout
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| glyph.glyph_id == 0)
-                    .map(|glyph| glyph.start),
-            )
-        });
-
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
             let mut font_id = FontId(glyph.metadata);
@@ -1346,10 +1341,6 @@ impl CosmicTextSystemState {
             }
         }
 
-        if let Some((sink, missing_glyphs)) = self.missing_glyph_sink.as_ref().zip(missing_glyphs) {
-            sink.report(missing_glyphs);
-        }
-
         let (ascent, descent) = if max_ascent > 0.0 || max_descent > 0.0 {
             (max_ascent, max_descent)
         } else {
@@ -1364,6 +1355,25 @@ impl CosmicTextSystemState {
             runs,
             len: text.len(),
         }
+    }
+
+    /// The graphemes of `layout` that no font covers, which are shaped as the `.notdef` glyph, and
+    /// the sink to report them to after unlocking this state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        layout: &LineLayout,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
+        let missing_text_indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| glyph.id == GlyphId(0))
+            .map(|glyph| glyph.index);
+        let missing_glyphs = self.missing_glyphs(text, font_runs, missing_text_indices);
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
     }
 
     fn missing_glyphs(
