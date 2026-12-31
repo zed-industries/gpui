@@ -14,9 +14,10 @@ use super::{
     window_state_if_set, with_input_handler,
 };
 use crate::events::platform_input_from_native;
+use futures::{FutureExt as _, channel::oneshot};
 use gpui::{
     Bounds, KeyDownEvent, ModifiersChangedEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba,
-    ScaledPixels, Scene, WindowBackgroundAppearance,
+    ScaledPixels, Scene, Task, WindowBackgroundAppearance,
 };
 use objc2::{
     class, msg_send,
@@ -92,8 +93,10 @@ struct AttachedView {
     view: Retained<NSView>,
     /// The view's superview, which clips it to its element's content mask.
     container: Retained<NSView>,
-    /// Where the view was last placed, or `None` while it is hidden.
+    /// Where the view was last placed, or `None` once a scene leaves it out.
     placement: Option<Placement>,
+    /// Hides the container once the scene that left the view out is on screen.
+    hiding: Option<Task<()>>,
 }
 
 /// Where a native view is shown, as `[x, y, width, height]` frames in points.
@@ -106,6 +109,16 @@ struct Placement {
 }
 
 impl Placement {
+    /// Whether this view is shown over all of where `other` was.
+    fn covers(&self, other: &Placement) -> bool {
+        let [x, y, width, height] = self.container;
+        let [other_x, other_y, other_width, other_height] = other.container;
+        x <= other_x
+            && y <= other_y
+            && x + width >= other_x + other_width
+            && y + height >= other_y + other_height
+    }
+
     /// Places a view with the given bounds and clip, both in device pixels
     /// from the top left of the GPUI view, whose frame is `gpui_frame`.
     /// Returns `None` if the clip leaves none of the view visible.
@@ -295,6 +308,7 @@ pub(super) unsafe fn attach(
         view,
         container,
         placement: None,
+        hiding: None,
     });
     Some(Box::new(Attachment {
         window_state: Rc::downgrade(window_state),
@@ -379,6 +393,14 @@ pub(super) struct Layout {
     stacking: Option<Vec<NativeViewId>>,
 }
 
+impl Layout {
+    pub(super) fn hides_a_view(&self) -> bool {
+        self.placements
+            .iter()
+            .any(|(_, placement)| placement.is_none())
+    }
+}
+
 /// Works out which attached views the scene moves, shows, hides, or restacks.
 pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
     if state.native_views.views.is_empty() {
@@ -430,11 +452,21 @@ pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
 
 /// Applies a planned layout. The window state must be unlocked, because AppKit
 /// calls back into it when a view's frame or first responder changes.
-pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Layout) {
+///
+/// A view the layout hides, where no other view takes its place, stays until
+/// the scene without its opening is on screen: hidden as that scene is drawn,
+/// it goes first, and the last scene's opening shows the window's background
+/// for a frame. `presented` resolves once it is there. A view hidden late isn't
+/// seen, being beneath the scene's content.
+pub(super) fn apply_layout(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    layout: Layout,
+    presented: Option<oneshot::Receiver<()>>,
+) {
     if layout.placements.is_empty() && layout.stacking.is_none() {
         return;
     }
-    let (native_window, gpui_view, placements, stacking) = {
+    let (native_window, gpui_view, placements, shown, stacking) = {
         let mut lock = window_state.lock();
         let mut placements = Vec::new();
         for (id, placement) in layout.placements {
@@ -444,10 +476,24 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                 .iter_mut()
                 .find(|attached| attached.id == id)
             {
-                attached.placement = placement;
-                placements.push((attached.view.clone(), attached.container.clone(), placement));
+                let previous = std::mem::replace(&mut attached.placement, placement);
+                // An earlier scene's hiding must not reach the view a later one shows.
+                attached.hiding = None;
+                placements.push((
+                    id,
+                    attached.view.clone(),
+                    attached.container.clone(),
+                    previous,
+                    placement,
+                ));
             }
         }
+        let shown: Vec<_> = lock
+            .native_views
+            .views
+            .iter()
+            .filter_map(|attached| attached.placement)
+            .collect();
         let stacking = layout.stacking.map(|stacking| {
             let current = Vec::new();
             let front_to_back = stacking
@@ -474,13 +520,15 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
             lock.native_window,
             lock.native_view.as_ptr(),
             placements,
+            shown,
             stacking,
         )
     };
     let to_rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
-    for (view, container, placement) in placements {
+    let mut hidden = Vec::new();
+    for (id, view, container, previous, placement) in placements {
         match placement {
             Some(placement) => {
                 container.setFrame(to_rect(placement.container));
@@ -490,7 +538,13 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
             None => {
                 // SAFETY: The window and both views are live, and drawing runs on the main thread.
                 unsafe { give_up_first_responder(native_window, gpui_view, &view) };
-                container.setHidden(true);
+                let replaced = previous
+                    .is_some_and(|previous| shown.iter().any(|shown| shown.covers(&previous)));
+                if replaced {
+                    container.setHidden(true);
+                } else {
+                    hidden.push((id, container));
+                }
             }
         }
     }
@@ -512,6 +566,28 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
                     compare_stacking,
                     (&raw mut stacking).cast(),
                 );
+            }
+        }
+    }
+    if !hidden.is_empty() {
+        let mut lock = window_state.lock();
+        let presented = presented.map(|presented| presented.shared());
+        for (id, container) in hidden {
+            let presented = presented.clone();
+            let hiding = lock.foreground_executor.spawn(async move {
+                if let Some(presented) = presented {
+                    // An error means Metal dropped the frame, which leaves nothing to wait for.
+                    presented.await.ok();
+                }
+                container.setHidden(true);
+            });
+            if let Some(attached) = lock
+                .native_views
+                .views
+                .iter_mut()
+                .find(|attached| attached.id == id)
+            {
+                attached.hiding = Some(hiding);
             }
         }
     }
@@ -1470,6 +1546,18 @@ extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn a_placement_covers_only_areas_wholly_inside_it() {
+        let placement = |container| Placement {
+            container,
+            view: container,
+        };
+        let area = placement([10., 10., 100., 100.]);
+        assert!(area.covers(&area));
+        assert!(area.covers(&placement([20., 20., 50., 50.])));
+        assert!(!area.covers(&placement([60., 10., 100., 100.])));
+    }
 
     #[test]
     fn placement_clips_a_view_to_its_content_mask() {

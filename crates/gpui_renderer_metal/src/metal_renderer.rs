@@ -127,6 +127,8 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    /// What to call once the next frame drawn to the layer is on screen.
+    presented_callbacks: Vec<Box<dyn FnOnce() + Send>>,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -385,6 +387,7 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            presented_callbacks: Vec::new(),
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -443,6 +446,13 @@ impl MetalRenderer {
         if let Some(layer) = &self.layer {
             layer.setPresentsWithTransaction(presents_with_transaction);
         }
+    }
+
+    /// Calls `callback`, on a thread of Metal's choosing, once the next frame
+    /// drawn to the layer is on screen, or has been skipped for a later one. A
+    /// draw that fails leaves it for the frame after.
+    pub fn on_next_presented(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.presented_callbacks.push(Box::new(callback));
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -526,6 +536,20 @@ impl MetalRenderer {
                 return;
             }
         };
+
+        if !self.presented_callbacks.is_empty() {
+            let callbacks = Cell::new(mem::take(&mut self.presented_callbacks));
+            let block = RcBlock::new(move |_: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                for callback in callbacks.take() {
+                    callback();
+                }
+            });
+            // SAFETY: Metal copies the live block and invokes it once. What it
+            // captures can be moved to the thread that does.
+            unsafe {
+                drawable.addPresentedHandler(RcBlock::as_ptr(&block));
+            }
+        }
 
         if self.presents_with_transaction {
             command_buffer.commit();

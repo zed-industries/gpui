@@ -2380,6 +2380,13 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
+        let presented = native_view_layout.hides_a_view().then(|| {
+            let (sender, receiver) = oneshot::channel();
+            this.renderer.on_next_presented(move || {
+                sender.send(()).ok();
+            });
+            receiver
+        });
         match acquired {
             Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
             Acquired::Synchronous => this.renderer.draw(scene),
@@ -2387,7 +2394,7 @@ impl PlatformWindow for MacWindow {
             Acquired::Pending => unreachable!("deferred above"),
         }
         drop(this);
-        native_views::apply_layout(&self.0, native_view_layout);
+        native_views::apply_layout(&self.0, native_view_layout, presented);
         gpui::DrawOutcome::Presented
     }
 
