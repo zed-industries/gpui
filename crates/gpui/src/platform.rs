@@ -1857,7 +1857,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Returns the selected face for consumers that need outlines, such as SVG text.
     /// Backends that copy or reconstruct font files should reuse the bytes across calls.
-    /// Returns `None` when the platform does not expose the font file.
+    /// Returns `None` when the platform does not expose the font file, or when the file
+    /// stores its glyphs only in formats that OpenType libraries can't read.
     fn font_data(&self, _font_id: FontId) -> Option<FontData> {
         None
     }
