@@ -259,14 +259,18 @@ impl KeyBindingContextPredicate {
     ///
     ///
     /// There is also a special child `>` operator that will match a predicate that is
-    /// below another predicate:
+    /// anywhere below another predicate:
     ///
     /// `StatusBar > mode == visible` -> A predicate that will match a context identifier `StatusBar`
     ///                                  and a child context that has the key `mode` with the
     ///                                  value `visible`
     ///
     /// This syntax supports `!=`, `||` and `&&` as logical operators.
-    /// You can also preface an operation or check with a `!` to negate it.
+    /// You can also preface an operation or check with a `!` to negate it. A negation checks all
+    /// contexts, or all contexts below the parent if it follows a `>`. `a != b` means `!(a == b)`.
+    ///
+    /// `>` binds less tightly than the other operators, so `A && B > C || D` means
+    /// `(A && B) > (C || D)`.
     pub fn parse(source: &str) -> Result<Self> {
         let source = skip_whitespace(source);
         let (predicate, rest) = Self::parse_expr(source, 0)?;
