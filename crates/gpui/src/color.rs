@@ -93,10 +93,11 @@ impl Rgba {
             } else if self.a > 0.0 {
                 let background_weight = self.a * (1.0 - other.a);
                 let alpha = other.a + background_weight;
+                let weight = other.a / alpha;
                 Rgba {
-                    r: (self.r * background_weight + other.r * other.a) / alpha,
-                    g: (self.g * background_weight + other.g * other.a) / alpha,
-                    b: (self.b * background_weight + other.b * other.a) / alpha,
+                    r: self.r + (other.r - self.r) * weight,
+                    g: self.g + (other.g - self.g) * weight,
+                    b: self.b + (other.b - self.b) * weight,
                     a: alpha,
                 }
             } else {
