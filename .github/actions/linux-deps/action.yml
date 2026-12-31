@@ -85,7 +85,12 @@ runs:
         # Packages saved on another image can conflict with this one or lack a
         # package that it doesn't include.
         if [[ -d "$cache" ]]; then
-          if sudo apt-get install -y --no-install-recommends "$cache"/*.deb &&
+          # apt prefers the mirror to a local file of the same version, so hide
+          # the package sources from it.
+          if sudo apt-get install -y --no-install-recommends \
+            -o Dir::Etc::SourceList=/dev/null \
+            -o Dir::Etc::SourceParts=/dev/null \
+            "$cache"/*.deb &&
             dpkg --status "${packages[@]}" > /dev/null; then
             exit 0
           fi
