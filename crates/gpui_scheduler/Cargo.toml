@@ -18,24 +18,56 @@ workspace = true
 path = "src/gpui_scheduler.rs"
 doctest = false
 
+[package.metadata.docs.rs]
+features = ["test-support"]
+
 [features]
-test-support = []
-# Enable when the platform creates dedicated sessions on web workers.
-#
-# `flume/spin` replaces flume's internal `std::sync::Mutex` with a spinlock:
-# a contended `std` lock parks with `Atomics.wait`, which the browser forbids
-# on the main thread, and the main thread sends on flume channels every time
-# it schedules work onto a dedicated thread.
-wasm-threads = ["flume/spin"]
+# `TestScheduler`, `TestRuntime` and `TestClock`.
+test-support = [
+    "dep:backtrace",
+    "dep:blocking",
+    "dep:gpui_util",
+    "dep:indexmap",
+    "dep:rand",
+    "task-inspection",
+]
+# `TaskId` and `LocalSession::tasks`. Each task stores its id and counts its polls.
+task-inspection = []
+# The `SEED` and `ITERATIONS` handling that benchmarks share with tests.
+bench-support = []
+#[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]
+wasm-threads = []
 
 [dependencies]
 async-task.workspace = true
-backtrace.workspace = true
-flume.workspace = true
+backtrace = { workspace = true, optional = true }
 futures.workspace = true
+gpui_util = { workspace = true, optional = true }
+indexmap = { workspace = true, optional = true }
 parking_lot.workspace = true
-rand.workspace = true
+rand = { workspace = true, optional = true }
 web-time.workspace = true
 
+[dev-dependencies]
+backtrace.workspace = true
+flume.workspace = true
+gpui_util.workspace = true
+indexmap.workspace = true
+proptest.workspace = true
+rand.workspace = true
+static_assertions = "1.1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+spin.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+blocking = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+bench_metrics.workspace = true
 blocking.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "local_session"
+harness = false

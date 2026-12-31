@@ -12,6 +12,25 @@ a noteworthy new capability.
 CI, tests, benchmarks, examples, internal refactors, docs and tooling behind
 `bench-support` or `test-support` don't need notes.
 
+## Changes to unreleased work
+
+Release notes describe what changed since the last published release. If you
+fix a regression that no release contains, don't add a note: applications
+upgrading between releases never see the bug. To check, fetch the tags and look
+for a release that contains the commit that introduced it:
+
+```sh
+git fetch --tags
+git tag --list 'v*' --contains COMMIT
+```
+
+No output means it is unreleased. If a release is listed, add a note as usual,
+even if that release was only just cut.
+
+The same applies to other follow-ups to unreleased changes. If a pending
+fragment no longer describes what will ship, update it in your PR instead of
+adding another. If you revert the change, delete its fragment.
+
 ## Deprecations
 
 When renaming or removing public API, prefer keeping a deprecated alias
@@ -57,7 +76,8 @@ Use commits on the same first-parent history. The preview includes fragments
 added after `OLD` through `NEW`, using their text at `NEW` or just before a
 release consumed them. It ignores uncommitted changes and prints only the
 selected notes and migration steps. Changes predating the fragment system
-aren't tracked individually.
+aren't tracked individually. Fixes for [regressions that were never
+released](#changes-to-unreleased-work) have no note, so the preview omits them.
 
 ## Documenting migrations
 

@@ -17,12 +17,13 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_platform_apple::{
-    AppleActivity, AppleDispatcher, keychain, main_thread_marker,
+    AppleActivity, AppleForegroundSession, keychain, main_thread_marker,
     process_info::{self, ProcessInfoObserver},
 };
 use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
@@ -47,7 +48,8 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
-    foreground_executor: ForegroundExecutor,
+    _foreground_session: AppleForegroundSession,
+    pub(super) foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
@@ -64,13 +66,15 @@ impl Default for IosPlatform {
 
 impl IosPlatform {
     pub fn new() -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let foreground_session = AppleForegroundSession::new();
+        let foreground_executor = foreground_session.executor().clone();
 
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         let state = Rc::new(IosPlatformState {
             application: IosApplicationState::default(),
+            _foreground_session: foreground_session,
             foreground_executor,
             text_system,
             thermal_observer: RefCell::new(None),
@@ -204,6 +208,11 @@ impl Platform for IosPlatform {
         super::application::run(&self.0, on_finish_launching);
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // The system decides when an iOS app terminates.
+        false
+    }
+
     fn quit(&self) {
         // iOS apps cannot programmatically quit - they can only be terminated by the user
         // or the system. We can suspend to background though.
@@ -230,9 +239,7 @@ impl Platform for IosPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        // iOS typically has one active window
-        // This would need to track the current key window
-        None
+        self.0.application.active_window()
     }
 
     fn open_window(
@@ -385,14 +392,16 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         let pasteboard = UIPasteboard::generalPasteboard();
         if let Some(text) = item.text() {
             unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
         }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        let ClipboardKind::Standard = kind;
         let pasteboard = UIPasteboard::generalPasteboard();
         Some(ClipboardItem::new_string(
             unsafe { pasteboard.string() }?.to_string(),

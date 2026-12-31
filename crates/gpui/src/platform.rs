@@ -44,6 +44,8 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+mod headless;
+
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
 pub mod popup;
 
@@ -51,10 +53,31 @@ pub mod popup;
 mod threaded_dispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "benchmarks use the simulated backend internally without exporting its test interface"
+    )
+)]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
+
+pub use app_menu::*;
+pub use headless::HeadlessWindows;
+pub use keyboard::*;
+pub use keystroke::*;
+pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
+#[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
+pub(crate) use test::TestPlatform;
+#[cfg(any(test, feature = "test-support"))]
+pub use test::{TestPlatform, TestWindow};
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use threaded_dispatcher::ThreadedDispatcher;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use visual_test::VisualTestPlatform;
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
@@ -67,12 +90,10 @@ use crate::{
 #[cfg(test)]
 use anyhow::Context as _;
 use anyhow::Result;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
-use async_task::Runnable;
 use futures::channel::oneshot;
-use gpui_scheduler::Instant;
-pub use gpui_scheduler::RunnableMeta;
+use gpui_scheduler::{Instant, ParkGuard, Runnable, RunnableMeta};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
@@ -97,9 +118,19 @@ use std::{
 use strum::EnumIter;
 use uuid::Uuid;
 
-pub use app_menu::*;
-pub use keyboard::*;
-pub use keystroke::*;
+/// Calls the callback in `slot` without borrowing the state, since it can call back
+/// into the platform. Keeps a replacement that was registered during the call.
+/// Returns `None` if there is no callback, or if it is already running.
+fn with_callback<S, F: ?Sized, R>(
+    state: &RefCell<S>,
+    slot: fn(&mut S) -> &mut Option<Box<F>>,
+    call: impl FnOnce(&mut F) -> R,
+) -> Option<R> {
+    let mut callback = slot(&mut state.borrow_mut()).take()?;
+    let result = call(&mut callback);
+    slot(&mut state.borrow_mut()).get_or_insert(callback);
+    Some(result)
+}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -141,7 +172,6 @@ impl WindowVisibility {
 /// A change to the connected displays, reported through
 /// [`App::observe_displays`](crate::App::observe_displays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum DisplayEvent {
     /// A display was connected.
     Added(DisplayId),
@@ -204,16 +234,12 @@ impl Default for ActivationPolicy {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub(crate) use test::{TestPlatform, TestWindow};
+pub(crate) type HeadlessRendererFn =
+    dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use test::dispatcher::TestDispatcher;
-
+/// Creates an optional renderer for each simulated window as it opens.
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub use threaded_dispatcher::ThreadedDispatcher;
-
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
-pub use visual_test::VisualTestPlatform;
+pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
 
 /// Keeps an operating system activity, such as an idle sleep inhibitor, alive until dropped.
 pub struct ActivityGuard {
@@ -235,7 +261,7 @@ impl ActivityGuard {
 }
 
 cfg_select! {
-    any(target_os = "linux", target_os = "freebsd") => {
+    any(target_os = "linux", target_os = "freebsd", target_os = "illumos") => {
         /// The graphical session to connect to: the variables that locate its display server, as
         /// some process sees them.
         ///
@@ -375,13 +401,13 @@ cfg_select! {
 /// A display mode for [`App::request_windowing`] to switch to.
 #[derive(Clone, Debug)]
 pub enum WindowingRequest {
-    /// No display server. Windows lay out and handle input but draw nothing.
+    /// No display server. Windows lay out and run frames but show nothing.
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 bitflags::bitflags! {
     /// The windowing modes a platform may start in or switch to.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,12 +416,10 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 0;
         /// Connected to an X server.
         const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
+        /// No display server. Windows lay out and run frames but show nothing.
         const HEADLESS = 1 << 2;
     }
 }
-
-pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
 #[expect(missing_docs)]
 pub trait Platform: 'static {
@@ -419,6 +443,9 @@ pub trait Platform: 'static {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
+    /// Returns whether [`QuitMode::Default`](crate::QuitMode::Default) quits the
+    /// application when its last window closes.
+    fn quits_after_last_window_by_default(&self) -> bool;
     /// Switches a capable platform between headless and windowed modes. See
     /// [`App::request_windowing`].
     /// Sets the windowing mode the platform starts in. Called before `run`. See
@@ -457,7 +484,8 @@ pub trait Platform: 'static {
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system
     /// again. The override is reflected by [`Platform::window_appearance`].
     ///
-    /// Supported on macOS and Windows. Other platforms ignore the override.
+    /// Supported on macOS, Windows and the test platform. Other platforms ignore the
+    /// override.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
     /// Returns the window button layout configuration when supported.
@@ -626,21 +654,26 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem>;
-    fn write_to_clipboard(&self, item: ClipboardItem);
+    /// Reads the current contents of the given clipboard.
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem>;
+    /// Replaces the contents of the given clipboard.
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem);
 
     /// Sets the order for choosing between representations of one clipboard image.
     fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
 
-    /// Reads the clipboard, resolving once its contents are available.
+    /// Reads the given clipboard, resolving once its contents are available.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
     /// (e.g. the browser's async clipboard API) override this method; on those
-    /// platforms [`Platform::read_from_clipboard`] cannot return the clipboard
+    /// platforms [`Platform::read_clipboard`] cannot return the clipboard
     /// contents, so callers that can await should prefer this method.
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        Task::ready(Ok(self.read_from_clipboard()))
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        Task::ready(Ok(self.read_clipboard(kind)))
     }
 
     /// Stores credentials under an application-supplied key.
@@ -694,11 +727,6 @@ pub trait Platform: 'static {
     #[cfg(target_os = "macos")]
     fn unhide_other_apps(&self);
 
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem);
-
     // endregion: macOS
 
     // region: Windows
@@ -713,15 +741,6 @@ pub trait Platform: 'static {
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>>;
 
     // endregion: Windows
-
-    // region: Linux and FreeBSD
-
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn read_from_primary(&self) -> Option<ClipboardItem>;
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    fn write_to_primary(&self, item: ClipboardItem);
-
-    // endregion: Linux and FreeBSD
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
@@ -773,7 +792,7 @@ pub struct SystemNotification {
     pub tag: SharedString,
     /// The notification's headline.
     pub title: SharedString,
-    /// Additional text displayed below the title.
+    /// Additional plain text displayed below the title. Markup is shown as written.
     pub body: SharedString,
     /// Buttons offered on the notification. Platforms that cannot display
     /// action buttons show the notification without them.
@@ -979,7 +998,7 @@ impl WindowButton {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     fn index(&self) -> usize {
         match self {
             WindowButton::Minimize => 0,
@@ -1004,7 +1023,7 @@ pub struct WindowButtonLayout {
     pub right: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 impl WindowButtonLayout {
     /// Returns the fallback button layout for Linux titlebars.
     pub fn linux_default() -> Self {
@@ -1152,6 +1171,9 @@ pub enum FrameRequestSource {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 #[expect(missing_docs)]
 pub struct RequestFrameOptions {
+    /// Ignore the inactive-window interval for this tick without forcing presentation.
+    /// Power, thermal and animation limits still apply.
+    pub bypass_inactive_throttling: bool,
     /// Whether a presentation is required.
     pub require_presentation: bool,
     /// Force refresh of all rendering states when true.
@@ -1333,7 +1355,6 @@ pub enum TextInputStateChange {
 }
 
 /// The result of [`PlatformWindow::draw`].
-#[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum DrawOutcome {
     /// The scene was submitted for presentation.
@@ -1461,6 +1482,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
+    }
+    /// Registers the callback that identifies the window control at a point in
+    /// logical client coordinates.
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
+    ) {
     }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
@@ -1644,11 +1672,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
-    #[cfg(target_os = "windows")]
-    fn on_hit_test_window_control(
-        &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
-    );
 
     // endregion: Windows
 
@@ -1678,11 +1701,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // endregion: Wayland
 
     // region: Testing
-
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-    fn as_test(&mut self) -> Option<&mut TestWindow> {
-        None
-    }
 
     /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
@@ -1757,9 +1775,6 @@ fn run_blocking(runnable: RunnableVariant) {
 }
 
 #[doc(hidden)]
-pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
-
-#[doc(hidden)]
 pub enum TasksIncluded {
     OnlyCompleted,
     CompletedAndRunning,
@@ -1779,17 +1794,7 @@ pub trait PlatformDispatcher: Send + Sync {
         }
     }
 
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
-
-    fn dispatch_on_main_thread_when_idle(
-        &self,
-        runnable: RunnableVariant,
-        timeout: Option<Duration>,
-    ) {
-        let _ = timeout;
-        self.dispatch_on_main_thread(runnable, Priority::Low);
-    }
 
     fn idle_time_remaining(&self) -> Option<Duration> {
         None
@@ -1808,8 +1813,8 @@ pub trait PlatformDispatcher: Send + Sync {
         Instant::now()
     }
 
-    fn increase_timer_resolution(&self) -> TimerResolutionGuard {
-        gpui_util::defer(Box::new(|| {}))
+    fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+        None
     }
 }
 
@@ -1852,7 +1857,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Returns the selected face for consumers that need outlines, such as SVG text.
     /// Backends that copy or reconstruct font files should reuse the bytes across calls.
-    /// Returns `None` when the platform does not expose the font file.
+    /// Returns `None` when the platform does not expose the font file, or when the file
+    /// stores its glyphs only in formats that OpenType libraries can't read.
     fn font_data(&self, _font_id: FontId) -> Option<FontData> {
         None
     }
@@ -2011,7 +2017,7 @@ impl PlatformTextSystem for NoopTextSystem {
             font_size,
             width: position,
             ascent: font_size * (metrics.ascent / metrics.units_per_em as f32),
-            descent: font_size * (metrics.descent / metrics.units_per_em as f32),
+            descent: font_size * (-metrics.descent / metrics.units_per_em as f32),
             runs,
             len: text.len(),
         }
@@ -3157,7 +3163,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Window icon in BGRA order (X11 only).
+    /// Window icon in BGRA order. Used on X11, and on Wayland compositors that support
+    /// `xdg-toplevel-icon-v1`. Wayland needs a square image: no icon is set otherwise.
     pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
@@ -3218,8 +3225,7 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
-    /// An image to set as the window icon (x11 only)
-    #[cfg_attr(feature = "wayland", allow(dead_code))]
+    /// An image to set as the window icon (X11 and Wayland)
     pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3426,6 +3432,9 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
+    /// Suggests where the file picker should open. The platform may ignore
+    /// this hint. Use `None` to keep the platform default.
+    pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
 }
@@ -3586,6 +3595,24 @@ pub enum CursorStyle {
     ContextualMenu,
 }
 
+/// A clipboard provided by the operating system.
+///
+/// Variants exist only on the targets that provide them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipboardKind {
+    /// The clipboard used by explicit cut, copy and paste commands.
+    Standard,
+    /// The primary selection, which holds the most recently selected text and is
+    /// usually pasted with a middle click.
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    Primary,
+    /// The [find pasteboard], which shares the current search string between apps.
+    ///
+    /// [find pasteboard]: https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
+    #[cfg(target_os = "macos")]
+    Find,
+}
+
 /// A clipboard item that should be copied to the clipboard
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
@@ -3593,7 +3620,7 @@ pub struct ClipboardItem {
     pub entries: Vec<ClipboardEntry>,
 }
 
-/// An error produced by [`Platform::read_from_clipboard_async`].
+/// An error produced by [`Platform::read_clipboard_async`].
 ///
 /// Callers surface these failures to users, so the variants distinguish
 /// conditions that call for different user-facing guidance.

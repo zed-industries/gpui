@@ -59,7 +59,7 @@ requirements; you can still bind it with `KeyBinding::new`.
 ## Handle actions {#handle-actions}
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:639:675}}
+{{#include ../../../crates/gpui/examples/input.rs:672:710}}
 ```
 
 Register a handler on an element with `.on_action(...)`. The type of the
@@ -79,7 +79,7 @@ as Quit.
 ## Bind keys {#bind-keys}
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:757:771}}
+{{#include ../../../crates/gpui/examples/input.rs:792:807}}
 ```
 
 Call `cx.bind_keys(...)` on `App` to add bindings. Each `KeyBinding::new(...)`
@@ -105,18 +105,83 @@ Key contexts let the same keystroke mean different things in different places:
 Enter can submit in a form and insert a newline in an editor. Setting a key
 context doesn't focus the element or register a handler.
 
+### Key context predicates {#key-context-predicates}
+
+The contexts from the window's root to the focused element form a stack, such as
+`Workspace os=macos`, then `Pane`, then `Editor mode=full`. A binding's predicate
+is checked against that stack:
+
+| Predicate              | Matches when                                      |
+| ---------------------- | ------------------------------------------------- |
+| `Editor`               | An element has the name or attribute `Editor`     |
+| `mode == full`         | An element has the attribute `mode` set to `full` |
+| `Editor && vim`        | One element has both                              |
+| `Editor \|\| Terminal` | An element has either                             |
+| `Pane > Editor`        | An `Editor` is anywhere below a `Pane`            |
+| `!Modal`               | No element on the stack is a `Modal`              |
+| `mode != full`         | The same as `!(mode == full)`                     |
+| `Pane > !Modal`        | A `Pane` has something below it, but no `Modal`   |
+
+`>` applies last, so `A && B > C || D` means `(A && B) > (C || D)`. Use
+parentheses to group differently.
+
+A few combinations need care:
+
+- An attribute belongs to the element that sets it. If `Workspace` sets
+  `os=macos`, write `os == macos > Editor`, not `os == macos && Editor`.
+- A negation checks the whole stack, or everything below the parent when it
+  follows `>`. `Pane && !Modal` doesn't match in a pane inside a modal, but
+  `Pane > !Modal` does.
+- `Pane > !Modal` doesn't match while the pane itself has focus, because nothing
+  is below it.
+- To exclude several contexts below a parent, group them:
+  `Workspace > (!Terminal && !Modal)`. In `Workspace > !Terminal > !Modal`, a
+  `Modal` counts as the element that isn't a `Terminal`, so the binding can match
+  inside it.
+
 ## Understand dispatch order {#dispatch-order}
 
 ### Which binding wins {#binding-precedence}
 
 When several bindings match a keystroke, GPUI prefers the one whose key context
 is deepest on the focus path. A binding without a context counts as matching at
-the deepest level. Among bindings at the same depth, the one added later wins,
-which is how user keymaps override defaults.
+the deepest level, and so does one that only excludes contexts, like `!Terminal`.
+Among bindings at the same depth, the one added later wins, which is how user
+keymaps override defaults.
 
 GPUI dispatches the winning binding's action. If no handler handles it, GPUI
-tries the next matching binding. When a keystroke could be the start of a
-longer sequence, GPUI waits briefly for the next keystroke before deciding.
+tries the next matching binding.
+
+### Disable a binding {#disable-binding}
+
+Bind a keystroke to one of these actions to disable other bindings for it:
+
+- `NoAction` disables all of them. Keymap files usually write it as `null`.
+- `Unbind("editor::NewLine".into())` disables only those for the named action.
+
+Both only affect bindings that they would win over, as described above. A
+`NoAction` in `Editor` disables a `Workspace` binding inside editors, but not
+elsewhere, and a `NoAction` in `Workspace` doesn't disable an `Editor` binding.
+
+If you load keymaps from several sources, mark their bindings with
+`.with_meta(KeyBindingMetaIndex(...))`, where a smaller number is a stronger
+source. Neither action disables bindings from a stronger source than its own, so
+a default keymap can't disable a user's binding. Bindings without a source count
+as the strongest.
+
+### Multi-key bindings {#multi-key-bindings}
+
+A keystroke can match one binding and also start a longer one, like `ctrl-k` and
+`ctrl-k ctrl-s`. GPUI waits for the next keystroke if the longer binding matches a
+deeper context or was added later. If the next keystroke doesn't continue the
+longer binding, or none comes within a second, the shorter one runs.
+
+If the longer binding is neither deeper nor later, GPUI doesn't wait, and the
+shorter one runs immediately.
+
+To let a shorter binding in a deeper context always run immediately, call
+`cx.set_key_sequence_precedence(KeySequencePrecedence::DeepestThenLatest)`. A
+longer binding in an outer context can then no longer be reached from there.
 
 ### Capture and bubble {#capture-and-bubble}
 

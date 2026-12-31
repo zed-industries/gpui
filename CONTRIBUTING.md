@@ -61,6 +61,7 @@ The inputs and the expected behavior are the same; the IDs don't have to be.
 | What the test needs | Where to put it |
 | --- | --- |
 | GPUI logic that doesn't depend on an OS implementation | Next to the code it exercises. Use `#[test]` for pure logic or `#[gpui::test]` for a test app, simulated input or deterministic scheduling. |
+| Whether a macro's output compiles, or the error it reports | Add a case to [ui/pass/ or ui/fail/](./crates/gpui_macros/tests/ui/). Passing cases also run, so `main` can assert on the result. Write or update the expected errors with `TRYBUILD=overwrite cargo test -p gpui-macros --test ui`, including after a toolchain update. |
 | A real text system or renderer, without a window | Extend [text_system.rs](./crates/gpui_platform/tests/text_system.rs) or [renderer.rs](./crates/gpui_platform/tests/renderer.rs). For another platform feature, add a sibling suite if it doesn't need an event loop. |
 | A real desktop window or event loop | Add a case under [native/](./crates/gpui_platform/tests/native/). Import `crate::test` and use `#[test]`. Async cases can take `&mut AsyncApp`. |
 | A guarantee unique to one OS, or a test requiring native APIs or tools | Write a unit test in the backend crate. For AppKit cases that require the process main thread, use [macOS native tests](./crates/gpui_platform_macos/tests/native/). |
@@ -86,6 +87,12 @@ X11 cases on bare Xvfb before starting Openbox for the managed cases. On Wayland
 it runs both groups under Sway. Use the [transition helpers](./crates/gpui_platform/tests/native/transition.rs)
 to subscribe before making a request and wait for the state you need, not a
 specific number of callbacks.
+
+The [test platform suite](./crates/gpui/tests/test_platform/main.rs) runs the
+cases in `bounds.rs` and `window.rs` against GPUI's simulated windows too, so
+a mismatch between `TestPlatform` and the real backends fails a test. Run it
+with `cargo test -p gpui --features test-support --test test_platform`. If a
+case fails only there, fix `TestPlatform`.
 
 Keep `gpui_platform/tests` independent of OS APIs, raw handles and external
 display tools. Use `inspect_window_on` in the [Windows backend](./crates/gpui_platform_windows/src/window.rs)
@@ -113,7 +120,7 @@ When preparing your PR:
 
 - **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md) for testing details and the self-review checklist.
 - **For visual changes, attach screenshots or a video.** For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Add a [release note fragment](./release_notes/README.md)** for breaking changes, noteworthy new features, observable behavior changes and bug fixes, or changes to platform support or system requirements. Skip minor API additions unless they give applications a noteworthy new capability.
+- **Add a [release note fragment](./release_notes/README.md)** for breaking changes, noteworthy new features, observable behavior changes and bug fixes, or changes to platform support or system requirements. Skip minor API additions unless they give applications a noteworthy new capability. Also skip fixes for regressions that [no release contains](./release_notes/README.md#changes-to-unreleased-work).
 - **[Document nontrivial migrations](./release_notes/README.md#documenting-migrations)** in the same fragment. Run `./script/release-notes check` to validate it.
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.

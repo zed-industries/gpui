@@ -1,1 +1,1 @@
-gpui: Use `Styled::styled` to apply a group of styles with a closure or a reusable function.
+gpui: Use [`Styled::styled`](https://docs.rs/gpui/latest/gpui/trait.Styled.html#method.styled) to apply a group of styles with a closure or a reusable function. ([#590](https://github.com/zed-industries/gpui/pull/590))

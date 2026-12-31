@@ -52,8 +52,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSAttributedString, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -155,6 +155,10 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(resetCursorRects),
                 reset_cursor_rects as extern "C" fn(_, Sel),
+            );
+            decl.add_method(
+                sel!(cursorUpdate:),
+                cursor_update as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
                 sel!(pressureChangeWithEvent:),
@@ -3011,6 +3015,27 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
     }
 }
 
+/// AppKit can send this every frame while a native view moves, and each set
+/// re-renders a customized pointer, so skip the cursor already showing.
+extern "C" fn cursor_update(this: &AnyObject, _: Sel, event: *mut AnyObject) {
+    // SAFETY: AppKit calls this on the main thread for GPUIView instances, whose
+    // WINDOW_STATE_IVAR is initialized when the view is created.
+    unsafe {
+        let window_state = get_window_state(this);
+        let cursor_style = {
+            let lock = window_state.lock();
+            (!native_views::native_view_sets_cursor(&lock)).then_some(lock.cursor_style)
+        };
+        if let Some(style) = cursor_style {
+            let current: *mut AnyObject = msg_send![class!(NSCursor), currentCursor];
+            if current == native_cursor(style) {
+                return;
+            }
+        }
+        let _: () = msg_send![super(this, class!(NSView)), cursorUpdate: event];
+    }
+}
+
 extern "C" fn handle_key_equivalent(
     this: &AnyObject,
     _: Sel,
@@ -3683,7 +3708,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
@@ -3863,7 +3888,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
@@ -3911,7 +3936,7 @@ extern "C" fn step(view: *mut c_void) {
 }
 
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let mut lock = window_state.lock();
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
@@ -3949,7 +3974,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
 /// since the previous tick.
 fn draw_after_input(this: &AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
@@ -4099,27 +4124,36 @@ extern "C" fn attributed_substring_for_proposed_range(
     actual_range: *mut NSRange,
 ) -> *mut AnyObject {
     with_input_handler(this, |input_handler| {
-        let range = range.to_range()?;
-        if range.is_empty() {
-            return None;
-        }
-        let mut adjusted: Option<Range<usize>> = None;
-
-        let selected_text = input_handler.text_for_range(range.clone(), &mut adjusted)?;
-        if let Some(adjusted) = adjusted
-            && adjusted != range
-        {
-            unsafe { actual_range.write(NSRange::from(adjusted)) };
-        }
-        unsafe {
-            let string: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
-            let string: *mut AnyObject =
-                msg_send![string, initWithString: ns_string(&selected_text)];
-            Some(string)
-        }
+        attributed_substring_for_range(range, actual_range, |range, adjusted| {
+            input_handler.text_for_range(range, adjusted)
+        })
     })
     .flatten()
     .unwrap_or(ptr::null_mut::<AnyObject>())
+}
+
+fn attributed_substring_for_range(
+    range: NSRange,
+    actual_range: *mut NSRange,
+    text_for_range: impl FnOnce(Range<usize>, &mut Option<Range<usize>>) -> Option<String>,
+) -> Option<*mut AnyObject> {
+    let range = range.to_range()?;
+    if range.is_empty() {
+        return None;
+    }
+    let mut adjusted: Option<Range<usize>> = None;
+
+    let selected_text = text_for_range(range.clone(), &mut adjusted)?;
+    if let Some(adjusted) = adjusted
+        && adjusted != range
+        && !actual_range.is_null()
+    {
+        // SAFETY: AppKit passes either null or a valid, writable `NSRange` out-pointer
+        // for `actualRange`, and `actual_range` was just checked to be non-null.
+        unsafe { actual_range.write(NSRange::from(adjusted)) };
+    }
+    let string = NSAttributedString::from_nsstring(&NSString::from_str(&selected_text));
+    Some(Retained::autorelease_ptr(string).cast())
 }
 
 // We ignore which selector it asks us to do because the user may have
@@ -4736,5 +4770,86 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+
+    #[test]
+    fn attributed_substring_handles_null_and_non_null_actual_range() {
+        autoreleasepool(|_| {
+            let substring = attributed_substring_for_range(
+                NSRange {
+                    location: 0,
+                    length: 5,
+                },
+                ptr::null_mut(),
+                |range, adjusted| {
+                    assert_eq!(range, 0..5);
+                    *adjusted = Some(1..4);
+                    Some("ell".to_owned())
+                },
+            )
+            .expect("expected attributed substring");
+            // SAFETY: `attributed_substring_for_range` returns an autoreleased
+            // `NSAttributedString` alive for the enclosing autorelease pool.
+            let text = unsafe {
+                let string: *mut AnyObject = msg_send![substring, string];
+                string.to_str().to_owned()
+            };
+            assert_eq!(text, "ell");
+
+            let mut actual_range = NSRange {
+                location: 0,
+                length: 0,
+            };
+            let substring = attributed_substring_for_range(
+                NSRange {
+                    location: 0,
+                    length: 5,
+                },
+                &mut actual_range,
+                |range, adjusted| {
+                    assert_eq!(range, 0..5);
+                    *adjusted = Some(1..4);
+                    Some("ell".to_owned())
+                },
+            )
+            .expect("expected attributed substring");
+            // SAFETY: `attributed_substring_for_range` returns an autoreleased
+            // `NSAttributedString` alive for the enclosing autorelease pool.
+            let text = unsafe {
+                let string: *mut AnyObject = msg_send![substring, string];
+                string.to_str().to_owned()
+            };
+            assert_eq!(text, "ell");
+            assert_eq!(
+                actual_range,
+                NSRange {
+                    location: 1,
+                    length: 3,
+                }
+            );
+
+            let mut untouched_range = NSRange {
+                location: 99,
+                length: 7,
+            };
+            assert!(
+                attributed_substring_for_range(
+                    NSRange {
+                        location: usize::MAX,
+                        length: 1,
+                    },
+                    &mut untouched_range,
+                    |_, _| panic!("overflowing range must not query input handler"),
+                )
+                .is_none()
+            );
+            assert_eq!(
+                untouched_range,
+                NSRange {
+                    location: 99,
+                    length: 7,
+                }
+            );
+        });
     }
 }

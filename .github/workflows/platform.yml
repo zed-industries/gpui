@@ -32,11 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - backend: x11
-            packages: xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
-          - backend: wayland
-            packages: sway wtype wl-clipboard
+        backend: [x11, wayland]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -50,12 +46,8 @@ jobs:
           r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
       - uses: ./.github/actions/linux-deps
-      - name: Install the test compositor
-        env:
-          PACKAGES: ${{ matrix.packages }}
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
+        with:
+          compositor: ${{ matrix.backend }}
       # Checking the whole workspace would unify the two backends via defaults,
       # and building the tests adds the dev-dependencies' features.
       - name: Check the backend in isolation
@@ -120,7 +112,7 @@ jobs:
       # The gallery is its own workspace, so its build is outside ./target.
       # Like ci-setup, only the daily workflow on main saves this cache.
       - name: Cache the gallery build and Trunk's tools
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: &save_gallery_cache github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &gallery_cache
           path: |
@@ -186,6 +178,14 @@ jobs:
           fi
       - name: Build atomic Wasm and run browser tests
         run: bash .github/scripts/web-browser-smoke.sh
+      # Fresh checkouts relink the gallery and Trunk regenerates its bindings.
+      # Cache the dependencies, not each day's copies of the binaries.
+      - name: Remove gallery binaries before saving the cache
+        if: *save_gallery_cache
+        working-directory: crates/gpui_platform_web/examples/hello_web
+        run: |
+          cargo clean --locked --target wasm32-unknown-unknown -p hello_web
+          rm -rf target/wasm-bindgen
       - name: Upload browser diagnostics
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

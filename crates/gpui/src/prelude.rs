@@ -3,7 +3,9 @@
 //! application to avoid having to import each trait individually.
 
 pub use crate::{
-    AppContext as _, BorrowAppContext, Context, Element, InteractiveElement, IntoElement,
-    ParentElement, Refineable, Render, RenderOnce, StatefulInteractiveElement, Styled, StyledImage,
-    TaskExt as _, VisualContext, util::FluentBuilder,
+    AppContext as _, BorrowAppContext, Context, Element, GlobalContext, InteractiveElement,
+    IntoElement, ParentElement, Refineable, Render, RenderOnce, StatefulInteractiveElement, Styled,
+    StyledImage, TaskExt as _, VisualContext, WindowContext, util::FluentBuilder,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::{TestBackgroundExecutorExt as _, TestEntityExt as _};

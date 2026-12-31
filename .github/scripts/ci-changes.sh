@@ -4,14 +4,15 @@
 # Reads NUL-separated changed paths on stdin and prints `job=true|false` lines
 # for run_tests.yml and check_docs.yml. Pass `--all` to request every job.
 #
-# A path that no rule recognizes requests every job, so new files and
-# directories are checked in full until they are classified here.
+# A path that no rule recognizes requests every job except Miri, so new files
+# and directories are checked in full until they are classified here. Miri only
+# runs for changes to gpui_scheduler, or when `--all` is passed.
 set -euo pipefail
 
 native_linux=false     # tests, Clippy, doctests and API docs on Linux
 native_macos=false     # tests and Clippy on macOS
 native_windows=false   # tests and Clippy on Windows
-miri=false      # Miri on the scheduler
+miri=false      # Miri on gpui_scheduler and gpui
 deps=false      # cargo-shear, license checks and dependency review
 scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # window tests and isolated backend checks
@@ -27,7 +28,7 @@ test_workspace=false
 
 all() {
     testing_guide=true
-    miri=true deps=true scripts=true test_workspace=true
+    deps=true scripts=true test_workspace=true
     natives
     platforms
 }
@@ -73,7 +74,7 @@ classify() {
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/*) backend=ios ;;
-        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
+        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh | .github/scripts/random-seed-tests.sh) ;;
 
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
@@ -89,7 +90,13 @@ classify() {
         crates/gpui_platform/tests/native/runner.rs | crates/gpui_platform/tests/desktop/*)
             natives
             linux=true
-            test_crates+=(gpui_platform_macos)
+            test_crates+=(gpui_platform_macos gpui)
+            ;;
+        # gpui also runs these cases against its simulated windows.
+        crates/gpui_platform/tests/native/bounds.rs | crates/gpui_platform/tests/native/transition.rs | crates/gpui_platform/tests/native/window.rs)
+            natives
+            linux=true
+            test_crates+=(gpui)
             ;;
         crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/*) natives; linux=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
@@ -101,7 +108,7 @@ classify() {
         .agents/* | .claude/*) ;;
 
         # Only `style` reads these, and it always runs.
-        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
+        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos | script/check-non-exhaustive) ;;
         clippy.toml) natives; test_workspace=true ;;
 
         # Scripts that CI runs request the jobs that run them. Any other
@@ -144,6 +151,7 @@ classify() {
 
 if [[ "${1:-}" == --all ]]; then
     all
+    miri=true
 else
     while IFS= read -r -d '' path; do
         classify "$path"

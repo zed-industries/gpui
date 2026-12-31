@@ -8,14 +8,18 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
   report it upstream rather than working around it in GPUI. If GPUI needs a
   workaround until the upstream fix ships, link the upstream issue next to it.
+- In GPUI, re-export items from other crates only in `crates/gpui/src/gpui.rs`.
+  Other modules import them privately and re-export only their own submodules,
+  in one block between the `mod` declarations and the private imports.
 - When renaming or removing public API, prefer a deprecated alias for one
   release unless preserving compatibility would change the final API design.
   Follow the [deprecation and migration rules](release_notes/README.md#deprecations).
 - Add a [release note fragment](release_notes/README.md) for breaking changes,
   noteworthy new features, observable behavior changes and bug fixes, or
   changes to platform support or system requirements. Skip minor API additions
-  unless they give applications a noteworthy new capability. Run
-  `./script/release-notes check`.
+  unless they give applications a noteworthy new capability. Also skip fixes for
+  regressions that [no release contains](release_notes/README.md#changes-to-unreleased-work).
+  Run `./script/release-notes check`.
 
 ## Platform backends
 

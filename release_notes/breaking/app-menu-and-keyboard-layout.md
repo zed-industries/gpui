@@ -3,7 +3,9 @@ mappers. [Migrate menu code and custom platforms](#migration).
 
 ## Migrate menu code and custom platforms
 
-Use `Menu`, `MenuItem` and `OsMenu` instead of their deprecated `Owned` aliases.
+Use `Menu` and `MenuItem` instead of their deprecated `Owned` aliases.
+Replace `OwnedOsMenu` with a submenu using `MenuRole::Services`, which exists
+only on macOS.
 Remove `.owned()` calls. `MenuItem::Action` uses `SharedString` for its name;
 convert a `String` with `.into()` when constructing it.
 

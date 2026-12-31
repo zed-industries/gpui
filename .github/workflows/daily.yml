@@ -1,8 +1,9 @@
 name: Daily
 
 # Jobs too slow or too rarely broken for every pull request run once a day on
-# main. These runs also save the registry and gallery caches: caches saved on
-# main are the only ones pull requests and the merge queue can read.
+# main. These runs also save the registry, gallery and Linux package caches:
+# caches saved on main are the only ones pull requests and the merge queue can
+# read.
 on:
   schedule:
     - cron: '0 5 * * *'
@@ -34,6 +35,27 @@ jobs:
       - name: Run hot reload tests
         run: 'cargo test --locked -p gpui --lib --features hot-reload hot_reload::'
 
+  random-seeds:
+    if: github.repository == 'zed-industries/gpui'
+    name: Randomized tests with new seeds (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - uses: ./.github/actions/linux-deps
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+        with:
+          tool: nextest
+      # The run ID is new every day, but stays the same when the job is re-run,
+      # so a re-run repeats the same seeds.
+      - name: Run randomized tests
+        run: bash .github/scripts/random-seed-tests.sh "$((GITHUB_RUN_ID * 1000000))" 20
+
   platform:
     if: github.repository == 'zed-industries/gpui'
     uses: ./.github/workflows/platform.yml
@@ -56,6 +78,25 @@ jobs:
       windows: false
       macos_intel: true
     secrets: *secrets
+
+  # The tests above save the packages that Linux builds need. The window tests
+  # don't run here, so these jobs save the packages with their compositors.
+  linux-packages:
+    if: github.repository == 'zed-industries/gpui'
+    name: Save Linux packages (${{ matrix.compositor }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        compositor: [x11, wayland]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        with:
+          compositor: ${{ matrix.compositor }}
 
   # `cargo fetch` downloads every crate in Cargo.lock, so these jobs save the
   # whole registry. The jobs above would only save the crates they build.

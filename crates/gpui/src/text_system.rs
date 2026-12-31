@@ -11,6 +11,7 @@ pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -172,6 +173,8 @@ impl MissingGlyph {
 /// Accepts missing glyphs detected by a platform text system.
 pub trait MissingGlyphSink: Send + Sync {
     /// Reports grapheme clusters that exhausted font fallback.
+    ///
+    /// Text systems call this without holding their locks, so it may call back into them.
     fn report(&self, missing_glyphs: Vec<MissingGlyph>);
 }
 
@@ -370,7 +373,8 @@ macro_rules! text_measurement_methods {
             self.read_metrics(font_id, |metrics| metrics.ascent(font_size))
         }
 
-        /// Returns the recommended distance below the baseline.
+        /// Returns the recommended distance below the baseline. Negative, like
+        /// [`FontMetrics::descent`].
         pub fn descent(&self, font_id: FontId, font_size: Pixels) -> Pixels {
             self.read_metrics(font_id, |metrics| metrics.descent(font_size))
         }
@@ -452,31 +456,42 @@ impl TextSystem {
         self.platform_text_system.as_ref()
     }
 
-    /// Try the requested families in order before using the system fallback stack.
+    /// Try the requested families in order before using the system fallback stack,
+    /// skipping faces that `is_usable` rejects.
     pub(crate) fn resolve_font_stack(
         &self,
         mut font: Font,
-        mut families: impl Iterator<Item = SharedString>,
+        families: &[SharedString],
+        is_usable: impl Fn(FontId) -> bool,
     ) -> Option<FontId> {
-        let mut ids = self.fonts.upgradable_read();
-        let default_family = font.family.clone();
-        while let Some(family) = families.next() {
-            font.family = family;
-            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+        // Release the lock after each lookup, as `is_usable` may load a font file.
+        let resolve = |font: &Font| {
+            let resolution = self.lookup_font(&mut self.fonts.upgradable_read(), font);
+            match resolution {
+                CachedFont::Direct(id) => Some(id),
+                CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+            }
+        };
+        for (index, family) in families.iter().enumerate() {
+            let mut font = Font {
+                family: family.clone(),
+                ..font.clone()
+            };
+            let Some(mut id) = resolve(&font) else {
                 continue;
             };
-            let fallbacks = families
-                .map(|family| family.to_string())
-                .collect::<Vec<_>>();
+            let fallbacks = &families[index + 1..];
             if !fallbacks.is_empty() {
-                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
-                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
-                    return Some(id);
-                }
+                font.fallbacks = Some(FontFallbacks::from_fonts(
+                    fallbacks.iter().map(|family| family.to_string()).collect(),
+                ));
+                id = resolve(&font).unwrap_or(id);
             }
-            return Some(id);
+            if is_usable(id) {
+                return Some(id);
+            }
         }
-        std::iter::once(default_family)
+        std::iter::once(font.family.clone())
             .chain(
                 self.fallback_font_stack
                     .iter()
@@ -484,10 +499,7 @@ impl TextSystem {
             )
             .find_map(|family| {
                 font.family = family;
-                match self.lookup_font(&mut ids, &font) {
-                    CachedFont::Direct(id) => Some(id),
-                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
-                }
+                resolve(&font).filter(|id| is_usable(*id))
             })
     }
 
@@ -1479,6 +1491,7 @@ pub struct FontMetrics {
     pub ascent: f32,
 
     /// The vertical distance from the baseline of the font to the bottom of the glyph covers.
+    /// Negative, as it lies below the baseline.
     pub descent: f32,
 
     /// The recommended additional space to add between lines of type.
@@ -1545,7 +1558,9 @@ impl FontMetrics {
     /// Returns the recommended baseline offset for the given font size and line height.
     pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
         let ascent = self.ascent(font_size);
-        let descent = self.descent(font_size);
+        // `descent` is negative here, unlike `LineLayout::descent`, which text painting uses to
+        // center the glyphs.
+        let descent = -self.descent(font_size);
         let padding_top = (line_height - ascent - descent) / 2.;
         padding_top + ascent
     }
@@ -1928,5 +1943,34 @@ mod raster_bounds_tests {
 
         text_system.add_fonts(Vec::new()).unwrap();
         assert!(text_system.raster_bounds.read().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod baseline_offset_tests {
+    use super::*;
+    use crate::NoopTextSystem;
+
+    #[test]
+    fn baseline_offset_centers_glyphs_in_line_height() {
+        let platform = Arc::new(NoopTextSystem::new());
+        let text_system = TextSystem::new(platform.clone());
+        let font_id = text_system.resolve_font(&font(".ZedSans"));
+        let font_size = px(10.);
+        let line_height = px(20.);
+
+        // NoopTextSystem: ascent 1025 and descent -275 per 1000 units.
+        let ascent = text_system.ascent(font_id, font_size);
+        let descent = text_system.descent(font_id, font_size);
+        assert_eq!((ascent, descent), (px(10.25), px(-2.75)));
+
+        let baseline = text_system.baseline_offset(font_id, font_size, line_height);
+        assert_eq!(baseline, px(13.75));
+        // The same space above the ascent as below the descent.
+        assert_eq!(baseline - ascent, line_height - baseline + descent);
+
+        // Text is painted on the baseline of its layout.
+        let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
+        assert_eq!(layout.baseline_offset(line_height), baseline);
     }
 }

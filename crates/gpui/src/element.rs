@@ -1040,7 +1040,7 @@ mod global_element_id_tests {
                 cx.update_window(window, |_, window, cx| {
                     window.refresh();
                     let started = std::time::Instant::now();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     started.elapsed()
                 })
                 .unwrap()
@@ -1155,12 +1155,12 @@ mod a11y_rect_tests {
     fn a11y_node_edges_round_to_device_pixels(cx: &mut TestAppContext) {
         // 786 / 2.625 is one of the device pixels whose nearest f32 multiplies back below it.
         let logical = 786.0_f32 / 2.625;
-        let (_, cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
+        let (_, mut cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
         cx.simulate_scale_factor_change(2.625);
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let update = window.last_a11y_tree_update().unwrap();
             let (_, node) = update

@@ -25,7 +25,6 @@ use windows::{
         Security::Credentials::*,
         System::{
             Com::*,
-            Ole::*,
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
@@ -50,7 +49,7 @@ use crate::messages::{
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
-use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
+use crate::util::{OleApartment, get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
@@ -61,6 +60,11 @@ pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
     window_resources: Option<Rc<WindowResources>>,
+    /// Opens windows while the app has chosen to be headless.
+    headless_windows: HeadlessWindows,
+    /// Why the app started headless despite asking for windows. Opening one fails with this
+    /// until the app chooses a mode that works.
+    windowing_unavailable: RefCell<Option<String>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -74,6 +78,8 @@ pub struct WindowsPlatform {
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
     text_scale_listener: RefCell<Option<TextScaleListener>>,
+    /// Declared last, so that the fields above release their COM objects first.
+    _ole: OleApartment,
 }
 
 struct TextScaleListener {
@@ -196,6 +202,16 @@ impl WindowsPlatform {
         Self::create(headless)
     }
 
+    /// Creates a platform for [`VisualTestAppContext`], with graphics already initialized so that
+    /// windows can open without calling [`Platform::run`].
+    #[cfg(feature = "test-support")]
+    pub fn connected_for_visual_test() -> Result<Self> {
+        let platform = Self::new(false)?;
+        check_can_show_windows(&GraphicalEnvironment::detect())?;
+        platform.attach_gpu()?;
+        Ok(platform)
+    }
+
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
     #[cfg(test)]
     pub(crate) fn for_window_tests() -> Result<Self> {
@@ -225,16 +241,9 @@ impl WindowsPlatform {
     fn create(headless: bool) -> Result<Self> {
         let power_subscription = power::Registration::subscribe();
         keep_winrt_factories_loaded()?;
-        unsafe {
-            OleInitialize(None).context("unable to initialize Windows OLE")?;
-        }
-        // A platform that can become windowed needs the real text system from the start: the app
-        // keeps the one it's created with.
-        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
-        } else {
-            Arc::new(gpui::NoopTextSystem::new())
-        };
+        let ole = OleApartment::new().context("unable to initialize Windows OLE")?;
+        let text_system: Arc<dyn PlatformTextSystem> =
+            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?);
 
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -279,23 +288,13 @@ impl WindowsPlatform {
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
 
-        let window_resources = if headless {
-            None
-        } else {
-            Some(WindowResources::new(
-                &inner,
-                foreground_executor.clone(),
-                handle,
-                validation_number,
-                inner.windows.clone(),
-                load_icon().unwrap_or_default(),
-            )?)
-        };
-
-        Ok(Self {
+        // From here on, dropping the platform on an error destroys its window.
+        let mut platform = Self {
             inner,
             handle,
-            window_resources,
+            window_resources: None,
+            headless_windows: HeadlessWindows::new(foreground_executor.clone()),
+            windowing_unavailable: RefCell::new(None),
             initial_windowing: RefCell::new(None),
             foreground_executor,
             text_system,
@@ -306,7 +305,19 @@ impl WindowsPlatform {
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
             text_scale_listener: RefCell::new(None),
-        })
+            _ole: ole,
+        };
+        if !headless {
+            platform.window_resources = Some(WindowResources::new(
+                &platform.inner,
+                platform.foreground_executor.clone(),
+                handle,
+                validation_number,
+                platform.inner.windows.clone(),
+                load_icon().unwrap_or_default(),
+            )?);
+        }
+        Ok(platform)
     }
 
     #[cfg(test)]
@@ -373,6 +384,7 @@ impl WindowsPlatform {
         };
         if let Err(error) = check_can_show_windows(&environment) {
             log::info!("starting headless: {error:#}");
+            *self.windowing_unavailable.borrow_mut() = Some(format!("{error:#}"));
             return;
         }
         self.attach_gpu()
@@ -436,9 +448,9 @@ impl WindowsPlatform {
     }
 }
 
-fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
-    // `Start-Process` accepts a single native command line, so quote each argument according to
-    // the Windows argv parsing rules before passing the complete string through the environment.
+/// Joins arguments into a single native command line, quoting each one according to the Windows argv
+/// parsing rules.
+pub(crate) fn encode_arguments(arguments: &[impl AsRef<OsStr>]) -> OsString {
     let mut encoded = Vec::new();
 
     for (index, argument) in arguments.iter().enumerate() {
@@ -448,7 +460,7 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
         encoded.push(b'"' as u16);
 
         let mut backslash_count = 0;
-        for code_unit in argument.encode_wide() {
+        for code_unit in argument.as_ref().encode_wide() {
             if code_unit == b'\\' as u16 {
                 backslash_count += 1;
             } else {
@@ -559,6 +571,10 @@ impl Platform for WindowsPlatform {
         self.inner.shutdown();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn quit(&self) {
         if self.inner.shutting_down.get() {
             return;
@@ -580,15 +596,19 @@ impl Platform for WindowsPlatform {
         }
         let windowed = self.is_windowed();
         Task::ready(match request {
-            WindowingRequest::Headless if !windowed => Err(anyhow!("already headless")),
+            WindowingRequest::Headless if !windowed => self
+                .windowing_unavailable
+                .take()
+                .map(drop)
+                .context("already headless"),
             WindowingRequest::Headless => {
                 self.detach_gpu();
                 Ok(())
             }
             WindowingRequest::Windowed(_) if windowed => Err(anyhow!("already windowed")),
-            WindowingRequest::Windowed(environment) => {
-                check_can_show_windows(&environment).and_then(|()| self.attach_gpu())
-            }
+            WindowingRequest::Windowed(environment) => check_can_show_windows(&environment)
+                .and_then(|()| self.attach_gpu())
+                .map(|()| drop(self.windowing_unavailable.take())),
         })
     }
 
@@ -636,7 +656,8 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
-                let arguments = encode_restart_arguments(&arguments);
+                // `Start-Process` accepts a single native command line.
+                let arguments = encode_arguments(&arguments);
                 command
                     .arg("-command")
                     .arg(script)
@@ -688,6 +709,10 @@ impl Platform for WindowsPlatform {
     }
 
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        // Headless windows have no native order.
+        if !self.is_windowed() {
+            return None;
+        }
         Some(
             self.inner
                 .windows
@@ -730,17 +755,19 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
-        let graphics = self
-            .inner
-            .state
-            .graphics
-            .borrow()
-            .clone()
-            .context("cannot open windows while headless")?;
+        let graphics = self.inner.state.graphics.borrow().clone();
+        let Some(graphics) = graphics else {
+            if let Some(reason) = &*self.windowing_unavailable.borrow() {
+                return Err(anyhow!("cannot open windows: {reason}"));
+            }
+            return Ok(self
+                .headless_windows
+                .open(options, self.window_appearance()));
+        };
         let resources = self
             .window_resources
             .as_ref()
-            .context("cannot open windows while headless")?;
+            .context("windowed platform has no window resources")?;
         resources.open(handle, options, graphics)
     }
 
@@ -991,12 +1018,16 @@ impl Platform for WindowsPlatform {
         should_auto_hide_scrollbars().log_err().unwrap_or(false)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(self.handle, item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        match kind {
+            ClipboardKind::Standard => write_to_clipboard(self.handle, item),
+        }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.inner.read_from_clipboard()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => self.inner.read_from_clipboard(),
+        }
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1237,6 +1268,9 @@ impl WindowsPlatformInner {
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(),
+            // `taskkill` sends this here when the process has no open window. The default handler
+            // would destroy this window, and wakes for foreground tasks could no longer be posted.
+            WM_CLOSE => Some(0),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -1312,6 +1346,8 @@ impl WindowsPlatformInner {
     }
 
     fn dispatch_next_message(&self) -> bool {
+        self.foreground
+            .recover_lost_wake(Duration::from_millis(10), || self.pump_paint_and_input());
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -1553,6 +1589,10 @@ impl Drop for WindowsPlatform {
         self.inner.state.effective_power.borrow_mut().take();
         self.text_scale_listener.get_mut().take();
         self.inner.replace_vsync(None);
+        // The session owns every unfinished foreground future, and one that holds
+        // the platform would keep it and the session alive. Drop them while COM is
+        // still initialized and the platform window can still receive messages.
+        self.inner.foreground.close();
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.
@@ -1564,7 +1604,6 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
-            OleUninitialize();
         }
     }
 }
@@ -1854,7 +1893,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{credential_target_name, encode_restart_arguments, username_and_password};
+    use super::{credential_target_name, encode_arguments, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -1870,6 +1909,48 @@ mod tests {
         let _graphics = platform.inner.state.graphics.borrow_mut();
         assert!(platform.debug_state()["graphics_available"].is_null());
         Ok(())
+    }
+
+    /// Starting in another session fails like starting over SSH, without needing either.
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn windows_open_headless_only_when_the_app_chose_it() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use gpui::{
+            AppContext as _, Application, Empty, GraphicalEnvironment, Platform, WindowOptions,
+            WindowingRequest,
+        };
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+
+        let platform = Rc::new(super::WindowsPlatform::new(false)?);
+        platform.set_initial_windowing(WindowingRequest::Windowed(GraphicalEnvironment {
+            session_id: Some(u32::MAX),
+        }));
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                cx.spawn(async move |cx| {
+                    let options = WindowOptions::default;
+                    let fallback = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
+                    let accept = cx
+                        .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                        .await;
+                    let chosen = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
+                    *outcome.borrow_mut() = Some((fallback.map(drop), accept, chosen.map(drop)));
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let (fallback, accept, chosen) = outcome.take().context("launch task did not run")?;
+        let error = fallback.expect_err("the app asked for windows that can be seen");
+        assert!(format!("{error:#}").contains("can only be shown in this process's session"));
+        accept.context("choosing headless mode after the fallback")?;
+        chosen.context("opening a window in the chosen headless mode")
     }
 
     #[test]
@@ -1942,6 +2023,95 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_task_runs_after_its_wake_could_not_be_posted() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage, WM_NULL},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        // Windows caps a thread's queue at 10,000 posted messages by default.
+        let filled = (0..1_000_000).any(|_| {
+            // SAFETY: The message targets this thread's live platform window and carries no payload.
+            unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }.is_err()
+        });
+        anyhow::ensure!(filled, "the message queue never filled up");
+
+        let completed = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let completed = completed.clone();
+                async move { completed.set(true) }
+            })
+            .detach();
+
+        // SAFETY: Ends this thread's message loop below once its queue is empty.
+        unsafe { PostQuitMessage(0) };
+        while platform.inner.dispatch_next_message() {}
+        assert!(completed.get());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_drops_pending_foreground_tasks_that_hold_it() -> anyhow::Result<()> {
+        use std::rc::Rc;
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let held = Rc::new(());
+        platform
+            .foreground_executor
+            .spawn({
+                let held = held.clone();
+                let inner = platform.inner.clone();
+                async move {
+                    let _held = (held, inner);
+                    std::future::pending::<()>().await;
+                }
+            })
+            .detach();
+        drop(platform);
+        assert_eq!(Rc::strong_count(&held), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_platform_releases_what_it_holds_before_uninitializing_ole() -> anyhow::Result<()>
+    {
+        use std::{cell::Cell, mem::DropGuard, rc::Rc};
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+
+        fn in_single_threaded_apartment() -> bool {
+            let mut apartment = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: Both pointers are valid for the call.
+            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }.is_ok()
+                && matches!(apartment, APTTYPE_STA | APTTYPE_MAINSTA)
+        }
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let ole_initialized_at_release = Rc::new(Cell::new(None));
+        // Stands in for a COM object, such as the drop target helper.
+        let held = DropGuard::new(ole_initialized_at_release.clone(), |initialized| {
+            initialized.set(Some(in_single_threaded_apartment()));
+        });
+        gpui::Platform::on_open_urls(
+            &platform,
+            Box::new(move |_| {
+                let _held = &held;
+            }),
+        );
+        assert!(in_single_threaded_apartment());
+        drop(platform);
+        assert_eq!(ole_initialized_at_release.get(), Some(true));
+        assert!(!in_single_threaded_apartment());
         Ok(())
     }
 
@@ -2360,17 +2530,50 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_restart_arguments() {
-        assert_eq!(encode_restart_arguments(&[]), OsStr::new(""));
+    fn test_close_request_keeps_platform_window() {
+        use super::WindowsPlatform;
+        use gpui::Platform as _;
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CLOSE,
+        };
+
+        let platform = WindowsPlatform::new(true).unwrap();
+        // SAFETY: The platform window belongs to this thread, and WM_CLOSE carries no data.
+        unsafe { SendMessageW(platform.handle, WM_CLOSE, None, None) };
+        // SAFETY: IsWindow accepts any handle, including one of a destroyed window.
+        assert!(unsafe { IsWindow(Some(platform.handle)) }.as_bool());
+
+        let ran = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor()
+            .spawn({
+                let ran = ran.clone();
+                async move { ran.set(true) }
+            })
+            .detach();
+        let mut message = MSG::default();
+        // SAFETY: Dispatch only messages removed from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn test_encode_arguments() {
+        assert_eq!(encode_arguments(&[] as &[OsString]), OsStr::new(""));
         assert_eq!(
-            encode_restart_arguments(&[
+            encode_arguments(&[
                 OsString::from("--user-data-dir"),
                 OsString::from(r"C:\App Data"),
             ]),
             OsStr::new(r#""--user-data-dir" "C:\App Data""#)
         );
         assert_eq!(
-            encode_restart_arguments(&[OsString::from(r"C:\")]),
+            encode_arguments(&[OsString::from(r"C:\")]),
             OsStr::new(r#""C:\\""#)
         );
     }

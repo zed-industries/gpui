@@ -1,3 +1,26 @@
+pub(crate) mod a11y;
+mod dispatch;
+mod focus;
+mod frame_records;
+mod hover;
+mod image_atlas;
+mod native_view;
+mod pointer;
+mod prompts;
+mod replay;
+mod style;
+mod tab_stop;
+
+pub use a11y::A11ySubtreeBuilder;
+pub(crate) use focus::FocusGeneration;
+pub use focus::{FocusOutEvent, Focusable};
+pub(crate) use hover::LaidOutHover;
+pub use native_view::NativeView;
+pub use prompts::*;
+pub use replay::ViewCopy;
+#[cfg(debug_assertions)]
+pub use style::DebugBelow;
+
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -77,30 +100,15 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) mod a11y;
-mod dispatch;
-mod focus;
-mod frame_records;
-mod image_atlas;
-mod native_view;
-mod prompts;
-mod replay;
-mod style;
-mod tab_stop;
-
-pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
-pub(crate) use focus::FocusGeneration;
-pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
     FrameRecordsCheckpoint, FreedRecords,
 };
+use hover::HoverRound;
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
-pub use native_view::NativeView;
 use native_view::NativeViewState;
-#[cfg(debug_assertions)]
-pub use style::DebugBelow;
+use pointer::Pointer;
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
@@ -110,7 +118,6 @@ use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
-pub use prompts::*;
 
 /// Default window size used when no explicit size is provided.
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
@@ -387,25 +394,17 @@ pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R
 }
 
 /// Scope guard that sets CURRENT_ELEMENT_ARENA for the duration of a draw
-/// operation and tracks the arena's scope depth, so that a nested draw's
-/// `ArenaClearNeeded::clear` is deferred rather than freeing memory the outer
-/// draw still references (see `Arena::clear`).
+/// operation, tracks the arena's scope depth, and clears the arena when the
+/// outermost scope drops (on both normal exit and panic unwind).
 ///
-/// Call [`ElementArenaScope::exit`] with the same arena that was entered to
-/// obtain the [`ArenaClearNeeded`] token the draw now owes; requiring `exit`
-/// makes it impossible to request a clear before the scope has ended. The
-/// scope's teardown — restoring the thread-local and balancing `begin_scope`
-/// with `end_scope` — happens in `Drop`, so the arena's scope depth stays
-/// balanced on every path, including when a panic unwinds a draw before `exit`
-/// is reached. (If teardown lived only in `exit`, such a panic would leave the
-/// scope depth permanently elevated and defer every future clear, leaking
-/// memory unboundedly.)
+/// Clearing in `Drop` ensures no `ArenaBox` allocated in `cx.element_arena`
+/// remains valid once `scope_depth` returns to `0`, preventing escaped
+/// elements from being dereferenced after a draw completes or unwinds.
 pub(crate) struct ElementArenaScope {
-    /// The entered arena: compared against the argument in `exit`, and
-    /// dereferenced in `Drop` to end its scope (see the SAFETY note there).
+    /// The entered arena: dereferenced in `Drop` to end its scope and clear it
+    /// once no enclosing scope remains (see the SAFETY note there).
     entered: *const RefCell<Arena>,
     previous: Option<*const RefCell<Arena>>,
-    exited: bool,
 }
 
 impl ElementArenaScope {
@@ -420,88 +419,21 @@ impl ElementArenaScope {
         Self {
             entered: arena as *const RefCell<Arena>,
             previous,
-            exited: false,
         }
-    }
-
-    /// End the scope: restores the previously-current arena and ends the
-    /// arena's clear-deferral scope. Returns the token for the arena clear the
-    /// draw now owes; producing it here makes it impossible to request a clear
-    /// before the scope has ended (which would be silently deferred forever).
-    ///
-    /// Panics if passed a different arena than was entered: ending the scope
-    /// of the wrong arena would unbalance two arenas' scope depths, allowing
-    /// one of them to clear while a draw still references its memory.
-    pub(crate) fn exit(mut self, arena: &RefCell<Arena>) -> ArenaClearNeeded {
-        assert!(
-            std::ptr::eq(self.entered, arena),
-            "ElementArenaScope::exit called with a different arena than was entered"
-        );
-        self.exited = true;
-        // Teardown (restoring the thread-local and ending the arena's
-        // clear-deferral scope) runs in `Drop`, which fires both here — `self`
-        // is dropped as `exit` returns, before the token reaches the caller —
-        // and when a panic unwinds the draw before `exit` is reached.
-        ArenaClearNeeded::new(arena)
     }
 }
 
 impl Drop for ElementArenaScope {
     fn drop(&mut self) {
-        // Teardown lives here (rather than in `exit`) so it runs exactly once on
-        // every path: `exit` consumes and drops the guard on the normal path,
-        // and unwinding drops it on the panic path. Balancing `begin_scope` here
-        // keeps the arena's scope depth correct even when a draw panics; if this
-        // only happened in `exit`, a panic between `enter` and `exit` would leave
-        // the depth elevated and defer every future clear.
         CURRENT_ELEMENT_ARENA.with(|current| {
             current.set(self.previous);
         });
         // SAFETY: `entered` came from a `&RefCell<Arena>` in `enter`, and the
         // arena (owned by the `App` being drawn) outlives this guard on both the
         // normal and unwinding paths, since the guard is a local of the draw.
-        unsafe { &*self.entered }.borrow_mut().end_scope();
-        if !self.exited && !std::thread::panicking() {
-            debug_assert!(false, "ElementArenaScope dropped without calling exit()");
-            log::error!(
-                "ElementArenaScope dropped without calling exit(); \
-                 the arena clear for this draw was never requested"
-            );
-        }
-    }
-}
-
-/// Returned when the element arena has been used and so must be cleared before the next draw.
-#[must_use]
-pub struct ArenaClearNeeded {
-    /// Identity of the arena that was drawn into. Only ever compared against
-    /// another pointer in `clear`; never dereferenced.
-    arena: *const RefCell<Arena>,
-}
-
-impl ArenaClearNeeded {
-    /// Create a new ArenaClearNeeded token for the App whose arena was drawn
-    /// into. Private: the only way to obtain one is [`ElementArenaScope::exit`].
-    fn new(arena: &RefCell<Arena>) -> Self {
-        Self {
-            arena: arena as *const RefCell<Arena>,
-        }
-    }
-
-    /// Clear the element arena of the App the draw ran against. If an enclosing
-    /// draw is still in progress (this draw was nested inside it), the clear is
-    /// deferred to the enclosing draw's own `ArenaClearNeeded` so that its live
-    /// allocations aren't freed.
-    ///
-    /// Panics if passed a different App than the draw ran against, since
-    /// clearing another App's arena could free memory its draws still
-    /// reference.
-    pub fn clear(self, cx: &mut App) {
-        assert!(
-            std::ptr::eq(self.arena, &*cx.element_arena),
-            "ArenaClearNeeded::clear called with a different App than the draw ran against"
-        );
-        RefCell::borrow_mut(&cx.element_arena).clear();
+        let mut arena = unsafe { &*self.entered }.borrow_mut();
+        arena.end_scope();
+        arena.clear();
     }
 }
 
@@ -838,6 +770,7 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
+    deferred_in: FrameRecordId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
@@ -875,7 +808,7 @@ pub(crate) struct Frame {
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
     painted_images: Vec<ImageTileKey>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
@@ -1036,7 +969,7 @@ impl Frame {
             active_deferred_draws: Vec::new(),
             painted_images: Vec::new(),
 
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: FxHashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1167,6 +1100,19 @@ pub(crate) struct PreparedGlyphRun {
     subpixel_rendering: bool,
     color: Hsla,
     dilation: u8,
+}
+
+/// The radius of a shadow's corner whose edges are `spread` outside the element's, as in
+/// [CSS](https://drafts.csswg.org/css-backgrounds/#shadow-shape).
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    // A radius smaller than the spread grows by less, so that sharp corners stay sharp.
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    // A negative radius would break the SDF in the shader.
+    (radius + spread * growth).max(Pixels::ZERO)
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
@@ -1313,8 +1259,9 @@ pub struct Window {
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
-    mouse_position: Point<Pixels>,
+    pointer: Pointer,
     mouse_hit_test: HitTest,
+    hover_round: HoverRound,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1447,21 +1394,18 @@ fn minimum_frame_interval(
     .max()
 }
 
-impl Default for InputRateTracker {
-    fn default() -> Self {
+impl InputRateTracker {
+    fn new(now: Instant) -> Self {
         Self {
             timestamps: Vec::new(),
             window: Duration::from_millis(100),
             inputs_per_second: 60,
-            sustain_until: Instant::now(),
+            sustain_until: now,
             sustain_duration: Duration::from_secs(1),
         }
     }
-}
 
-impl InputRateTracker {
-    fn record_input(&mut self) {
-        let now = Instant::now();
+    fn record_input(&mut self, now: Instant) {
         self.timestamps.push(now);
         self.prune_old_timestamps(now);
 
@@ -1471,8 +1415,8 @@ impl InputRateTracker {
         }
     }
 
-    fn is_high_rate(&self) -> bool {
-        Instant::now() < self.sustain_until
+    fn is_high_rate(&self, now: Instant) -> bool {
+        now < self.sustain_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -1780,7 +1724,6 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
         let content_size = platform_window.content_size();
@@ -1795,10 +1738,20 @@ impl Window {
         #[cfg(feature = "profiler")]
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+        let mouse_position = platform_window.mouse_position();
+        let pointer = if hovered.get() {
+            Pointer::Inside(mouse_position)
+        } else {
+            Pointer::Outside {
+                last_position: mouse_position,
+            }
+        };
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::new(
+            cx.background_executor().now(),
+        )));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         platform_window
@@ -1941,7 +1894,8 @@ impl Window {
                 // Native destruction can re-enter while the app is borrowed.
                 // Schedule both operations without borrowing the app here.
                 cx.spawn(async move |cx| {
-                    cx.update(|cx| {
+                    // The app can be released before this runs.
+                    cx.try_update(|cx| {
                         // App-driven closure may already have removed the window.
                         if cx.windows.contains_key(window_id) {
                             handle
@@ -1951,7 +1905,8 @@ impl Window {
                         }
                         #[cfg(target_os = "macos")]
                         SystemWindowTabController::remove_tab(cx, window_id);
-                    });
+                    })
+                    .ok();
                 })
                 .detach();
             }
@@ -2021,7 +1976,8 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let now = cx.background_executor().now();
+                let high_rate_input = input_rate_tracker.borrow().is_high_rate(now);
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2037,8 +1993,10 @@ impl Window {
                 // it reaches the screen as soon as the platform can present it.
                 let should_throttle =
                     !request_frame_options.require_presentation && !needs_present.get();
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let inactive_without_high_rate_input = should_throttle
+                    && !request_frame_options.bypass_inactive_throttling
+                    && !active.get()
+                    && !high_rate_input;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -2055,7 +2013,6 @@ impl Window {
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
-                let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
                 // wake a demand-driven frame source.
                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
@@ -2143,10 +2100,10 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
-                                let arena_clear_needed = window.draw(cx);
+                                let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
+                                window.draw_inner(cx);
                                 window.advance_scene_animations(cx);
                                 draw_outcome = Some(window.present());
-                                arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
                                 format!(
@@ -2349,6 +2306,13 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
+                        // A mouse move doesn't always follow when the pointer
+                        // enters. Leaving is handled by `MouseExited`.
+                        if active {
+                            window
+                                .pointer
+                                .move_to(window.platform_window.mouse_position());
+                        }
                         window.refresh();
                     })
                     .with_context(|| {
@@ -2372,14 +2336,19 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
-        #[cfg(any(target_os = "windows", test, feature = "test-support"))]
-        {
+        platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
-            let hit_test = Box::new(move || {
+            Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(hitbox_id) {
+                        let frame = &window.rendered_frame;
+                        if frame.window_control_hitboxes.is_empty() {
+                            return None;
+                        }
+                        // WM_NCHITTEST can precede the corresponding mouse move.
+                        let hit_test = frame.hit_test(position);
+                        for (area, hitbox_id) in &frame.window_control_hitboxes {
+                            if hit_test.ids.contains(hitbox_id) {
                                 return Some(*area);
                             }
                         }
@@ -2393,16 +2362,8 @@ impl Window {
                     })
                     .log_err()
                     .unwrap_or(None)
-            });
-            cfg_select! {
-                target_os = "windows" => platform_window.on_hit_test_window_control(hit_test),
-                _ => {
-                    if let Some(window) = platform_window.as_test() {
-                        window.set_window_control_hit_test(hit_test);
-                    }
-                }
-            }
-        }
+            })
+        });
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
             Box::new(move |position| {
@@ -2492,8 +2453,9 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
-            mouse_position,
+            pointer,
             mouse_hit_test: HitTest::default(),
+            hover_round: HoverRound::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -2658,7 +2620,7 @@ impl Window {
             "is_fullscreen": platform_window.is_fullscreen(),
             "is_maximized": platform_window.is_maximized(),
             "mouse_position": {
-                "cached": self.mouse_position,
+                "cached": self.pointer.last_position(),
                 "platform": platform_window.mouse_position(),
             },
             "modifiers": {
@@ -3014,8 +2976,10 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        match self.rendered_entity_stack.last().copied() {
+            Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
+            None => self.on_next_frame(|window, _| window.refresh()),
+        }
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3025,16 +2989,26 @@ impl Window {
 
     /// Runs all callbacks scheduled via [`Self::on_next_frame`], returning how many ran.
     ///
-    /// Tests have no platform frame loop, so this simulates the delivery of the
-    /// next frame.
+    /// This only runs callbacks. Use [`crate::TestAppContext::run_frame`]
+    /// to deliver a scheduled platform frame including drawing and presentation.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+    pub fn run_next_frame_callbacks(&mut self, cx: &mut App) -> usize {
         let callbacks = self.next_frame_callbacks.take();
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
         }
         count
+    }
+
+    /// Runs queued callbacks without delivering a platform frame.
+    #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use run_next_frame_callbacks for callbacks only, or TestAppContext::run_frame between updates for scheduled frames"
+    )]
+    pub fn simulate_next_frame(&mut self, cx: &mut App) -> usize {
+        self.run_next_frame_callbacks(cx)
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -3089,7 +3063,8 @@ impl Window {
         }
         self.viewport_size = self.platform_window.content_size();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.pointer
+            .sync_position(self.platform_window.mouse_position());
 
         self.refresh();
 
@@ -3200,6 +3175,13 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// Redraws pending changes before capturing the scene of an offscreen window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
+        self.draw_if_dirty(cx);
+        self.render_to_image()
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]
@@ -3249,7 +3231,7 @@ impl Window {
     /// `display_id` (macOS, Windows, and `TestWindow`), ignored when an
     /// explicit `Some(display_id)` is not currently connected. Ignored while
     /// the window is fullscreen (and while maximized or minimized on Windows,
-    /// or maximized on X11). Platforms that cannot position top-level windows
+    /// or maximized on X11 and `TestWindow`). Platforms that cannot position top-level windows
     /// (such as Wayland, web, and iOS) delegate to [`Self::resize`] when not
     /// fullscreen, which may itself be a no-op (for example on iOS).
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
@@ -3340,18 +3322,9 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On platforms without window hover tracking, this follows window activation.
+    /// On iOS, which doesn't track the pointer, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
-        if cfg!(any(
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "freebsd"
-        )) {
-            self.hovered.get()
-        } else {
-            self.is_window_active()
-        }
+        self.hovered.get()
     }
 
     /// Toggle zoom on the window.
@@ -3801,7 +3774,9 @@ impl Window {
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
-        self.is_action_available_on_node(action, node_id, cx)
+        self.rendered_frame
+            .dispatch_tree
+            .is_action_available(action, node_id, cx)
     }
 
     /// Determine whether the given action is available along the dispatch path to the given
@@ -3813,27 +3788,23 @@ impl Window {
         focus_handle: &FocusHandle,
         cx: &App,
     ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
+        let dispatch_tree = &self.rendered_frame.dispatch_tree;
+        dispatch_tree
             .focusable_node_id(focus_handle.id)
-            .is_some_and(|node_id| self.is_action_available_on_node(action, Some(node_id), cx))
-    }
-
-    fn is_action_available_on_node(
-        &self,
-        action: &dyn Action,
-        node_id: Option<DispatchNodeId>,
-        cx: &App,
-    ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
-            .is_action_available(action, node_id)
-            || cx.has_global_action_listener(action)
+            .is_some_and(|node_id| dispatch_tree.is_action_available(action, Some(node_id), cx))
     }
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
+        self.pointer.last_position()
+    }
+
+    /// The hitboxes under the pointer in the rendered frame.
+    fn pointer_hit_test(&self) -> HitTest {
+        self.pointer
+            .position()
+            .map(|position| self.rendered_frame.hit_test(position))
+            .unwrap_or_default()
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -3894,17 +3865,18 @@ impl Window {
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
-    pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+    pub fn draw(&mut self, cx: &mut App) {
+        let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        self.draw_inner(cx);
+    }
+
+    fn draw_inner(&mut self, cx: &mut App) {
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
         let frame_dirty = self.invalidator.take_frame_dirty();
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_draw();
-
-        // Set up the per-App arena for element allocation during this draw.
-        // This ensures that multiple test Apps have isolated arenas.
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -3938,34 +3910,36 @@ impl Window {
             self.rendered_frame.inspector_hitboxes.clear();
         }
 
-        let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        let full_refresh = self.refreshing;
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
-        if !cx.mode.skip_drawing() {
-            self.layout_engine
-                .as_mut()
-                .unwrap()
-                .clear_if_scale_factor_changed(self.scale_factor);
-            if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
-                let scale_factor = self.scale_factor;
-                self.sprite_atlas.remove_where(&mut |key| match key {
-                    AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
-                    AtlasKey::Svg(_) => true,
-                    AtlasKey::Image(_) => false,
-                });
-                self.sprite_atlas.take_glyphs_invalidated();
-                self.glyph_cache.clear();
-                self.last_atlas_scale_factor = scale_factor;
-            } else if self.sprite_atlas.take_glyphs_invalidated() {
-                self.glyph_cache.clear();
-            }
-            self.draw_roots(cx);
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .clear_if_scale_factor_changed(self.scale_factor);
+        if self.scale_factor != self.last_atlas_scale_factor && full_refresh {
+            let scale_factor = self.scale_factor;
+            self.sprite_atlas.remove_where(&mut |key| match key {
+                AtlasKey::Glyph(params) => params.scale_factor != scale_factor,
+                AtlasKey::Svg(_) => true,
+                AtlasKey::Image(_) => false,
+            });
+            self.sprite_atlas.take_glyphs_invalidated();
+            self.glyph_cache.clear();
+            self.last_atlas_scale_factor = scale_factor;
+        } else if self.sprite_atlas.take_glyphs_invalidated() {
+            self.glyph_cache.clear();
         }
+        self.draw_roots(cx);
 
         self.sweep_freed_records(prev_root);
+
+        // Must run before native views are reconciled below. Paint can't predict that change, so
+        // redrawing for it would repeat every frame.
+        let stale_hover_views = self.take_stale_hover_views(cx);
 
         self.dirty_views.clear();
         self.rendered_frame.window_active = self.active.get();
@@ -4000,29 +3974,24 @@ impl Window {
         }
         self.text_system().finish_frame();
 
-        if !cx.mode.skip_drawing() {
-            #[cfg(feature = "profiler")]
-            {
-                let viewport_size = self.viewport_size;
-                let scale_factor = self.scale_factor();
-                self.debug_frame_overlay.paint(
-                    &mut self.rendered_frame.scene,
-                    viewport_size,
-                    scale_factor,
-                );
-            }
-            self.rendered_frame.scene.finish();
-        } else {
-            self.rendered_frame.scene.clear();
-            self.rendered_frame.tab_stops.clear();
+        #[cfg(feature = "profiler")]
+        {
+            let viewport_size = self.viewport_size;
+            let scale_factor = self.scale_factor();
+            self.debug_frame_overlay.paint(
+                &mut self.rendered_frame.scene,
+                viewport_size,
+                scale_factor,
+            );
         }
+        self.rendered_frame.scene.finish();
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
@@ -4041,7 +4010,7 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = self.pointer_hit_test();
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4066,6 +4035,9 @@ impl Window {
         if self.focus != focus_before_listeners {
             self.refresh();
         }
+        for view in stale_hover_views {
+            cx.notify(view);
+        }
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]
@@ -4077,10 +4049,6 @@ impl Window {
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
         }
-
-        // Exit the scope to obtain the arena-clear token this draw owes; the
-        // scope's teardown itself happens in `ElementArenaScope::drop`.
-        arena_scope.exit(&cx.element_arena)
     }
 
     fn sweep_freed_records(&mut self, prev_root: FrameRecordId) {
@@ -4281,7 +4249,7 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test();
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -4371,7 +4339,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        window_bounds.right() - tooltip_bounds.size.width,
                     );
                 }
             }
@@ -4383,7 +4351,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        window_bounds.bottom() - tooltip_bounds.size.height,
                     );
                 }
             }
@@ -4437,7 +4405,14 @@ impl Window {
                 let draw_id = self.rendered_frame.active_deferred_draws[index];
                 let element = self.rendered_frame.deferred_draws[draw_id].element.take();
                 if let Some(mut element) = element {
-                    let (parent_node, current_view, rem_size, absolute_offset, content_mask) = {
+                    let (
+                        parent_node,
+                        deferred_in,
+                        current_view,
+                        rem_size,
+                        absolute_offset,
+                        content_mask,
+                    ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
                             .clone_from(&deferred_draw.element_id_stack);
@@ -4445,6 +4420,7 @@ impl Window {
                             .clone_from(&deferred_draw.text_style_stack);
                         (
                             deferred_draw.parent_node,
+                            deferred_draw.deferred_in,
                             deferred_draw.current_view,
                             deferred_draw.rem_size,
                             deferred_draw.absolute_offset,
@@ -4455,7 +4431,10 @@ impl Window {
                         .dispatch_tree
                         .set_active_node(parent_node);
                     let layout_start = self.text_system.layout_index();
-                    let record_id = self.rendered_frame.records.begin_standalone_prepaint();
+                    let record_id = self
+                        .rendered_frame
+                        .records
+                        .begin_standalone_prepaint(deferred_in);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4630,28 +4609,24 @@ impl Window {
 
     pub(super) fn outer_groups_match(&self, id: FrameRecordId) -> bool {
         let cur_depth = self.rendered_frame.records.depth() as u32;
-        self.rendered_frame.records.outer_groups_match(
-            id,
-            cur_depth,
-            &|hitbox_id| hitbox_id.is_hovered(self),
-            &|name| {
+        self.rendered_frame
+            .records
+            .outer_groups_match(id, cur_depth, &|name| {
                 self.prepaint_group_hover
                     .iter()
                     .rev()
                     .find(|(group, _, _)| group == name)
                     .map(|(_, depth, contains_mouse)| (*depth, *contains_mouse))
-            },
-        )
+            })
     }
 
     pub(super) fn rebind_reused_outer_groups(&mut self, id: FrameRecordId, cx: &App) {
         let cur_depth = self.rendered_frame.records.depth() as u32;
-        let mut hover_changed = false;
         let mut min_outer_depth: Option<u32> = None;
         self.rendered_frame.records.rebind_outer_groups(
             id,
             cur_depth,
-            &mut |name, cell, was_hovered, push_depth| {
+            &mut |name, cell, push_depth| {
                 if push_depth < cur_depth {
                     min_outer_depth =
                         Some(min_outer_depth.map_or(push_depth, |min| min.min(push_depth)));
@@ -4661,9 +4636,6 @@ impl Window {
                         crate::elements::GroupHitboxes::current_hitbox(name, cx)
                 {
                     cell.set(hitbox_id);
-                    if hitbox_id.is_hovered(self) != was_hovered {
-                        hover_changed = true;
-                    }
                 }
             },
         );
@@ -4671,9 +4643,6 @@ impl Window {
             self.rendered_frame
                 .records
                 .mark_ancestors_have_outer_groups(depth as usize);
-        }
-        if hover_changed {
-            self.request_animation_frame();
         }
     }
 
@@ -5129,6 +5098,7 @@ impl Window {
         let draw_id = self.rendered_frame.deferred_draws.insert(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
+            deferred_in: self.rendered_frame.records.current_id(),
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
@@ -5197,7 +5167,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
+                    .scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
             });
@@ -5225,15 +5197,8 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -5366,6 +5331,34 @@ impl Window {
 
         if inner_bounds.is_empty() {
             self.rendered_frame.insert_primitive(strip_quad);
+            return;
+        }
+
+        // Splitting adds up to four primitives. It avoids shading the interior
+        // as a shaped quad, or the entire quad when the strips are plain too.
+        // Estimate that saving in square device pixels.
+        const MIN_SPLIT_AREA: f32 = 1024.;
+        let saved = if plain_border {
+            outer_bounds.size
+        } else {
+            inner_bounds.size
+        };
+        // A transparent gradient can still contribute alpha through dithering.
+        // Leave its interior unpainted just as the split path does.
+        let can_shade_interior = has_background || quad.background.as_solid().is_some();
+
+        // The shader selects the border width by half. A border may reach
+        // the center but must not cross it. Include all four edges here
+        // because Bounds::contains excludes the right and bottom edges.
+        let center = outer_bounds.center();
+        if saved.width.0 * saved.height.0 < MIN_SPLIT_AREA
+            && can_shade_interior
+            && inner_bounds.left() <= center.x
+            && center.x <= inner_bounds.right()
+            && inner_bounds.top() <= center.y
+            && center.y <= inner_bounds.bottom()
+        {
+            self.rendered_frame.insert_primitive(quad);
             return;
         }
 
@@ -5558,11 +5551,12 @@ impl Window {
             round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
+        // Variants only shift a glyph right and down, so round negative origins down too.
+        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.floor()));
         let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            ((quantized_origin.x - integer_origin.x.0) * SUBPIXEL_VARIANTS_X as f32) as u8,
+            ((quantized_origin.y - integer_origin.y.0) * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let params = RenderGlyphParams {
             font_id: state.font_id,
             glyph_id,
@@ -6424,7 +6418,8 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        if self.is_window_hovered() {
+        // The web cursor is set on the page body, so a focused page also changes it off the canvas.
+        if self.is_window_hovered() || (cfg!(target_family = "wasm") && self.is_window_active()) {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
@@ -6464,7 +6459,7 @@ impl Window {
     /// Return a key binding string for an action, to display in the UI. Uses the highest precedence
     /// binding for the action (last binding added to the keymap).
     pub fn keystroke_text_for(&self, action: &dyn Action, cx: &App) -> String {
-        self.highest_precedence_binding_for_action(action)
+        self.highest_precedence_binding_for_action(action, cx)
             .map(|binding| {
                 binding
                     .keystrokes()
@@ -6516,6 +6511,7 @@ impl Window {
             }
         };
         if self.last_input_modality != old_modality {
+            self.update_hover_styles(cx);
             self.refresh();
         }
 
@@ -6523,25 +6519,27 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let mut pointer_left = false;
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
-                self.mouse_position = mouse_move.position;
+                self.pointer.move_to(mouse_move.position);
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
-                self.mouse_position = mouse_down.position;
+                self.pointer.move_to(mouse_down.position);
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                self.mouse_position = mouse_up.position;
+                self.pointer.move_to(mouse_up.position);
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MouseExited(mouse_exited) => {
+                pointer_left = true;
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
@@ -6554,12 +6552,12 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                self.pointer.move_to(scroll_wheel.position);
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
+                self.pointer.move_to(pinch.position);
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
@@ -6567,7 +6565,7 @@ impl Window {
             // to internal drag and drop events.
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
@@ -6576,7 +6574,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Pending { position } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -6585,7 +6583,7 @@ impl Window {
                 }
                 FileDropEvent::Submit { position } => {
                     cx.activate(true);
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     PlatformInput::MouseUp(MouseUpEvent {
                         button: MouseButton::Left,
                         position,
@@ -6594,6 +6592,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Exited => {
+                    pointer_left = true;
                     cx.exit_platform_file_drag(self.handle.window_id());
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
@@ -6605,22 +6604,23 @@ impl Window {
                 }
             },
             PlatformInput::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
-                    long_press.start_position
-                } else {
-                    long_press.position
-                };
+                self.pointer
+                    .move_to(if long_press.phase == crate::TouchPhase::Started {
+                        long_press.start_position
+                    } else {
+                        long_press.position
+                    });
                 if long_press.phase == crate::TouchPhase::Started {
                     self.long_press_capture = None;
                 }
                 PlatformInput::LongPress(long_press)
             }
             PlatformInput::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.pointer.move_to(touch_drag.start_position);
                 PlatformInput::TouchDrag(touch_drag)
             }
             PlatformInput::BackGesture(back) => {
-                self.mouse_position = back.start_position;
+                self.pointer.move_to(back.start_position);
                 PlatformInput::BackGesture(back)
             }
             PlatformInput::MousePressure(_)
@@ -6654,6 +6654,12 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        // Exit listeners only run on hovered elements, so clear the hover after them.
+        if pointer_left && self.pointer.leave() {
+            self.mouse_hit_test = HitTest::default();
+            self.update_hover_styles(cx);
+            self.refresh();
+        }
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
                 crate::TouchPhase::Started if !self.default_prevented => {
@@ -6672,7 +6678,9 @@ impl Window {
 
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
-            self.input_rate_tracker.borrow_mut().record_input();
+            self.input_rate_tracker
+                .borrow_mut()
+                .record_input(cx.background_executor().now());
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -6750,7 +6758,7 @@ impl Window {
         // are registered during draw, so draw now to make them reflect any
         // focus change the tap just caused.
         if tapped && self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
         if self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
@@ -6760,19 +6768,19 @@ impl Window {
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                self.pointer.move_to(scroll_wheel.position);
                 cx.propagate();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { down, up } => {
-                self.mouse_position = up.position;
+                self.pointer.move_to(up.position);
                 cx.propagate();
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate();
                 self.dispatch_mouse_event(&up, cx);
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.pointer.move_to(touch_drag.start_position);
                 cx.propagate();
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
@@ -6783,11 +6791,12 @@ impl Window {
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
-                    long_press.start_position
-                } else {
-                    long_press.position
-                };
+                self.pointer
+                    .move_to(if long_press.phase == crate::TouchPhase::Started {
+                        long_press.start_position
+                    } else {
+                        long_press.position
+                    });
                 cx.propagate();
                 self.default_prevented = false;
                 let started = long_press.phase == crate::TouchPhase::Started;
@@ -6808,6 +6817,10 @@ impl Window {
                 }
             }
         }
+        // A touch doesn't hover, so its position must not be hit-tested once the
+        // gesture's listeners have run.
+        self.pointer.leave();
+        self.mouse_hit_test = HitTest::default();
     }
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
@@ -6845,7 +6858,7 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.pointer_hit_test();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -6877,8 +6890,10 @@ impl Window {
             self.captured_hitbox = None;
         }
 
-        // Runs after the listeners so that a drag they start takes effect in this event. Resolving
-        // the cursor any earlier would briefly select whatever is under the pointer instead.
+        // These run after the listeners so that a drag they start or a pointer capture they change
+        // takes effect in this event. Resolving the cursor any earlier would briefly select
+        // whatever is under the pointer instead.
+        self.update_hover_styles(cx);
         self.reset_cursor_style(cx);
     }
 
@@ -6989,10 +7004,14 @@ impl Window {
         }
     }
 
-    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+    pub(crate) fn draw_if_dirty(&mut self, cx: &mut App) {
         if self.invalidator.is_dirty() {
-            self.draw(cx).clear(cx);
+            self.draw(cx);
         }
+    }
+
+    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.draw_if_dirty(cx);
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
@@ -7023,6 +7042,7 @@ impl Window {
                         });
                         if self.last_input_modality != InputModality::Keyboard {
                             self.last_input_modality = InputModality::Keyboard;
+                            self.update_hover_styles(cx);
                             self.refresh();
                         }
                     }
@@ -7598,12 +7618,7 @@ impl Window {
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        dispatch_tree
-            .dispatch_path(node_id)
-            .iter()
-            .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
-            .collect()
+        self.rendered_frame.dispatch_tree.context_stack(node_id)
     }
 
     /// Returns all available actions for the focused element.
@@ -7616,18 +7631,30 @@ impl Window {
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
     /// returned in the order they were added. For display, the last binding should take precedence.
-    pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
+    ///
+    /// If a binding with higher precedence uses the same keystrokes, the binding is only included
+    /// if nothing on the focus path and no global handler handles the other binding's action. A
+    /// handler that calls [`App::propagate`] still counts as handling it.
+    ///
+    /// Multi-key bindings that can't be reached because a shorter binding runs first are left out.
+    pub fn bindings_for_action(&self, action: &dyn Action, cx: &App) -> Vec<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action(action, &self.context_stack())
+            .bindings_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
     /// element. This is more efficient than getting the last result of `bindings_for_action`.
-    pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
+    pub fn highest_precedence_binding_for_action(
+        &self,
+        action: &dyn Action,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action(action, &self.context_stack())
+            .highest_precedence_binding_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the key bindings for an action in a context.
@@ -7658,12 +7685,13 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Vec<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let Some(context_stack) = self.context_stack_for_focus_handle(focus_handle) else {
+        let Some(node_id) = dispatch_tree.focusable_node_id(focus_handle.id) else {
             return vec![];
         };
-        dispatch_tree.bindings_for_action(action, &context_stack)
+        dispatch_tree.bindings_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Returns the highest precedence key binding that would invoke an action on the given focus
@@ -7673,10 +7701,11 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Option<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let context_stack = self.context_stack_for_focus_handle(focus_handle)?;
-        dispatch_tree.highest_precedence_binding_for_action(action, &context_stack)
+        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
+        dispatch_tree.highest_precedence_binding_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Find the bindings that can follow the current input sequence for the current context stack.
@@ -7684,20 +7713,6 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .possible_next_bindings_for_input(input, &self.context_stack())
-    }
-
-    fn context_stack_for_focus_handle(
-        &self,
-        focus_handle: &FocusHandle,
-    ) -> Option<Vec<KeyContext>> {
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
-        let context_stack: Vec<_> = dispatch_tree
-            .dispatch_path(Some(node_id))
-            .into_iter()
-            .filter_map(|node_id| dispatch_tree.node(node_id).context.clone())
-            .collect();
-        Some(context_stack)
     }
 
     /// Returns a generic event listener that invokes the given listener with the view and context associated with the given view handle.
@@ -8103,7 +8118,10 @@ impl Window {
             const SCROLL_PIXELS_PER_LAYER: f32 = 36.0;
             let delta_y = event
                 .delta
-                .pixel_delta(px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES))
+                .pixel_delta(
+                    px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES),
+                    size(px(SCROLL_PIXELS_PER_LAYER), px(SCROLL_PIXELS_PER_LAYER)),
+                )
                 .y;
             inspector.update(cx, |inspector, _cx| {
                 if let Some(depth) = inspector.pick_depth.as_mut() {
@@ -8146,18 +8164,29 @@ impl Window {
     /// For testing: set the current modifier keys state.
     /// This does not generate any events.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `VisualTestContext::simulate_modifiers_change` to deliver a modifier event"
+    )]
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
     }
 
-    /// For testing: simulate a mouse move event to the given position.
-    /// This dispatches the event through the normal event handling path,
-    /// which will trigger hover states and tooltips.
+    /// Dispatches a mouse move directly, without changing platform cursor state.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `dispatch_mouse_move` for direct dispatch or `VisualTestContext::simulate_mouse_move` for platform input"
+    )]
     pub fn simulate_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
-        if let Some(window) = self.platform_window.as_test() {
-            window.restore_cursor_visibility();
-        }
+        self.dispatch_mouse_move(position, cx);
+    }
+
+    /// Dispatches mouse motion inside a window update to exercise hover and tooltip
+    /// handlers without changing cursor visibility. For simulated platform input,
+    /// use [`crate::VisualTestContext::simulate_mouse_move`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dispatch_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position,
             modifiers: self.modifiers,
@@ -8248,15 +8277,29 @@ impl Window {
         }
     }
 
+    /// Returns the last painted bounds of an element with this debug selector.
+    /// Returns `None` when debug selectors are not recorded.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn draw_element_for_test<E: Element>(
+    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        cfg_select! {
+            any(test, debug_assertions) => self.rendered_frame.debug_bounds.get(selector).copied(),
+            _ => {
+                let _ = selector;
+                None
+            }
+        }
+    }
+
+    /// Paints an isolated element into the window for input and layout tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn draw_element_for_test<E: Element>(
         &mut self,
         origin: Point<Pixels>,
         space: Size<AvailableSpace>,
         f: impl FnOnce(&mut Window, &mut App) -> E,
         cx: &mut App,
     ) -> (E::RequestLayoutState, E::PrepaintState) {
-        let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let _arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
@@ -8273,7 +8316,7 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test();
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -8294,6 +8337,7 @@ impl Window {
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
+        #[cfg(any(test, debug_assertions))]
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
@@ -8304,7 +8348,6 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::None);
 
         drop(element);
-        arena_scope.exit(&cx.element_arena).clear(cx);
 
         (request_layout_state, prepaint_state)
     }
@@ -8379,19 +8422,13 @@ impl<V: 'static + Render> WindowHandle<V> {
         }
     }
 
-    /// Get the root view out of this window.
-    ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Compatibility alias for [`Self::entity`]. Prefer `entity` for new code.
     #[cfg(any(test, feature = "test-support"))]
     pub fn root<C>(&self, cx: &mut C) -> Result<Entity<V>>
     where
         C: AppContext,
     {
-        cx.update_window(self.any_handle, |root_view, _, _| {
-            root_view
-                .downcast::<V>()
-                .map_err(|_| anyhow!("the type of the window's root view has changed"))
-        })?
+        self.entity(cx)
     }
 
     /// Updates the root view of this window.
@@ -8415,28 +8452,18 @@ impl<V: 'static + Render> WindowHandle<V> {
         })?
     }
 
-    /// Read the root view out of this window.
+    /// Borrows the window's root view without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn read<'a>(&self, cx: &'a App) -> Result<&'a V> {
-        let x = cx
-            .windows
-            .get(self.id)
-            .and_then(|window| {
-                window
-                    .as_deref()
-                    .and_then(|window| window.root.clone())
-                    .map(|root_view| root_view.downcast::<V>())
-            })
-            .context("window not found")?
-            .map_err(|_| anyhow!("the type of the window's root view has changed"))?;
-
-        Ok(x.read(cx))
+        Ok(cx.window_root(self)?.read(cx))
     }
 
-    /// Read the root view out of this window, with a callback
+    /// Reads the window's root view with a callback, without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn read_with<C, R>(&self, cx: &C, read_with: impl FnOnce(&V, &App) -> R) -> Result<R>
     where
         C: AppContext,
@@ -8444,9 +8471,10 @@ impl<V: 'static + Render> WindowHandle<V> {
         cx.read_window(self, |root_view, cx| read_with(root_view.read(cx), cx))
     }
 
-    /// Read the root view pointer off of this window.
+    /// Gets the window's root entity without starting an update.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// Returns an error if the window is closed, is already being updated,
+    /// or does not have a root view of type `V`.
     pub fn entity<C>(&self, cx: &C) -> Result<Entity<V>>
     where
         C: AppContext,
@@ -8501,6 +8529,18 @@ pub struct AnyWindowHandle {
 }
 
 impl AnyWindowHandle {
+    /// Creates a view in this window. Panics if the window is unavailable.
+    #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
+    pub fn build_entity<V: Render + 'static>(
+        &self,
+        cx: &mut impl AppContext,
+        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+    ) -> Entity<V> {
+        self.update(cx, |_, window, cx| cx.new(|cx| build_view(window, cx)))
+            .expect("failed to build entity in test window")
+    }
+
     /// Get the ID of this window.
     pub fn window_id(&self) -> WindowId {
         self.id
@@ -8595,6 +8635,8 @@ pub enum ElementId {
     NamedChild(Arc<ElementId>, SharedString),
     /// A byte array ID (used for text-anchors)
     OpaqueId([u8; 20]),
+    /// Separates the contents of a second or later cached copy of a view from those of the first.
+    ViewCopy(ViewCopy),
 }
 
 impl ElementId {
@@ -8617,6 +8659,7 @@ impl Display for ElementId {
             ElementId::CodeLocation(location) => write!(f, "{}", location)?,
             ElementId::NamedChild(id, name) => write!(f, "{}-{}", id, name)?,
             ElementId::OpaqueId(opaque_id) => write!(f, "{:x?}", opaque_id)?,
+            ElementId::ViewCopy(copy) => write!(f, "view-copy-{copy}")?,
         }
 
         Ok(())
@@ -8872,11 +8915,48 @@ mod tests {
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        StatefulInteractiveElement as _, StyleRefinement, Styled, TestAppContext, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
+
+    #[gpui::test]
+    fn animation_frame_requested_outside_a_view_refreshes_the_window(cx: &mut TestAppContext) {
+        struct CachedChild(Rc<Cell<usize>>);
+
+        impl Render for CachedChild {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+
+        struct Root(Entity<CachedChild>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone().cached(StyleRefinement::default())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| Root(cx.new(|_| CachedChild(renders.clone()))));
+        cx.run_until_parked_with_frame();
+        let rendered_before = renders.get();
+
+        window
+            .update(cx, |_, window, _| window.request_animation_frame())
+            .unwrap();
+        assert_eq!(
+            renders.get(),
+            rendered_before,
+            "nothing draws before the next frame"
+        );
+
+        cx.run_until_parked_with_frame();
+        assert_eq!(renders.get(), rendered_before + 1);
+    }
 
     #[gpui::test]
     fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
@@ -8984,14 +9064,13 @@ mod tests {
     #[gpui::test]
     fn test_native_close_defers_app_access(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let platform_window = cx.test_window(window.into());
-        {
-            let app = cx.app.borrow_mut();
+        let platform_window = cx.platform().expect_window(window.into());
+        cx.update(|app| {
             platform_window.simulate_close();
             assert!(app.windows.contains_key(window.window_id()));
-        }
+        });
         cx.run_until_parked();
-        assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
+        assert!(!cx.windows().contains(&window.into()));
     }
 
     #[cfg(feature = "profiler")]
@@ -9002,9 +9081,8 @@ mod tests {
             self, ForegroundJournalEntry, FrameSkipReason, IntervalBoundary,
         };
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx.add_window(|_, _| EmptyView);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_active_status_change(true);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         let (journal, _guard) =
@@ -9062,17 +9140,14 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
         for (initially_dirty, schedule_callback) in [(true, false), (false, true)] {
             // Keep the throttle closed without depending on short wall-clock deadlines.
             let window = cx
-                .app
-                .borrow_mut()
-                .open_window_sync(
+                .application_handle()
+                .open_window(
                     WindowOptions {
                         inactive_frame_interval: Some(Duration::from_secs(3600)),
                         ..Default::default()
@@ -9080,7 +9155,7 @@ mod tests {
                     |_, cx| cx.new(|_| EmptyView),
                 )
                 .expect("open inactive test window");
-            let platform_window = cx.test_window(window.into());
+            let platform_window = cx.platform().expect_window(window.into());
             platform_window.simulate_active_status_change(false);
             platform_window.simulate_frame_request(RequestFrameOptions::default());
             let callback_ran = Rc::new(Cell::new(false));
@@ -9172,7 +9247,6 @@ mod tests {
         };
         use gpui_scheduler::Instant;
 
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let (journal, _guard) =
             journal::install_test_foreground_journal(256, 4, cx.executor().into());
         let mut collector = journal.collector();
@@ -9184,11 +9258,10 @@ mod tests {
             ..Default::default()
         };
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(options, |_, cx| cx.new(|_| EmptyView))
+            .application_handle()
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
             .expect("open inactive test window");
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let window_id = window.window_id();
         let request_frame = |require_presentation| {
             platform_window.simulate_frame_request(RequestFrameOptions {
@@ -9264,12 +9337,9 @@ mod tests {
             }
         }
 
-        // Test mode draws during effect flushing, bypassing platform frame throttling.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
         let window = cx
-            .app
-            .borrow_mut()
-            .open_window_sync(
+            .application_handle()
+            .open_window(
                 WindowOptions {
                     // Keep the throttle closed without depending on short
                     // wall-clock deadlines.
@@ -9279,12 +9349,12 @@ mod tests {
                 |_, cx| cx.new(|_| NotifiesOnMouseMove),
             )
             .expect("open test window");
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let unthrottled_frame = RequestFrameOptions {
             require_presentation: true,
             ..Default::default()
         };
-        let move_mouse = |platform_window: &mut crate::platform::TestWindow, x| {
+        let move_mouse = |x| {
             platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
                 position: point(px(x), px(10.)),
                 pressed_button: None,
@@ -9309,20 +9379,20 @@ mod tests {
         platform_window.simulate_frame_request(unthrottled_frame);
         let (_, dirty_before, draws_before) = samples(cx);
 
-        move_mouse(&mut platform_window, 10.);
+        move_mouse(10.);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         assert_eq!(
             samples(cx),
             (0, dirty_before, draws_before),
             "the inactive window's frame should be throttled"
         );
-        move_mouse(&mut platform_window, 20.);
+        move_mouse(20.);
         platform_window.simulate_frame_request(unthrottled_frame);
         assert_eq!(samples(cx), (0, dirty_before, draws_before + 1));
 
         platform_window.simulate_active_status_change(true);
         platform_window.simulate_frame_request(unthrottled_frame);
-        move_mouse(&mut platform_window, 30.);
+        move_mouse(30.);
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         let (input_samples, dirty_samples, _) = samples(cx);
         assert_eq!(input_samples, 1);
@@ -9350,7 +9420,8 @@ mod tests {
         assert_eq!(state["visibility"]["cached"], "Visible");
         assert_eq!(state["visibility"]["platform"], "Visible");
 
-        cx.test_window(window.into())
+        cx.platform()
+            .expect_window(window.into())
             .simulate_visibility_change(WindowVisibility::Hidden);
         let state = window_state(cx);
         assert_eq!(state["visibility"]["cached"], "Hidden");
@@ -9379,7 +9450,7 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         let frame_wake_count = test_window.frame_wake_count();
 
         test_window.simulate_visibility_change(WindowVisibility::Hidden);
@@ -9442,13 +9513,13 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         // The window may hear that it moved before App hears the display was
         // connected. App learns about the display before the window's
         // observers run, and the platform's later notification changes
         // nothing.
-        cx.test_platform()
+        cx.platform()
             .connect_display(DisplayId(2), Some(one_hundred_twenty_hertz));
         test_window.simulate_move_to_display(DisplayId(2));
         assert_eq!(
@@ -9456,14 +9527,15 @@ mod tests {
             [(Some(DisplayId(2)), Some(one_hundred_twenty_hertz))]
         );
         assert_eq!(display_events.take(), [DisplayEvent::Added(DisplayId(2))]);
-        cx.simulate_display_refresh_interval_change(DisplayId(2), Some(one_hundred_twenty_hertz));
+        cx.platform()
+            .simulate_display_refresh_interval_change(DisplayId(2), Some(one_hundred_twenty_hertz));
         assert!(window_notifications.borrow().is_empty());
 
         // Platforms may report a move that isn't one.
         test_window.simulate_move_to_display(DisplayId(2));
         assert!(window_notifications.borrow().is_empty());
 
-        cx.simulate_display_refresh_interval_change(
+        cx.platform().simulate_display_refresh_interval_change(
             DisplayId(2),
             Some(one_hundred_forty_four_hertz),
         );
@@ -9473,8 +9545,9 @@ mod tests {
         );
 
         // Changes to a display the window isn't on don't notify it.
-        cx.simulate_display_refresh_interval_change(DisplayId(1), Some(one_hundred_twenty_hertz));
-        cx.simulate_display_removed(DisplayId(1));
+        cx.platform()
+            .simulate_display_refresh_interval_change(DisplayId(1), Some(one_hundred_twenty_hertz));
+        cx.platform().simulate_display_removed(DisplayId(1));
         assert!(window_notifications.borrow().is_empty());
 
         assert_eq!(
@@ -9532,10 +9605,10 @@ mod tests {
         };
 
         // Removing and re-adding the same simulated display keeps its UUID.
-        cx.simulate_display_added(second_id, None);
+        cx.platform().simulate_display_added(second_id, None);
         let original_uuid = display_uuid(cx, second_id);
-        cx.simulate_display_removed(second_id);
-        cx.simulate_display_added(second_id, None);
+        cx.platform().simulate_display_removed(second_id);
+        cx.platform().simulate_display_added(second_id, None);
         assert_eq!(original_uuid, display_uuid(cx, second_id));
 
         let moved_to = Rc::new(RefCell::new(Vec::new()));
@@ -9629,16 +9702,15 @@ mod tests {
 
         // Opening a window targeting a specific display binds it to that display.
         let second_window = cx
-            .update(|cx| {
-                cx.open_window_sync(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(target)),
-                        display_id: Some(second_id),
-                        ..Default::default()
-                    },
-                    |_, cx| cx.new(|_| Empty),
-                )
-            })
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(target)),
+                    display_id: Some(second_id),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
             .unwrap();
         let opened_display = second_window
             .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
@@ -9676,7 +9748,9 @@ mod tests {
             .unwrap();
 
         let new_size = size(px(400.), px(300.));
-        cx.simulate_window_resize(window.into(), new_size);
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_resize(new_size);
 
         let opened_window = opened_window
             .take()
@@ -9692,7 +9766,7 @@ mod tests {
     #[gpui::test]
     fn test_fully_visible_bounds_preserve_layout_viewport(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_resize(size(px(400.), px(800.)));
         window
             .update(cx, |_, window, _| {
@@ -9707,12 +9781,12 @@ mod tests {
             })
             .unwrap();
 
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let visual_bounds = Bounds::new(point(px(10.), px(40.)), size(px(380.), px(460.)));
         platform_window.simulate_visual_viewport_change(visual_bounds);
         assert!(platform_window.frame_wake_count() > wakes);
-        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        platform_window.simulate_scheduled_frame();
         let wakes = platform_window.frame_wake_count();
         let insets = crate::WindowInsets {
             safe_area: crate::Edges {
@@ -10039,30 +10113,19 @@ mod tests {
 
     struct OpensWindowOnPaint {
         opened: Rc<Cell<bool>>,
-        synchronous: bool,
     }
 
     impl Render for OpensWindowOnPaint {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let opened = self.opened.clone();
-            let synchronous = self.synchronous;
             div()
                 .size_full()
                 .child(canvas(
                     |_, _, _| {},
                     move |_, _, _window, cx| {
                         if !opened.replace(true) {
-                            if synchronous {
-                                cx.open_window_sync(WindowOptions::default(), |_, cx| {
-                                    cx.new(|_| EmptyView)
-                                })
-                                .expect("open nested window");
-                            } else {
-                                cx.open_window(WindowOptions::default(), |_, cx| {
-                                    cx.new(|_| EmptyView)
-                                })
+                            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
                                 .detach_and_log_err(cx);
-                            }
                         }
                     },
                 ))
@@ -10078,10 +10141,7 @@ mod tests {
         // add_window draws once, which requests the second window mid-draw.
         let window = cx.add_window({
             let opened = opened.clone();
-            move |_, _| OpensWindowOnPaint {
-                opened,
-                synchronous: false,
-            }
+            move |_, _| OpensWindowOnPaint { opened }
         });
 
         assert!(opened.get());
@@ -10089,26 +10149,99 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 2);
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
     }
 
-    #[test]
-    fn test_window_opened_during_draw_defers_arena_clear() {
-        let mut cx = TestAppContext::single();
-        let opened = Rc::new(Cell::new(false));
-        let window = cx.add_window({
-            let opened = opened.clone();
-            move |_, _| OpensWindowOnPaint {
-                opened,
-                synchronous: true,
-            }
-        });
+    #[gpui::test]
+    fn nested_window_draw_defers_arena_clear(cx: &mut TestAppContext) {
+        let inner = cx.add_window(|_, _| EmptyView);
+        let painted = Rc::new(Cell::new(false));
+        cx.add_empty_window()
+            .draw(Point::default(), size(px(10.), px(10.)), |_, _| {
+                let marker = super::with_element_arena(|arena| arena.alloc(|| painted.clone()));
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, _, cx| {
+                        cx.update_window(inner.into(), |_, window, cx| window.draw(cx))
+                            .expect("draw inner window");
+                        marker.set(true);
+                    },
+                )
+            });
+        assert!(painted.get());
+        assert_eq!(Rc::strong_count(&painted), 1);
+    }
 
-        assert!(opened.get());
-        assert_eq!(cx.windows().len(), 2);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+    #[gpui::test]
+    #[should_panic(expected = "attempted to dereference an ArenaRef after its Arena was cleared")]
+    fn escaped_element_is_invalidated_when_draw_returns(cx: &mut TestAppContext) {
+        struct StashView {
+            stashed: Rc<RefCell<Option<crate::AnyElement>>>,
+        }
+        impl Render for StashView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                *self.stashed.borrow_mut() = Some(div().into_any_element());
+                Empty
+            }
+        }
+
+        let stashed = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|_, _| StashView {
+            stashed: stashed.clone(),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx);
+        })
+        .unwrap();
+
+        let mut escaped = stashed.borrow_mut().take().expect("element was stashed");
+        let _ = escaped.downcast_mut::<crate::Div>();
+    }
+
+    #[gpui::test]
+    #[should_panic(expected = "attempted to dereference an ArenaRef after its Arena was cleared")]
+    fn escaped_element_is_invalidated_when_draw_panics(cx: &mut TestAppContext) {
+        struct PanickingStashView {
+            stashed: Rc<RefCell<Option<crate::AnyElement>>>,
+            should_panic: Cell<bool>,
+        }
+        impl Render for PanickingStashView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                if self.should_panic.get() {
+                    *self.stashed.borrow_mut() = Some(div().into_any_element());
+                    panic!("simulated render panic");
+                }
+                Empty
+            }
+        }
+
+        let stashed = Rc::new(RefCell::new(None));
+        let window = cx.add_window(|_, _| PanickingStashView {
+            stashed: stashed.clone(),
+            should_panic: Cell::new(false),
+        });
+        window
+            .update(cx, |view, _, _| view.should_panic.set(true))
             .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx);
+            });
+        }));
+        assert!(result.is_err());
+
+        let mut escaped = stashed.borrow_mut().take().expect("element was stashed");
+        let _ = escaped.downcast_mut::<crate::Div>();
     }
 
     #[gpui::test]
@@ -10193,18 +10326,19 @@ mod tests {
         let (scale_factor, mut expected_bounds, _) = window_state(&mut cx);
         assert_eq!(scale_factor, 2.0);
 
+        let platform_window = cx.platform().expect_window(handle);
         for (scale_factor, resized_size) in [
             (1.0, size(px(800.), px(600.))),
             (1.25, size(px(640.), px(480.))),
             (2.0, size(px(1024.), px(768.))),
         ] {
-            cx.simulate_window_scale_factor_change(handle, scale_factor);
+            platform_window.simulate_scale_factor_change(scale_factor);
             assert_eq!(
                 window_state(&mut cx),
                 (scale_factor, expected_bounds, expected_bounds.size)
             );
 
-            cx.simulate_window_resize(handle, resized_size);
+            platform_window.simulate_resize(resized_size);
             expected_bounds.size = resized_size;
             assert_eq!(
                 window_state(&mut cx),
@@ -10252,7 +10386,9 @@ mod tests {
         window
             .update(cx, |_, window, _| window.toggle_fullscreen())
             .unwrap();
-        cx.simulate_window_resize(handle, resized_size);
+        cx.platform()
+            .expect_window(handle)
+            .simulate_resize(resized_size);
         cx.run_until_parked();
         assert_eq!(window_state(cx), (false, resized_size, resized_size));
     }
@@ -10264,7 +10400,7 @@ mod tests {
     #[gpui::test]
     fn test_frame_waker_fires_on_frame_demand(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         // This test exercises idle wakeups, not the inactive-window frame limit.
         test_window.simulate_active_status_change(true);
 
@@ -10317,17 +10453,47 @@ mod tests {
         );
     }
 
-    /// A frame request that arrives while next-frame callbacks are pending
-    /// must never strand them: either the frame runs them, or (when the
-    /// inactive-window frame-rate throttle defers the frame) the waker fires
-    /// so another request is delivered.
+    #[gpui::test]
+    async fn scheduled_frames_redraw_inactive_app_windows_without_advancing_time(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx
+            .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView)))
+            .await
+            .unwrap();
+        let platform_window = cx.platform().expect_window(window.into());
+        cx.run_frame();
+        let start = cx.executor().now();
+        let draws = platform_window.draw_count();
+        window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.refresh());
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+        assert_eq!(cx.executor().now(), start);
+        cx.run_frame();
+        assert_eq!(platform_window.draw_count(), draws + 1);
+    }
+
+    /// Throttling must re-arm the frame source so pending callbacks can run
+    /// once the scheduler clock reaches the next frame deadline.
     #[gpui::test]
     fn test_pending_next_frame_callbacks_are_not_stranded(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| EmptyView);
-        let test_window = cx.test_window(window.into());
-        // Establish a recent last-frame time so the inactive-window throttle
-        // can engage on the next request.
-        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let interval = Duration::from_secs(60);
+        let window = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    inactive_frame_interval: Some(interval),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| EmptyView),
+            )
+            .unwrap();
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.simulate_frame_request(Default::default());
 
         let callback_ran = Rc::new(Cell::new(false));
         window
@@ -10340,17 +10506,12 @@ mod tests {
             .unwrap();
 
         let baseline = test_window.frame_wake_count();
-        test_window.simulate_frame_request(RequestFrameOptions::default());
-        // The test window is inactive, so this request throttles to ~30fps
-        // when it lands within the throttle interval of the previous frame
-        // (the common case here, but timing-dependent): the callback is
-        // deferred and the waker must re-arm the frame source. On a slow run
-        // the request instead lands outside the interval and runs the
-        // callback directly.
-        assert!(
-            test_window.frame_wake_count() > baseline || callback_ran.get(),
-            "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
-        );
+        test_window.simulate_frame_request(Default::default());
+        assert!(!callback_ran.get());
+        assert!(test_window.frame_wake_count() > baseline);
+        cx.advance_clock(interval);
+        test_window.simulate_frame_request(Default::default());
+        assert!(callback_ran.get());
     }
 
     #[gpui::test]
@@ -10386,10 +10547,10 @@ mod tests {
                 }
             })
             .unwrap();
-        let test_window = cx.test_window(window.into());
+        let platform = cx.platform();
 
         cx.update(|_| {
-            test_window.simulate_appearance_change(WindowAppearance::Dark);
+            platform.simulate_system_appearance_change(WindowAppearance::Dark);
             assert_eq!(observed_appearance.get(), None);
         });
         cx.run_until_parked();
@@ -10400,7 +10561,7 @@ mod tests {
     #[gpui::test]
     fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         assert!(test_window.simulate_scheduled_frame());
         assert!(test_window.simulate_scheduled_frame());
@@ -10428,13 +10589,13 @@ mod tests {
     #[gpui::test]
     fn pending_presentation_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         assert!(test_window.simulate_scheduled_frame());
         assert!(test_window.simulate_scheduled_frame());
         assert!(!test_window.frame_scheduled());
 
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx))
             .unwrap();
 
         assert!(
@@ -10446,13 +10607,10 @@ mod tests {
     #[gpui::test]
     fn callback_queued_during_a_frame_requests_a_follow_up(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
 
         let callback_ran = Rc::new(Cell::new(false));
         cx.update_window(window.into(), |_, window, _| {
-            // Inactive windows are frame-rate throttled, which would defer the
-            // ticks this test drives manually.
-            window.active.set(true);
             let callback_ran = callback_ran.clone();
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |_, _| callback_ran.set(true));
@@ -10460,14 +10618,14 @@ mod tests {
         })
         .unwrap();
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_frame();
         assert!(!callback_ran.get());
         assert!(
             test_window.frame_scheduled(),
             "a callback queued mid-frame must schedule a follow-up before the loop parks"
         );
 
-        assert!(test_window.simulate_scheduled_frame());
+        cx.run_frame();
         assert!(callback_ran.get());
     }
 
@@ -10508,7 +10666,7 @@ mod tests {
 
         let viewport_size = cx
             .update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.viewport_size()
             })
             .unwrap();
@@ -10529,7 +10687,7 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
 
@@ -10538,13 +10696,13 @@ mod tests {
 
     #[gpui::test]
     fn a11y_root_node_covers_the_window(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
         cx.simulate_accessibility_activation();
 
         for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
             cx.simulate_resize(window_size);
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let update = window.last_a11y_tree_update().unwrap();
                 let (_, root) = update
                     .nodes
@@ -10639,11 +10797,12 @@ mod tests {
                 }
             })
             .into();
-        cx.test_window(window)
+        cx.platform()
+            .expect_window(window)
             .set_start_external_drag_result(platform_result);
 
         let update_result = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseDownEvent {
                     position: point(px(10.), px(10.)),
@@ -10671,7 +10830,12 @@ mod tests {
             "failed to start drag: {update_result:?}"
         );
 
-        assert!(cx.test_window(window).external_drag_files().is_empty());
+        assert!(
+            cx.platform()
+                .expect_window(window)
+                .external_drag_files()
+                .is_empty()
+        );
         Drag {
             window,
             observed_drag_moves,
@@ -10705,7 +10869,12 @@ mod tests {
                 update_result.is_ok(),
                 "failed to promote drag: {update_result:?}"
             );
-            assert_eq!(cx.test_window(drag.window).external_drag_files(), expected);
+            assert_eq!(
+                cx.platform()
+                    .expect_window(drag.window)
+                    .external_drag_files(),
+                expected
+            );
         }
     }
 
@@ -10731,7 +10900,9 @@ mod tests {
             "failed to promote drag: {update_result:?}"
         );
         assert_eq!(
-            cx.test_window(successful.window).external_drag_files(),
+            cx.platform()
+                .expect_window(successful.window)
+                .external_drag_files(),
             [(successful_path.clone(), true)]
         );
         // Views must still see the move that leaves the window, otherwise they never learn to tear
@@ -10758,7 +10929,7 @@ mod tests {
         let reentry_position = point(px(30.), px(30.));
         let external_paths = || ExternalPaths([successful_path.clone()].into_iter().collect());
         let update_result = cx.update_window(first_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 FileDropEvent::Entered {
                     position: reentry_position,
@@ -10782,7 +10953,7 @@ mod tests {
         );
 
         let update_result = cx.update_window(second_destination, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
@@ -10965,7 +11136,9 @@ mod tests {
             "failed to retain drag after platform failure: {update_result:?}"
         );
         assert_eq!(
-            cx.test_window(failed.window).external_drag_files(),
+            cx.platform()
+                .expect_window(failed.window)
+                .external_drag_files(),
             [(failed_path, true)]
         );
     }
@@ -10998,7 +11171,7 @@ mod tests {
         let position = point(px(30.), px(30.));
 
         let update_result = cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke: Keystroke::parse("down").expect("valid keystroke"),
@@ -11068,7 +11241,7 @@ mod tests {
         window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |this, window, cx| {
@@ -11076,13 +11249,14 @@ mod tests {
                 window.focus(&a, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |this, window, _| {
                 assert!(this.b.is_focused(window));
             })
             .unwrap();
+        cx.run_frame();
         assert_eq!(b_focus_count.get(), 1);
     }
 
@@ -11198,8 +11372,8 @@ mod tests {
                 move |_, _| LongPressListener { phases, response }
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
             window
                 .update(cx, |_, window, _| {
                     assert_eq!(
@@ -11245,8 +11419,8 @@ mod tests {
             .unwrap();
 
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(501));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(501));
+        cx.run_until_parked();
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 2.);
 
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
@@ -11269,8 +11443,8 @@ mod tests {
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
             dispatch_touch(window, cx, TouchId(1), phase, position);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
 
             assert!(phases.borrow().is_empty(), "{phase:?} allowed long press");
         }
@@ -11288,16 +11462,16 @@ mod tests {
         });
         let first_touch = TouchId(1);
         dispatch_touch(window, cx, first_touch, TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         dispatch_touch(window, cx, first_touch, TouchPhase::Cancelled, 0.);
         dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 10.);
 
-        cx.executor().advance_clock(Duration::from_millis(251));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(251));
+        cx.run_until_parked();
         assert!(phases.borrow().is_empty());
 
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
     }
 
@@ -11722,6 +11896,138 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            // Each case is the element's radius, how far the spread moves the edge
+            // outward, and the radius CSS gives the shadow.
+            for (radius, outward, expected) in [
+                (px(12.), px(0.), px(12.)),
+                (px(12.), px(8.), px(20.)),
+                (px(12.), px(-8.), px(4.)),
+                (px(12.), px(-16.), px(0.)),
+                (px(4.), px(8.), px(11.)),
+                (px(0.), px(8.), px(0.)),
+                (px(0.), px(-8.), px(0.)),
+            ] {
+                let radii = Corners::all(radius);
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.clear_painted_scene();
+                window.paint_drop_shadows(bounds, radii, &[shadow.clone().spread_radius(outward)]);
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(-outward).inset()],
+                );
+                let scale = window.scale_factor();
+                let shadows = &window.flatten_painted_scene().shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(expected.scale(scale)),
+                        "scale={scale}, radius={radius:?}, outward={outward:?}, inset={}",
+                        shadow.inset.as_bool()
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_quads_split_by_interior_and_border_width(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let device = |value: f32| px(value / scale);
+            let mut painted = |width: f32, height: f32, radius: f32, border: [f32; 4], fill| {
+                let [top, right, bottom, left] = border.map(device);
+                window.clear_painted_scene();
+                window.paint_quad(crate::quad(
+                    Bounds::new(Point::default(), size(device(width), device(height))),
+                    device(radius),
+                    fill,
+                    crate::Edges {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    },
+                    crate::blue(),
+                    crate::BorderStyle::Solid,
+                ));
+                window.flatten_painted_scene().quads.clone()
+            };
+            let filled = crate::Background::from(crate::red());
+            let hollow = crate::Background::from(crate::transparent_black());
+
+            // Small interiors with room for the center can stay whole.
+            for (width, height, radius, border, fill) in [
+                (8., 8., 3., [1.; 4], filled),
+                (24., 24., 12., [0.; 4], filled),
+                (24., 24., 3., [1., 2., 3., 0.], filled),
+                (24., 24., 3., [1.; 4], hollow),
+                (60., 12., 6., [1.; 4], filled),
+            ] {
+                let quads = painted(width, height, radius, border, fill);
+                assert_eq!(quads.len(), 1, "scale={scale}, {width}x{height}");
+                assert_eq!(quads[0].background, fill);
+                assert_eq!(quads[0].border_widths.top, ScaledPixels(border[0]));
+            }
+
+            // Touching the center has the same result from every direction.
+            for border in [
+                [5., 1., 1., 1.],
+                [1., 5., 1., 1.],
+                [1., 1., 5., 1.],
+                [1., 1., 1., 5.],
+            ] {
+                for fill in [filled, hollow] {
+                    let quads = painted(10., 10., 0., border, fill);
+                    assert_eq!(quads.len(), 1, "scale={scale}, {border:?}");
+                }
+            }
+
+            // A transparent gradient must not shade the hole in a border.
+            let gradient = crate::linear_gradient(
+                90.,
+                crate::linear_color_stop(crate::red(), 0.),
+                crate::linear_color_stop(crate::red(), 1.),
+            )
+            .opacity(0.);
+            assert_eq!(painted(10., 10., 0., [1.; 4], gradient).len(), 4);
+
+            // For plain strips the whole area counts, even with a tiny hole.
+            assert_eq!(painted(31., 31., 0., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(32., 32., 0., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 0., [31.; 4], hollow).len(), 4);
+
+            // Straddle the same threshold with the benchmark's rounded markers.
+            assert_eq!(painted(37., 37., 3., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(38., 38., 3., [1.; 4], filled).len(), 5);
+
+            // Large quads emit four strips. Only filled ones add an interior.
+            assert_eq!(painted(64., 64., 3., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 3., [1.; 4], hollow).len(), 4);
+
+            // A border crossing the center still needs separate strips.
+            for border in [
+                [7., 1., 1., 1.],
+                [1., 7., 1., 1.],
+                [1., 1., 7., 1.],
+                [1., 1., 1., 7.],
+            ] {
+                assert_eq!(painted(10., 10., 0., border, filled).len(), 5, "{border:?}");
+                assert_eq!(painted(10., 10., 0., border, hollow).len(), 4, "{border:?}");
+            }
+
+            // Borders that leave no interior still fill the quad with their color.
+            let quads = painted(24., 4., 0., [1., 0., 4., 0.], filled);
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].background, crate::blue().into());
+        });
+    }
+
+    #[gpui::test]
     fn test_clamped_quad_radii_fit_snapped_bounds(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             window.clear_painted_scene();
@@ -11801,8 +12107,10 @@ mod tests {
     fn test_paint_at_scales(cx: &mut TestAppContext, paint: impl Fn(&mut Window) + 'static) {
         let window = cx.add_window(move |_, _| PaintTestView(Rc::new(paint)));
         for scale in [1., 1.25, 1.5, 2., 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.platform()
+                .expect_window(window.into())
+                .simulate_scale_factor_change(scale);
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
         }
     }
@@ -11908,6 +12216,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn simulated_action_uses_the_current_focus_path(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| StandaloneModifierView {
+            focus_handle: cx.focus_handle(),
+            action_count: 0,
+        });
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_handle = cx.focus_handle();
+                view.focus_handle.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+
+        cx.dispatch_action(window.into(), StandaloneModifierAction);
+        window
+            .read_with(cx, |view, _| assert_eq!(view.action_count, 1))
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn global_action_propagation(cx: &mut TestAppContext) {
         actions!(window_test, [TraceGlobalAction]);
 
@@ -12004,7 +12332,7 @@ mod tests {
                 Some("StandaloneModifier"),
             )]);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             window.activate_window();
@@ -12026,7 +12354,7 @@ mod tests {
                 Some([Keystroke::parse("shift").expect("valid keystroke")].as_slice())
             );
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12059,7 +12387,7 @@ mod tests {
                 Some("StandaloneModifier"),
             )]);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             window.activate_window();
@@ -12075,8 +12403,7 @@ mod tests {
         };
         cx.simulate_modifiers_change(shift);
         cx.simulate_modifiers_change(Modifiers::default());
-        cx.background_executor
-            .advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.update(|window, cx| {
             assert!(window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 0);
@@ -12087,7 +12414,7 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
-        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -12160,7 +12487,7 @@ mod tests {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     window.rendered_frame.scene.quads.len(),
                     usize::from(!hidden)
@@ -12212,7 +12539,7 @@ mod tests {
                 })
                 .unwrap();
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     window.rendered_frame.scene.quads.len(),
                     1 + usize::from(background)
@@ -12254,7 +12581,7 @@ mod tests {
         let window = cx.add_window(|_, cx| RetryRoot(cx.new(|_| CachedControl)));
         cx.update_window(window.into(), |_, window, cx| {
             for _ in 0..2 {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(window.rendered_frame.scene.quads.len(), 1);
                 assert_eq!(window.rendered_frame.window_control_hitboxes.len(), 1);
             }
@@ -12313,14 +12640,14 @@ mod tests {
             for _ in 0..3 {
                 let (alpha, renders, requested_frames) = cx
                     .update_window(window.into(), |_, window, cx| {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                         let quads = &window.rendered_frame.scene.quads;
                         assert_eq!(quads.len(), 1);
                         let alpha = quads.first().expect("child quad").background.solid.a;
                         (
                             alpha,
                             child.read(cx).renders,
-                            window.simulate_next_frame(cx),
+                            window.run_next_frame_callbacks(cx),
                         )
                     })
                     .expect("draw window");
@@ -12343,7 +12670,7 @@ mod tests {
 
         // Changing the wrapper's opacity redraws the child; unchanged opacity reuses it.
         let move_outside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(outside, cx)
+            window.dispatch_mouse_move(outside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_outside), (1., 1));
         assert_eq!(update_and_draw(window, &child, cx, |_, _, _| {}), (1., 1));
@@ -12353,11 +12680,11 @@ mod tests {
 
         // Hover opacity applies when the mouse enters and leaves.
         let move_inside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(inside, cx)
+            window.dispatch_mouse_move(inside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_inside).0, 1.);
         let move_beside = |_: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
-            window.simulate_mouse_move(beside, cx)
+            window.dispatch_mouse_move(beside, cx)
         };
         assert_eq!(update_and_draw(window, &child, cx, move_beside).0, 0.5);
 
@@ -12403,18 +12730,26 @@ mod tests {
         let window = cx.add_window(|_, _| Root {
             button: button.clone(),
         });
-        let mut platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
             position: point(px(16.), px(16.)),
             pressed_button: None,
             modifiers: Default::default(),
         }));
         assert_eq!(
-            platform_window.simulate_window_control_hit_test(),
+            platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
+        // Entering the window redraws it without the cache.
+        cx.run_frame();
+        let initial_renders = button.read_with(cx, |button, _| button.renders);
 
+        // Windows can query a different point before delivering a mouse move.
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(point(px(64.), px(64.))),
+            None,
+        );
         // Redraw the root without invalidating the cached button. Repeat to
         // check that the hitbox is available to the following frame too.
         for _ in 0..2 {
@@ -12422,12 +12757,16 @@ mod tests {
                 .update(cx, |_, _, cx| cx.notify())
                 .expect("invalidate the root");
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-                assert_eq!(button.read(cx).renders, 1, "the close button is reused");
+                window.draw(cx);
+                assert_eq!(
+                    button.read(cx).renders,
+                    initial_renders,
+                    "the close button is reused"
+                );
             })
             .expect("redraw the window");
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
                 Some(WindowControlArea::Close),
                 "reusing the paint preserves the close button"
             );
@@ -12470,7 +12809,7 @@ mod tests {
                 })
                 .expect("update root");
             cx.update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let quads = &window.rendered_frame.scene.quads;
                 assert_eq!(quads.len(), 1);
                 px(quads.first().expect("child quad").bounds.size.width.0 / window.scale_factor())
@@ -12514,11 +12853,16 @@ mod tests {
         let handle_position = point(px(1.), px(10.));
         let drag_position = point(px(20.), px(10.));
         let cursor_observer = cx.clone();
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: handle_position,
+                ..Default::default()
+            }));
 
         let update_result = cx.update_window(window.into(), |_, window, cx| {
-            window.hovered.set(true);
             window.active.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseMoveEvent {
                     position: handle_position,
@@ -12548,11 +12892,11 @@ mod tests {
             assert!(cx.has_active_drag());
             // Asserted here because leaving this update flushes effects, which paints a frame.
             assert_eq!(
-                cursor_observer.test_platform().cursor_style(),
+                cursor_observer.platform().cursor_style(),
                 CursorStyle::ResizeColumn
             );
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(
                 MouseUpEvent {
                     position: drag_position,
@@ -12562,19 +12906,21 @@ mod tests {
                 .to_platform_input(),
                 cx,
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         assert!(
             update_result.is_ok(),
             "failed to run drag: {update_result:?}"
         );
         assert_eq!(
-            cursor_observer.test_platform().cursor_style(),
+            cursor_observer.platform().cursor_style(),
             CursorStyle::IBeam
         );
     }
 
-    struct FnView(Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>);
+    pub(super) struct FnView(
+        pub(super) Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>,
+    );
 
     impl crate::Render for FnView {
         fn render(
@@ -12586,14 +12932,17 @@ mod tests {
         }
     }
 
-    fn fn_view(
+    pub(super) fn fn_view(
         cx: &mut crate::App,
         f: impl FnMut(&mut Window, &mut Context<FnView>) -> crate::AnyElement + 'static,
     ) -> crate::Entity<FnView> {
         cx.new(|_| FnView(Box::new(f)))
     }
 
-    fn cached_box<V: crate::Render>(view: &crate::Entity<V>, px_size: f32) -> crate::AnyElement {
+    pub(super) fn cached_box<V: crate::Render>(
+        view: &crate::Entity<V>,
+        px_size: f32,
+    ) -> crate::AnyElement {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()
@@ -12667,7 +13016,7 @@ mod tests {
         let renders = Rc::new(Cell::new(0));
         let rollback = Rc::new(Cell::new(false));
         let keep = Rc::new(Cell::new(true));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (renders, rollback, keep) = (renders.clone(), rollback.clone(), keep.clone());
             move |_, cx| {
                 let leaf = fn_view(cx, move |_, _| {
@@ -12687,7 +13036,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12697,7 +13046,7 @@ mod tests {
         // Roll back a pass that reused `leaf`, then re-attach it on retry (must reuse without re-rendering).
         rollback.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12707,7 +13056,7 @@ mod tests {
         // Another reuse frame must not panic with stale LineLayoutIndex ranges.
         rollback.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(renders.get(), 1);
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -12718,7 +13067,7 @@ mod tests {
         rollback.set(true);
         keep.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.quads.len(), 0);
             let _ = window.rendered_frame.oracle_snapshot();
@@ -12730,7 +13079,7 @@ mod tests {
         let renders = Rc::new(Cell::new(0));
         let show_panel = Rc::new(Cell::new(true));
         let tick = Rc::new(Cell::new(0usize));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (renders, show_panel, tick) = (renders.clone(), show_panel.clone(), tick.clone());
             move |_, cx| {
                 let panel = fn_view(cx, move |_, _| {
@@ -12754,14 +13103,14 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         let initial_nodes = cx.update(|window, _| window.layout_node_count());
         assert!(initial_nodes >= 8);
 
         for next_tick in 1..=3 {
             tick.set(next_tick);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(renders.get(), 1);
             assert_eq!(
                 cx.update(|window, _| window.layout_node_count()),
@@ -12774,14 +13123,14 @@ mod tests {
         for _ in 0..2 {
             tick.set(tick.get() + 1);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_frame();
         }
         assert!(cx.update(|window, _| window.layout_node_count()) < initial_nodes);
     }
 
     #[gpui::test]
     fn dispatch_queries_during_render_and_prepaint_see_committed_frame(cx: &mut TestAppContext) {
-        let (root, win_cx) = cx.add_window_view(|_, _| {
+        let (root, mut win_cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|window, _| {
                 let _ = window.context_stack();
                 div()
@@ -12790,9 +13139,9 @@ mod tests {
                     .into_any_element()
             }))
         });
-        win_cx.run_until_parked();
-        root.update(win_cx, |_, cx| cx.notify());
-        win_cx.run_until_parked();
+        win_cx.run_frame();
+        root.update(&mut win_cx, |_, cx| cx.notify());
+        win_cx.run_frame();
 
         // Focused window: render- and prepaint-time queries still see the committed frame's
         // focus chain, key context, and context-scoped keybindings.
@@ -12807,7 +13156,7 @@ mod tests {
         let saw_contains_focused = Rc::new(Cell::new(false));
         let saw_context = Rc::new(Cell::new(false));
         let saw_bindings = Rc::new(Cell::new(false));
-        let (focused_root, focused_cx) = cx.add_window_view({
+        let (focused_root, mut focused_cx) = cx.add_window_view({
             let (saw_contains, saw_context, saw_bindings) = (
                 saw_contains_focused.clone(),
                 saw_context.clone(),
@@ -12817,11 +13166,11 @@ mod tests {
                 let parent_focus = cx.focus_handle();
                 let child_focus = cx.focus_handle();
                 window.focus(&child_focus, cx);
-                FnView(Box::new(move |window, _| {
+                FnView(Box::new(move |window, cx| {
                     saw_bindings.set(
-                        !window.bindings_for_action(&ScopedAction).is_empty()
+                        !window.bindings_for_action(&ScopedAction, cx).is_empty()
                             && window
-                                .highest_precedence_binding_for_action(&ScopedAction)
+                                .highest_precedence_binding_for_action(&ScopedAction, cx)
                                 .is_some(),
                     );
                     let (pf, sc, sctx) = (
@@ -12849,9 +13198,9 @@ mod tests {
                 }))
             }
         });
-        focused_cx.run_until_parked();
-        focused_root.update(focused_cx, |_, cx| cx.notify());
-        focused_cx.run_until_parked();
+        focused_cx.run_frame();
+        focused_root.update(&mut focused_cx, |_, cx| cx.notify());
+        focused_cx.run_frame();
         assert!(saw_contains_focused.get());
         assert!(saw_context.get());
         assert!(saw_bindings.get());
@@ -12863,7 +13212,7 @@ mod tests {
         let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 8, 8));
         let pings = Rc::new(Cell::new(0));
         let hidden = Rc::new(Cell::new(false));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (image, pings, hidden) = (image.clone(), pings.clone(), hidden.clone());
             move |window, cx| {
                 let focus = cx.focus_handle();
@@ -12886,7 +13235,7 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
@@ -12894,18 +13243,18 @@ mod tests {
         // Hiding the ancestor must clear cached action listeners and re-upload dropped images on show.
         hidden.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 1);
 
         cx.update(|window, _| window.drop_image(image.clone()).unwrap());
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&image)));
 
         hidden.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
     }
 
@@ -12915,7 +13264,7 @@ mod tests {
         let speculate = Rc::new(Cell::new(false));
         let focus_holder: Rc<RefCell<Option<FocusHandle>>> = Rc::default();
         let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (inits, speculate) = (inits.clone(), speculate.clone());
             let (focus_holder, leaf_holder) = (focus_holder.clone(), leaf_holder.clone());
             move |window, cx| {
@@ -12943,18 +13292,18 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
 
         speculate.set(true);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         let focus = focus_holder.borrow().clone().unwrap();
         assert!(cx.update(|window, cx| focus.contains_focused(window, cx)));
 
         let leaf = leaf_holder.borrow().clone().unwrap();
         leaf.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(inits.get(), 1);
     }
 
@@ -13036,7 +13385,7 @@ mod tests {
         });
 
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(child.read(cx).renders, 2, "both copies render once");
             assert_eq!(sibling.read(cx).renders, 1);
         })
@@ -13045,7 +13394,7 @@ mod tests {
         // Notifying the root replays every cache without re-rendering any copy.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(child.read(cx).renders, 2, "root notify replays both caches");
             assert_eq!(sibling.read(cx).renders, 1);
         })
@@ -13055,7 +13404,7 @@ mod tests {
         // unrelated sibling stays cached.
         cx.update(|cx| child.update(cx, |_, cx| cx.notify()));
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 child.read(cx).renders,
                 4,
@@ -13075,7 +13424,7 @@ mod tests {
         let color = Rc::new(Cell::new(crate::blue()));
         let show_second = Rc::new(Cell::new(true));
         let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (color, show_second, leaf_holder) =
                 (color.clone(), show_second.clone(), leaf_holder.clone());
             move |_, cx| {
@@ -13096,11 +13445,11 @@ mod tests {
                 }))
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         show_second.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         color.set(crate::red());
         leaf_holder
@@ -13108,11 +13457,291 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::red().into()
         );
+    }
+
+    /// Draws `leaf` in every wrapper, cached or not.
+    fn copies_of(
+        leaf: &crate::Entity<FnView>,
+        cached: bool,
+        wrappers: impl IntoIterator<Item = crate::Div>,
+    ) -> crate::AnyElement {
+        div()
+            .children(wrappers.into_iter().map(|wrapper| {
+                wrapper.child(if cached {
+                    cached_box(leaf, 20.)
+                } else {
+                    div().size(px(20.)).child(leaf.clone()).into_any_element()
+                })
+            }))
+            .into_any_element()
+    }
+
+    // Regression test for #1189.
+    #[gpui::test]
+    fn copies_of_a_cached_view_draw_like_uncached_ones(cx: &mut TestAppContext) {
+        let draw = |cached: bool, cx: &mut TestAppContext| {
+            let clicks = Rc::new(Cell::new(0));
+            let renders = Rc::new(Cell::new(0));
+            let opacities = Rc::new(RefCell::new(Vec::new()));
+            let (root, ref mut cx) = cx.add_window_view({
+                let (clicks, renders, opacities) =
+                    (clicks.clone(), renders.clone(), opacities.clone());
+                move |_, cx| {
+                    let leaf = fn_view(cx, move |_, _| {
+                        renders.set(renders.get() + 1);
+                        let clicks = clicks.clone();
+                        div()
+                            .size_full()
+                            .bg(crate::red())
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                clicks.set(clicks.get() + 1)
+                            })
+                            .into_any_element()
+                    });
+                    FnView(Box::new(move |_, _| {
+                        let opacities = opacities.borrow();
+                        copies_of(
+                            &leaf,
+                            cached,
+                            opacities.iter().map(|&opacity| div().opacity(opacity)),
+                        )
+                    }))
+                }
+            });
+
+            let mut frames = Vec::new();
+            for next_opacities in [
+                &[0.5, 0.2][..],
+                &[0.5, 0.2],
+                &[0.5, 0.2, 0.7],
+                &[0.5, 0.2, 0.7],
+                &[0.2, 0.7],
+                &[0.2],
+                &[0.2, 0.7],
+            ] {
+                *opacities.borrow_mut() = next_opacities.to_vec();
+                let renders_before = renders.get();
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_frame();
+                let rendered = renders.get() - renders_before;
+
+                let clicks_per_copy = (0..3)
+                    .map(|ix| {
+                        clicks.set(0);
+                        let position = point(px(10.), px(10. + 20. * ix as f32));
+                        cx.simulate_click(position, crate::Modifiers::none());
+                        clicks.get()
+                    })
+                    .collect::<Vec<_>>();
+                let quads = cx.update(|window, _| {
+                    let _ = window.rendered_frame.oracle_snapshot();
+                    let quads = window.rendered_frame.scene.quads.iter();
+                    quads
+                        .map(|quad| (quad.bounds, quad.background))
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(quads.len(), next_opacities.len());
+                frames.push(((quads, clicks_per_copy), rendered));
+            }
+            frames.into_iter().unzip::<_, _, Vec<_>, Vec<_>>()
+        };
+
+        let (uncached, _) = draw(false, cx);
+        let (cached, renders) = draw(true, cx);
+        assert_eq!(cached, uncached);
+        assert_eq!(
+            [renders[1], renders[2], renders[3]],
+            [0, 1, 0],
+            "unchanged copies are reused"
+        );
+    }
+
+    #[gpui::test]
+    fn overlapping_copies_of_a_cached_view_keep_their_nested_views_apart(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let clip = Rc::new(Cell::new(50.));
+        let (root, ref mut cx) = cx.add_window_view({
+            let (clicks, clip) = (clicks.clone(), clip.clone());
+            move |_, cx| {
+                let leaf = fn_view(cx, move |_, _| {
+                    let clicks = clicks.clone();
+                    div()
+                        .size_full()
+                        .bg(crate::red())
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        })
+                        .into_any_element()
+                });
+                let panel = fn_view(cx, move |_, _| {
+                    div()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(cached_box(&leaf, 20.))
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    let clipped = |size: f32| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(size))
+                            .overflow_hidden()
+                    };
+                    // Changing the clip redraws only one panel. The leaf inside it still has the
+                    // same bounds and mask as the one in the reused panel.
+                    copies_of(&panel, true, [clipped(50.), clipped(clip.get())])
+                }))
+            }
+        });
+
+        for next_clip in [50., 50., 60., 60., 50.] {
+            clip.set(next_clip);
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_frame();
+            clicks.set(0);
+            cx.simulate_click(point(px(10.), px(10.)), crate::Modifiers::none());
+            assert_eq!(clicks.get(), 2, "each copy handles the click once");
+            cx.update(|window, _| {
+                assert_eq!(window.rendered_frame.scene.quads.len(), 2);
+                let _ = window.rendered_frame.oracle_snapshot();
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn nested_views_stay_apart_when_only_some_copies_are_cached(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum Mount {
+            Cached,
+            Uncached,
+        }
+        use Mount::{Cached, Uncached};
+
+        for deferred in [false, true] {
+            let clicks = Rc::new(Cell::new(0));
+            let keys = Rc::new(RefCell::new(Vec::new()));
+            let mounts = Rc::new(RefCell::new(Vec::new()));
+            let (root, ref mut cx) = cx.add_window_view({
+                let (clicks, keys, mounts) = (clicks.clone(), keys.clone(), mounts.clone());
+                move |window, cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    let leaf = fn_view(cx, move |_, _| {
+                        let clicks = clicks.clone();
+                        div()
+                            .size_full()
+                            .track_focus(&focus)
+                            .bg(crate::red())
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                clicks.set(clicks.get() + 1)
+                            })
+                            .into_any_element()
+                    });
+                    let panel = fn_view(cx, move |_, _| {
+                        let leaf = cached_box(&leaf, 20.);
+                        let content = if deferred {
+                            crate::deferred(leaf).into_any_element()
+                        } else {
+                            leaf
+                        };
+                        div().size(px(20.)).child(content).into_any_element()
+                    });
+                    FnView(Box::new(move |_, _| {
+                        let mounts = mounts.borrow().clone();
+                        div()
+                            .children(mounts.into_iter().enumerate().map(|(ix, mount)| {
+                                let keys = keys.clone();
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size(px(20.))
+                                    .on_key_down(move |_, _, _| keys.borrow_mut().push(ix))
+                                    .child(match mount {
+                                        Cached => cached_box(&panel, 20.),
+                                        Uncached => panel.clone().into_any_element(),
+                                    })
+                            }))
+                            .into_any_element()
+                    }))
+                }
+            });
+
+            for next_mounts in [
+                &[Cached][..],
+                &[Uncached, Cached],
+                &[Cached, Uncached],
+                &[Cached, Uncached],
+                &[Cached],
+                &[Cached],
+                &[Cached, Uncached, Cached],
+                &[Uncached, Cached],
+                &[Uncached],
+                &[Cached],
+            ] {
+                *mounts.borrow_mut() = next_mounts.to_vec();
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_frame();
+                cx.update(|window, _| {
+                    let _ = window.rendered_frame.oracle_snapshot();
+                    assert_eq!(window.rendered_frame.scene.quads.len(), next_mounts.len());
+                });
+
+                clicks.set(0);
+                cx.simulate_click(point(px(10.), px(10.)), crate::Modifiers::none());
+                assert_eq!(clicks.get(), next_mounts.len());
+
+                keys.borrow_mut().clear();
+                cx.simulate_keystrokes("a");
+                assert_eq!(
+                    keys.borrow().len(),
+                    1,
+                    "{next_mounts:?}, deferred: {deferred}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn removing_a_copy_of_a_cached_view_keeps_the_state_of_the_others(cx: &mut TestAppContext) {
+        let states_created = Rc::new(Cell::new(0));
+        let copies = Rc::new(Cell::new(2));
+        let leaf_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
+        let (root, ref mut cx) = cx.add_window_view({
+            let (states_created, copies, leaf_holder) =
+                (states_created.clone(), copies.clone(), leaf_holder.clone());
+            move |_, cx| {
+                let leaf = fn_view(cx, move |window, cx| {
+                    let states_created = states_created.clone();
+                    let _ = window.use_keyed_state("state", cx, |_, _| {
+                        states_created.set(states_created.get() + 1);
+                    });
+                    div().size_full().into_any_element()
+                });
+                *leaf_holder.borrow_mut() = Some(leaf.clone());
+                FnView(Box::new(move |_, _| {
+                    copies_of(&leaf, true, (0..copies.get()).map(|_| div()))
+                }))
+            }
+        });
+        cx.run_frame();
+        assert_eq!(states_created.get(), 2, "each copy has its own state");
+
+        copies.set(1);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+
+        let leaf = leaf_holder.borrow().clone().unwrap();
+        leaf.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
+        assert_eq!(states_created.get(), 2);
     }
 
     #[gpui::test]
@@ -13122,7 +13751,7 @@ mod tests {
         let has_group = Rc::new(Cell::new(false));
         let cache_parent = Rc::new(Cell::new(true));
         let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let (child_renders, unrelated_renders, has_group, cache_parent, parent_holder) = (
                 child_renders.clone(),
                 unrelated_renders.clone(),
@@ -13162,8 +13791,10 @@ mod tests {
                 }))
             }
         });
+        // Entering the window redraws it without the cache.
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
+        let initial_unrelated_renders = unrelated_renders.get();
 
         // 1. Absent -> present: adding `.group("g")` on the parent invalidates `child` so it binds.
         has_group.set(true);
@@ -13172,8 +13803,8 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert_eq!(unrelated_renders.get(), 1);
+        cx.run_frame();
+        assert_eq!(unrelated_renders.get(), initial_unrelated_renders);
         let child_renders_after_bind = child_renders.get();
 
         // 2. Parent redraws with a fresh group HitboxId: `child` reuses & rebinds in place.
@@ -13182,12 +13813,12 @@ mod tests {
             .clone()
             .unwrap()
             .update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert_eq!(unrelated_renders.get(), 1);
+        cx.run_frame();
+        assert_eq!(unrelated_renders.get(), initial_unrelated_renders);
         assert_eq!(child_renders.get(), child_renders_after_bind);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13195,13 +13826,13 @@ mod tests {
 
         // 3. Cached -> uncached parent at identical bounds: `child` still rebinds its listener.
         cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         cache_parent.set(false);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
@@ -13211,7 +13842,7 @@ mod tests {
     #[gpui::test]
     fn cached_view_preserves_a11y_nodes_when_active(cx: &mut TestAppContext) {
         let parent_holder: Rc<RefCell<Option<crate::Entity<FnView>>>> = Rc::default();
-        let (_, cx) = cx.add_window_view({
+        let (_, ref mut cx) = cx.add_window_view({
             let parent_holder = parent_holder.clone();
             move |_, cx| {
                 let child = fn_view(cx, |_, _| {
@@ -13235,7 +13866,7 @@ mod tests {
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         let initial_count =
             cx.update(|window, _| window.last_a11y_tree_update().unwrap().nodes.len());
@@ -13255,7 +13886,7 @@ mod tests {
 
     #[gpui::test]
     fn deferred_draw_inside_tooltip_does_not_panic(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (_, mut cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
                 div()
                     .id("hover-target")
@@ -13273,12 +13904,55 @@ mod tests {
             }))
         });
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
         );
+    }
+
+    #[gpui::test]
+    fn tooltip_that_fits_on_neither_side_of_the_pointer_stays_against_the_far_edge(
+        cx: &mut TestAppContext,
+    ) {
+        for (tooltip_size, expected_origin) in [
+            // Fits after the pointer.
+            (size(px(100.), px(100.)), point(px(251.), px(151.))),
+            // Fits in the window, but on neither side of the pointer.
+            (size(px(400.), px(300.)), point(px(200.), px(100.))),
+            // Larger than the window.
+            (size(px(700.), px(500.)), point(px(0.), px(0.))),
+        ] {
+            let (_, mut cx) = cx.add_window_view(|_, _| {
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .id("hover-target")
+                        .size_full()
+                        .tooltip(move |_, cx| {
+                            fn_view(cx, move |_, _| {
+                                div()
+                                    .w(tooltip_size.width)
+                                    .h(tooltip_size.height)
+                                    .into_any_element()
+                            })
+                            .into()
+                        })
+                        .into_any_element()
+                }))
+            });
+            cx.simulate_resize(size(px(600.), px(400.)));
+            cx.run_until_parked();
+            cx.simulate_mouse_move(point(px(250.), px(150.)), None, crate::Modifiers::default());
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert_eq!(
+                cx.update(|window, _| window.tooltip_bounds.as_ref().unwrap().bounds),
+                Bounds::new(expected_origin, tooltip_size)
+            );
+        }
     }
 }
 
@@ -13307,7 +13981,7 @@ mod inspector_tests {
                 let root = root.downcast::<InspectorTestRoot>().expect("test root");
                 let child_widths = root.read(cx).child.read(cx).child_widths.clone();
                 window.toggle_inspector(cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(child_widths.borrow().as_slice(), &[px(10.); 3]);
                 let path = window
                     .rendered_frame
@@ -13331,7 +14005,7 @@ mod inspector_tests {
                     .expect("middle sibling is pickable")
                     .bounds
                     .center();
-                window.simulate_mouse_move(position, cx);
+                window.dispatch_mouse_move(position, cx);
                 window.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         position,
@@ -13361,7 +14035,7 @@ mod inspector_tests {
                         .active_element_id(),
                     Some(&selected_id)
                 );
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 window.with_inspector_state::<DivInspectorState, _>(
                     Some(&selected_id),
                     cx,
@@ -13375,7 +14049,7 @@ mod inspector_tests {
                     },
                 );
                 window.refresh();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(
                     child_widths.borrow().as_slice(),
                     &[px(10.), px(25.), px(10.)]
@@ -13388,6 +14062,40 @@ mod inspector_tests {
                 .expect("close inspector");
             assert_closed_inspector(windows[0].into(), cx);
         }
+    }
+
+    #[gpui::test]
+    fn page_scroll_picks_one_layer_per_page(cx: &mut TestAppContext) {
+        struct NestedLayers;
+
+        impl Render for NestedLayers {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (0..6).fold(div().size(px(50.)), |child, _| {
+                    div().size(px(50.)).child(child)
+                })
+            }
+        }
+
+        let window = cx.add_window(|_, _| NestedLayers);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.toggle_inspector(cx);
+            window.draw(cx);
+            let position = point(px(25.), px(25.));
+            window.dispatch_mouse_move(position, cx);
+            for (pages, expected_depth) in [(1., 1.), (1., 2.), (-1., 1.)] {
+                window.dispatch_event(
+                    PlatformInput::Scroll(crate::ScrollEvent {
+                        position,
+                        delta: crate::ScrollDelta::Pages(point(0., pages)),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let inspector = window.inspector.as_ref().expect("open inspector");
+                assert_eq!(inspector.read(cx).pick_depth, Some(expected_depth));
+            }
+        })
+        .expect("scroll through the layers under the cursor");
     }
 
     struct InspectorTestRoot {
@@ -13424,8 +14132,8 @@ mod inspector_tests {
 
     fn assert_closed_inspector(window: AnyWindowHandle, cx: &mut TestAppContext) {
         cx.update_window(window, |root, window, cx| {
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
+            window.draw(cx);
             let root = root.downcast::<InspectorTestRoot>().expect("test root");
             assert_eq!(
                 root.read(cx)
@@ -13443,5 +14151,86 @@ mod inspector_tests {
             assert_eq!(window.rendered_frame.inspector_hitboxes.capacity(), 0);
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod window_handle_root_tests {
+    use crate::{
+        App, AppAccessError, AppContext as _, Context, Empty, Render, TestAppContext, Window,
+        WindowHandle,
+    };
+
+    struct Root(u32);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+            Empty
+        }
+    }
+
+    fn assert_root_lookup_fails<V: Render + 'static>(handle: WindowHandle<V>, cx: &mut App) {
+        assert!(handle.read(cx).is_err());
+        assert!(handle.entity(cx).is_err());
+        assert!(
+            handle
+                .read_with(cx, |_, _| panic!("unexpected root read"))
+                .is_err()
+        );
+        assert!(handle.root(cx).is_err());
+    }
+
+    #[gpui::test]
+    fn root_reads_without_updating(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        let mut async_cx = cx.to_async();
+        cx.read(|cx| {
+            let entity = handle.entity(&async_cx).unwrap();
+            assert_eq!(handle.root(&mut async_cx).unwrap(), entity);
+            assert!(std::ptr::eq(handle.read(cx).unwrap(), entity.read(cx)));
+            assert_eq!(handle.read_with(&async_cx, |root, _| root.0).unwrap(), 42);
+        });
+        cx.update(|_| {
+            let error = handle.root(&mut async_cx).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AppAccessError>(),
+                Some(AppAccessError::Borrowed { .. })
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn root_reads_fail_while_window_is_on_stack(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_root_lookup_fails(handle, cx)
+        })
+        .unwrap();
+        assert_eq!(handle.read_with(cx, |root, _| root.0).unwrap(), 42);
+    }
+
+    #[gpui::test]
+    fn root_reads_fail_after_window_closes(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Root(42));
+        let _other = cx.add_window(|_, _| Empty);
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.update(|cx| assert_root_lookup_fails(handle, cx));
+    }
+
+    #[gpui::test]
+    fn root_reads_use_the_current_root_type(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| Empty);
+        let root = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.replace_root(cx, |_, _| Root(42))
+            })
+            .unwrap();
+        cx.update(|cx| {
+            assert_root_lookup_fails(handle, cx);
+            let handle = WindowHandle::<Root>::new(handle.window_id());
+            assert_eq!(handle.entity(cx).unwrap(), root);
+            assert_eq!(handle.read(cx).unwrap().0, 42);
+        });
     }
 }

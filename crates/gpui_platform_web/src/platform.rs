@@ -1,6 +1,6 @@
 use crate::CanvasFontFallback;
 use crate::clipboard_image::{ClipboardImageType, read_preferred_image};
-use crate::dispatcher::WebDispatcher;
+use crate::dispatcher::{WebDispatcher, WebForegroundSession};
 use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
@@ -11,10 +11,10 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
+    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -32,6 +32,7 @@ use wasm_bindgen::prelude::*;
 pub struct WebPlatform {
     browser_window: web_sys::Window,
     platform_info: gpui::PlatformInfo,
+    _foreground_session: WebForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -171,7 +172,8 @@ impl WebPlatform {
             browser_window.clone(),
             allow_multi_threading,
         ));
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let foreground_session = dispatcher.foreground_session();
+        let foreground_executor = foreground_session.executor().clone();
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
@@ -191,6 +193,7 @@ impl WebPlatform {
         Self {
             browser_window,
             platform_info,
+            _foreground_session: foreground_session,
             foreground_executor,
             text_system,
             active_window: Rc::new(RefCell::new(None)),
@@ -340,6 +343,11 @@ impl Platform for WebPlatform {
                 }
             }
         });
+    }
+
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // A page cannot quit itself.
+        false
     }
 
     fn quit(&self) {
@@ -574,15 +582,21 @@ impl Platform for WebPlatform {
         true
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        None
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => None,
+        }
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         *self.clipboard_image_preferences.borrow_mut() = preferences;
     }
 
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let ClipboardKind::Standard = kind;
         let navigator = self.browser_window.navigator();
         // `navigator.clipboard` is undefined outside secure contexts; probing
         // first avoids a wasm-bindgen abort from invoking a method on
@@ -656,7 +670,8 @@ impl Platform for WebPlatform {
         })
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         if let Some(text) = item.text()
             && let Some(window) = web_sys::window()
         {

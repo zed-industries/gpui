@@ -600,17 +600,15 @@ impl WgpuContext {
         bool,
         TextureFormat,
     )> {
-        let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
-
-        if adapters.is_empty() {
-            anyhow::bail!("No GPU adapters found");
-        }
+        let mut adapters = Self::enumerate_adapters(instance).await?;
 
         if let Some(device_id) = device_id_filter {
             log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
         }
 
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
+        // Such an adapter passes every test below, so only use it when nothing else works.
+        adapters.sort_by_cached_key(|adapter| presents_nothing(adapter, surface));
 
         // Log all available adapters (in sorted order)
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -626,6 +624,10 @@ impl WgpuContext {
             );
         }
 
+        // Applications often run without a logger, so the error has to say why each adapter
+        // was rejected.
+        let mut rejections = String::new();
+
         // Test each adapter by creating a device and configuring the surface
         for adapter in adapters {
             let info = adapter.get_info();
@@ -636,6 +638,10 @@ impl WgpuContext {
                     info.name,
                     info.backend
                 );
+                rejections.push_str(&format!(
+                    "\n- {} ({:?}): skipped because it is a software renderer",
+                    info.name, info.backend
+                ));
                 continue;
             }
 
@@ -648,6 +654,13 @@ impl WgpuContext {
                         info.name,
                         info.backend
                     );
+                    if presents_nothing(&adapter, surface) {
+                        log::warn!(
+                            "{} cannot draw into this window, which may stay black. \
+                             Install Mesa's OpenGL driver (libEGL), or Mesa 24.0.2 or later.",
+                            info.driver_info
+                        );
+                    }
                     return Ok((
                         adapter,
                         device,
@@ -663,11 +676,34 @@ impl WgpuContext {
                         info.backend,
                         e
                     );
+                    // wgpu's validation errors span several lines and end with a newline.
+                    let reason = format!("{e:#}");
+                    rejections.push_str(&format!(
+                        "\n- {} ({:?}): {}",
+                        info.name,
+                        info.backend,
+                        reason.trim_end()
+                    ));
                 }
             }
         }
 
-        anyhow::bail!("No GPU adapter found that can configure the display surface")
+        anyhow::bail!("No GPU adapter found that can configure the display surface:{rejections}")
+    }
+
+    /// Lists the instance's adapters. If there are none, the error says why for each backend.
+    #[cfg(not(target_family = "wasm"))]
+    async fn enumerate_adapters(instance: &wgpu::Instance) -> anyhow::Result<Vec<wgpu::Adapter>> {
+        let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        if adapters.is_empty() {
+            // Enumeration doesn't say why it found nothing, but a failed request does.
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .map_err(|error| anyhow::anyhow!("No GPU adapters found: {error}"))?;
+            adapters.push(adapter);
+        }
+        Ok(adapters)
     }
 
     /// Sort adapters into a single priority order. Tiers (from highest to lowest):
@@ -847,6 +883,43 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
     )
 }
 
+/// Whether frames that `adapter` presents to `surface` never reach the window, although
+/// configuring the surface and presenting both succeed.
+///
+/// Unless an X11 server offers DRI3 and shared-memory pixmaps, Mesa's software Vulkan driver
+/// sends it frames with `PutImage`. Before Mesa 24.0.2 it always gave them a depth of 24,
+/// which the server rejects for GPUI's windows with a depth of 32. The driver reports no
+/// opaque alpha mode for windows with an alpha channel, and always reports one on Wayland.
+///
+/// Fixed by <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/27605>.
+/// Remove this workaround once GPUI drops support for systems with an older Mesa, such as
+/// Ubuntu 22.04 and Debian 12.
+#[cfg(not(target_family = "wasm"))]
+fn presents_nothing(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>) -> bool {
+    is_old_software_vulkan(&adapter.get_info())
+        && !surface
+            .get_capabilities(adapter)
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::Opaque)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_old_software_vulkan(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && info.driver == "llvmpipe"
+        && mesa_version(&info.driver_info).is_some_and(|version| version < [24, 0, 2])
+}
+
+/// Reads the version out of a driver description such as `Mesa 23.2.1-1ubuntu3.1 (LLVM 15.0.7)`.
+#[cfg(not(target_family = "wasm"))]
+fn mesa_version(driver_info: &str) -> Option<[u32; 3]> {
+    let version = driver_info.strip_prefix("Mesa ")?;
+    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let mut parts = version[..end.unwrap_or(version.len())].split('.');
+    let mut part = || parts.next()?.parse().ok();
+    Some([part()?, part()?, part()?])
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -884,9 +957,12 @@ fn vulkan_choice_is_final(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
-        vulkan_choice_is_final,
+        CompositorGpuHint, DeviceErrorState, WgpuContext, gl_supports_instance_buffers,
+        is_old_software_vulkan, mesa_version, parse_pci_id, vulkan_choice_is_final,
     };
+    use crate::WgpuSurfaceConfig;
+    use gpui::{DevicePixels, size};
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle};
 
     #[test]
     fn gl_requires_texture_instances_for_16_byte_only_bindings() {
@@ -897,6 +973,33 @@ mod tests {
         assert!(gl_supports_instance_buffers(
             storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
         ));
+    }
+
+    #[test]
+    fn only_old_mesa_software_vulkan_is_a_last_resort() {
+        let old = |backend, driver: &str, driver_info: &str| {
+            is_old_software_vulkan(&wgpu::AdapterInfo {
+                backend,
+                driver: driver.into(),
+                driver_info: driver_info.into(),
+                ..adapter_info(wgpu::DeviceType::Cpu, 0x10005, 0)
+            })
+        };
+        let ubuntu_22_04 = "Mesa 23.2.1-1ubuntu3.1~22.04.4 (LLVM 15.0.7)";
+        assert!(old(wgpu::Backend::Vulkan, "llvmpipe", ubuntu_22_04));
+        assert!(old(wgpu::Backend::Vulkan, "llvmpipe", "Mesa 24.0.1"));
+        assert!(!old(wgpu::Backend::Vulkan, "llvmpipe", "Mesa 24.0.2"));
+        assert!(!old(wgpu::Backend::Vulkan, "radv", ubuntu_22_04));
+        assert!(!old(wgpu::Backend::Gl, "llvmpipe", ubuntu_22_04));
+    }
+
+    #[test]
+    fn mesa_versions_are_read_from_the_driver_info() {
+        assert_eq!(mesa_version("Mesa 22.3.6 (LLVM 15.0.6)"), Some([22, 3, 6]));
+        assert_eq!(mesa_version("Mesa 24.0.2"), Some([24, 0, 2]));
+        assert_eq!(mesa_version("Mesa 24.0.0-rc2 (git-1234)"), Some([24, 0, 0]));
+        assert_eq!(mesa_version("550.54.14"), None);
+        assert_eq!(mesa_version("Mesa"), None);
     }
 
     #[test]
@@ -975,6 +1078,80 @@ mod tests {
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
         assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+    }
+
+    /// An instance with only wgpu's no-op backend. When enabled, the backend lists one software
+    /// adapter, which can't present to any surface.
+    fn noop_instance(enable: bool) -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable,
+                    device_type: Some(wgpu::DeviceType::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        })
+    }
+
+    fn noop_surface(instance: &wgpu::Instance) -> wgpu::Surface<'static> {
+        // SAFETY: The instance only has the no-op backend, which never reads the handles.
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Web(WebDisplayHandle::new())),
+                raw_window_handle: RawWindowHandle::Web(WebWindowHandle::new(0)),
+            })
+        }
+        .unwrap()
+    }
+
+    const SURFACE_CONFIG: WgpuSurfaceConfig = WgpuSurfaceConfig {
+        size: size(DevicePixels(1), DevicePixels(1)),
+        transparent: false,
+        preferred_present_mode: None,
+    };
+
+    #[test]
+    fn selection_error_says_why_each_adapter_failed() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): no compatible surface formats"
+        );
+    }
+
+    #[test]
+    fn selection_error_lists_skipped_software_adapters() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new_rejecting_software(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): skipped because it is a software renderer"
+        );
+    }
+
+    #[test]
+    fn selection_error_says_why_backends_have_no_adapters() {
+        let error = gpui::block_on(WgpuContext::enumerate_adapters(&noop_instance(false)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("No GPU adapters found: "), "{error}");
+        assert!(error.contains("noop not explicitly enabled"), "{error}");
     }
 
     #[test]

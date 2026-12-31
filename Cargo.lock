@@ -60,7 +60,7 @@ dependencies = [
  "accesskit_atspi_common",
  "async-channel",
  "async-executor",
- "async-task",
+ "async-task 4.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "atspi",
  "futures-lite",
  "futures-util",
@@ -347,7 +347,7 @@ version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
 dependencies = [
- "async-task",
+ "async-task 4.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "concurrent-queue",
  "fastrand",
  "futures-lite",
@@ -405,7 +405,7 @@ dependencies = [
  "async-io",
  "async-lock",
  "async-signal",
- "async-task",
+ "async-task 4.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "blocking",
  "cfg-if",
  "event-listener",
@@ -447,6 +447,11 @@ name = "async-task"
 version = "4.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
+
+[[package]]
+name = "async-task"
+version = "4.8.0"
+source = "git+https://github.com/Veykril/async-task?rev=e91a66cfe9fbdbebe189d86a30d7957cececdc71#e91a66cfe9fbdbebe189d86a30d7957cececdc71"
 
 [[package]]
 name = "async-trait"
@@ -687,7 +692,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a70e4329df6cb94385eed412ec92375c3cdd8a6e502493d1229b6414e4036dfa"
 dependencies = [
  "async-channel",
- "async-task",
+ "async-task 4.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "futures-io",
  "futures-lite",
  "piper",
@@ -2103,6 +2108,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2145,7 +2156,6 @@ dependencies = [
  "anyhow",
  "async-channel",
  "async-io",
- "async-task",
  "async-tungstenite",
  "backtrace",
  "bitflags",
@@ -2178,6 +2188,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff",
  "libc",
+ "libtest-mimic",
  "log",
  "lyon_extra",
  "lyon_path",
@@ -2186,7 +2197,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "objc2-metal 0.3.2",
- "parking",
  "parking_lot 0.13.0",
  "pin-project",
  "pollster 1.0.3",
@@ -2215,10 +2225,8 @@ dependencies = [
  "url",
  "usvg",
  "uuid",
- "waker-fn",
  "wasm-bindgen",
  "web-sys",
- "web-time",
  "windows",
 ]
 
@@ -2231,6 +2239,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+ "trybuild",
 ]
 
 [[package]]
@@ -2298,7 +2307,6 @@ name = "gpui_platform_apple"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "async-task",
  "block2 0.6.2",
  "core-foundation",
  "core-foundation-sys",
@@ -2307,10 +2315,13 @@ dependencies = [
  "dispatch2",
  "futures",
  "gpui",
+ "gpui_platform_apple",
  "gpui_util",
  "libc",
+ "libtest-mimic",
  "log",
  "mach2",
+ "memmap2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-text",
@@ -2408,7 +2419,6 @@ dependencies = [
  "gpui-macros",
  "gpui_platform_apple",
  "gpui_renderer_metal",
- "gpui_scheduler",
  "gpui_util",
  "inventory",
  "libtest-mimic",
@@ -2442,7 +2452,6 @@ dependencies = [
  "gpui",
  "gpui_http_client",
  "gpui_renderer_wgpu",
- "gpui_scheduler",
  "gpui_util",
  "js-sys",
  "log",
@@ -2473,7 +2482,6 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "gpui_renderer_d3d11",
- "gpui_scheduler",
  "gpui_util",
  "image",
  "itertools 0.14.0",
@@ -2565,13 +2573,20 @@ dependencies = [
 name = "gpui_scheduler"
 version = "0.3.0"
 dependencies = [
- "async-task",
+ "async-task 4.8.0 (git+https://github.com/Veykril/async-task?rev=e91a66cfe9fbdbebe189d86a30d7957cececdc71)",
  "backtrace",
  "blocking",
+ "criterion",
  "flume",
  "futures",
+ "gpui_bench_metrics",
+ "gpui_util",
+ "indexmap",
  "parking_lot 0.13.0",
+ "proptest",
  "rand 0.9.5",
+ "spin 0.10.1",
+ "static_assertions",
  "web-time",
 ]
 
@@ -5531,6 +5546,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
+name = "target-tuple"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
 name = "tauri-winrt-notification"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5822,6 +5843,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "trybuild"
+version = "1.0.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bd7cc68bc02c186badf1590aeb00882eb8349d397f952517ffb4d2273d38db1"
+dependencies = [
+ "glob",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "target-tuple",
+ "termcolor",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6049,12 +6085,6 @@ checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "waker-fn"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
 
 [[package]]
 name = "walkdir"
@@ -6847,7 +6877,7 @@ dependencies = [
  "async-lock",
  "async-process",
  "async-recursion",
- "async-task",
+ "async-task 4.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "async-trait",
  "blocking",
  "enumflags2",

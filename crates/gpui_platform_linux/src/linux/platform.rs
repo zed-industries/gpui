@@ -18,21 +18,19 @@ use ashpd::desktop::{
     Request,
     inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
-use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel::Sender};
 use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
-use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
-};
+use crate::linux::{Backend, DisplayConnection, LinuxDispatcher, select_backend};
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
+    Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession, GraphicalEnvironment,
+    HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, WindowAppearance,
+    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -46,6 +44,8 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+
+#[cfg(feature = "keyring")]
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -78,11 +78,12 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
 pub(crate) struct LinuxCommon {
+    foreground_session: Rc<ForegroundSession<Coalesced>>,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -91,6 +92,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
+    app_id: Option<String>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
@@ -116,24 +118,28 @@ impl LinuxCommon {
         signal: LoopSignal,
     ) -> (
         Self,
-        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::ping::PingSource,
         calloop::channel::Channel<SystemPowerEvent>,
     ) {
-        let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
+        let (main_ping, main_source) =
+            calloop::ping::make_ping().expect("Failed to create a Ping.");
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
-            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            feature = "text-system" => LinuxTextSystem::new("IBM Plex Sans"),
             _ => LinuxTextSystem::new(),
         });
 
         let callbacks = PlatformHandlers::default();
 
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
-
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let dispatcher = Arc::new(LinuxDispatcher::new());
+        let foreground_session = Rc::new(ForegroundSession::with_wake(dispatcher, move || {
+            main_ping.ping();
+        }));
+        let foreground_executor = foreground_session.executor();
 
         let common = LinuxCommon {
+            foreground_session,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -142,6 +148,7 @@ impl LinuxCommon {
             text_scale_factor: 1.0,
             callbacks,
             signal,
+            app_id: None,
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
@@ -154,7 +161,7 @@ impl LinuxCommon {
             after_runnable: None,
         };
 
-        (common, main_receiver, power_receiver)
+        (common, main_source, power_receiver)
     }
 
     pub(crate) fn start_power_listener(&mut self) {
@@ -176,33 +183,34 @@ impl LinuxCommon {
     pub(crate) fn register_sources(
         common: &Rc<RefCell<Self>>,
         loop_handle: &calloop::LoopHandle<'static, ()>,
-        main_receiver: PriorityQueueCalloopReceiver<RunnableVariant>,
+        main_source: calloop::ping::PingSource,
         power_receiver: calloop::channel::Channel<SystemPowerEvent>,
-    ) -> anyhow::Result<()> {
-        loop_handle
-            .insert_source(main_receiver, {
+    ) -> anyhow::Result<Vec<RegistrationToken>> {
+        let session = common.borrow().foreground_session.clone();
+        let main_token = loop_handle
+            .insert_source(main_source, {
                 let loop_handle = loop_handle.clone();
                 let common = common.clone();
-                move |event, _, _| {
-                    if let calloop::channel::Event::Msg(runnable) = event {
-                        let common = common.clone();
-                        loop_handle.insert_idle(move |_| {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            gpui::profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            gpui::profiler::save_task_timing();
-
+                move |(), &mut (), _| {
+                    let common = common.clone();
+                    let session = session.clone();
+                    loop_handle.insert_idle(move |_| {
+                        let pending = session.pending_turns();
+                        for _ in 0..pending {
+                            if !session.turn() {
+                                break;
+                            }
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
                             }
-                        });
-                    }
+                        }
+                        session.rearm_or_wake();
+                    });
                 }
             })
             .map_err(|error| anyhow!("failed to register foreground executor: {error}"))?;
-        loop_handle
+        let power_token = loop_handle
             .insert_source(power_receiver, {
                 let common = common.clone();
                 move |event, _, _| {
@@ -212,7 +220,7 @@ impl LinuxCommon {
                 }
             })
             .map_err(|error| anyhow!("failed to register power listener: {error}"))?;
-        Ok(())
+        Ok(vec![main_token, power_token])
     }
 
     /// Runs the app's power callback, without `common` borrowed, since the callback
@@ -286,6 +294,7 @@ pub(crate) struct LinuxPlatform {
     /// The event loop, until `run` takes it.
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
+    registrations: Vec<RegistrationToken>,
     connection: RefCell<DisplayConnection>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
@@ -313,6 +322,12 @@ struct StartupEnvironment {
     wayland_socket: Option<std::os::unix::net::UnixStream>,
 }
 
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    DisplayConnection::Headless(HeadlessWindows::new(
+        common.borrow().foreground_executor.clone(),
+    ))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -325,14 +340,17 @@ impl LinuxPlatform {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
-        LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
-            .expect("failed to register Linux event sources");
+        let registrations =
+            LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
+                .expect("failed to register Linux event sources");
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            registrations,
+            connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -340,6 +358,19 @@ impl LinuxPlatform {
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
         }
+    }
+
+    /// Creates a platform that is already connected to the display server the process
+    /// environment names, for opening windows without calling `run`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the environment names no supported display server or it can't be reached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn connected_for_visual_test() -> Self {
+        let platform = Self::new(WindowingModes::WAYLAND | WindowingModes::X11);
+        platform.connect_initially();
+        platform
     }
 
     /// Connects in the initial mode, before the app finishes launching.
@@ -478,7 +509,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -550,19 +581,32 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(headless_connection(&self.common));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
+        for token in std::mem::take(&mut self.registrations) {
+            self.loop_handle.remove(token);
+        }
+        let foreground_session = {
+            let mut common = self.common.borrow_mut();
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            common.power_event_listener.take();
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            common.power_mode_listener.take();
+            common.after_runnable.take();
+            common.foreground_session.clone()
+        };
+        foreground_session.close();
     }
 }
 
 impl Platform for LinuxPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
-            os: if cfg!(target_os = "freebsd") {
-                gpui::OperatingSystem::FreeBsd
-            } else {
-                gpui::OperatingSystem::Linux
+            os: std::cfg_select! {
+                target_os = "freebsd" => gpui::OperatingSystem::FreeBsd,
+                target_os = "illumos" => gpui::OperatingSystem::Illumos,
+                target_os = "linux" => gpui::OperatingSystem::Linux,
             },
             target: gpui::PlatformTarget::Native,
         }
@@ -665,8 +709,20 @@ impl Platform for LinuxPlatform {
         crate::linux::wait_for_clipboard_handovers();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Queueing on the foreground executor orders `quit` behind foreground tasks spawned
+        // earlier, matching macOS and Windows.
+        let (executor, signal) =
+            self.with_common(|common| (common.foreground_executor.clone(), common.signal.clone()));
+        executor
+            .spawn(async move {
+                signal.stop();
+            })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -767,7 +823,14 @@ impl Platform for LinuxPlatform {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let window_bounds = options.window_bounds;
-        let window = self.connection.borrow().open_window(handle, options)?;
+        let appearance = self.window_appearance();
+        let connection = self.connection.borrow();
+        let window = connection.open_window(handle, options, appearance)?;
+        if connection.is_headless() {
+            // Headless windows open in the requested state.
+            return Ok(window);
+        }
+        drop(connection);
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
@@ -794,7 +857,13 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), options);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
+        let (identifier, directory) = (
+            self.connection.borrow().window_identifier(),
+            portal_starting_directory(
+                options.starting_directory,
+                &self.foreground_executor().background_executor(),
+            ),
+        );
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
@@ -806,6 +875,8 @@ impl Platform for LinuxPlatform {
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                    .current_folder::<PathBuf>(directory.await)
+                    .unwrap_or_default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
@@ -957,14 +1028,18 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn set_app_identity(&self, _identifier: &str, name: &str) {
-        self.with_common(|common| common.app_name = Some(name.to_string()));
+    fn set_app_identity(&self, identifier: &str, name: &str) {
+        self.with_common(|common| {
+            common.app_id = (!identifier.is_empty()).then(|| identifier.to_string());
+            common.app_name = (!name.is_empty()).then(|| name.to_string());
+        });
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
             common.system_notifications.show(
                 &common.foreground_executor.background_executor(),
+                common.app_id.as_deref(),
                 common.app_name.as_deref(),
                 notification,
             )
@@ -1012,6 +1087,12 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.auto_hide_scrollbars)
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn write_credentials(&self, _key: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         let key = key.to_string();
         let username = username.to_string();
@@ -1032,6 +1113,12 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn read_credentials(&self, _key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
@@ -1055,6 +1142,12 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn delete_credentials(&self, _key: &str) -> Task<Result<()>> {
+        keyring_disabled()
+    }
+
+    #[cfg(feature = "keyring")]
     fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
         let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
@@ -1093,12 +1186,8 @@ impl Platform for LinuxPlatform {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
 
-    fn write_to_primary(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_primary(item)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.connection.borrow().write_clipboard(kind, item)
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1109,19 +1198,39 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         self.connection
             .borrow()
-            .read_from_primary(&self.clipboard_image_preferences.borrow())
-    }
-
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection
-            .borrow()
-            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
+            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+#[cfg(not(feature = "keyring"))]
+fn keyring_disabled<T>() -> Task<Result<T>> {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "credential storage is unsupported without the `keyring` feature",
+    );
+    Task::ready(Err(error.into()))
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn portal_starting_directory(
+    directory: Option<PathBuf>,
+    executor: &BackgroundExecutor,
+) -> Task<Option<PathBuf>> {
+    let Some(directory) = directory else {
+        return Task::ready(None);
+    };
+    executor.spawn_blocking(move || {
+        // The portal runs in a different process. Resolve relative paths here
+        // and omit the hint if the directory can't be opened.
+        let directory = std::path::absolute(directory).ok()?;
+        directory.read_dir().ok()?;
+        Some(directory)
+    })
 }
 
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
@@ -1401,9 +1510,9 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
         (57, _) => 'n',
         (58, _) => 'm',
         (59, false) => ',',
-        (59, true) => '>',
+        (59, true) => '<',
         (60, false) => '.',
-        (60, true) => '<',
+        (60, true) => '>',
         (61, false) => '/',
         (61, true) => '?',
 
@@ -1527,9 +1636,11 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    // Ignore control characters (and DEL) for the purposes of key_char
-    let key_char =
-        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
+    // Ignore control characters (and DEL) for the purposes of key_char. AltGr is a separate
+    // modifier here, so ctrl-alt is always a shortcut and types nothing.
+    let types_text = !(modifiers.control && modifiers.alt);
+    let key_char = (types_text && key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty())
+        .then_some(key_utf8);
 
     gpui::Keystroke {
         modifiers,
@@ -1713,7 +1824,29 @@ async fn await_idle_sleep_prevention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[gpui::test]
+    async fn portal_starting_directory_uses_absolute_readable_folders(
+        executor: BackgroundExecutor,
+    ) {
+        assert_eq!(
+            portal_starting_directory(Some(PathBuf::from(".")), &executor).await,
+            Some(env::current_dir().unwrap())
+        );
+
+        let file = env::current_exe().unwrap();
+        for directory in [
+            None,
+            Some(file.join("missing")),
+            Some(file),
+            Some(PathBuf::from("bad\0path")),
+        ] {
+            assert_eq!(portal_starting_directory(directory, &executor).await, None);
+        }
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {
@@ -1769,6 +1902,78 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn xkb_state(layout: &str, shift: bool) -> State {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            layout,
+            "",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile");
+        let mut state = State::new(&keymap);
+        if shift {
+            let shift = keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+            state.update_mask(1 << shift, 0, 0, 0, 0, 0);
+        }
+        state
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn non_latin_layout_maps_shifted_comma_and_period_to_angle_brackets() {
+        let state = xkb_state("ru", true);
+        for (key_name, key, key_char) in [("AB08", "<", "Б"), ("AB09", ">", "Ю")] {
+            let keycode = state.get_keymap().key_by_name(key_name).unwrap();
+            let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+            assert_eq!(keystroke.key, key);
+            assert_eq!(keystroke.key_char.as_deref(), Some(key_char));
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn control_shortcuts_report_non_ascii_characters_unless_alt_is_held() {
+        let state = xkb_state("de", false);
+        let keycode = state.get_keymap().key_by_name("AC10").unwrap();
+        for (modifiers, key_char) in [
+            (gpui::Modifiers::control(), Some("ö")),
+            (gpui::Modifiers::alt(), Some("ö")),
+            (
+                gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        ] {
+            let keystroke = keystroke_from_xkb(&state, modifiers, keycode);
+            assert_eq!(keystroke.key, ";");
+            assert_eq!(keystroke.modifiers, modifiers);
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{modifiers:?}");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn guess_ascii_matches_the_us_layout() {
+        for shift in [false, true] {
+            let state = xkb_state("us", shift);
+            for keycode in (0..=255).map(Keycode::new) {
+                if let Some(guess) = guess_ascii(keycode, shift) {
+                    let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+                    assert_eq!(keystroke.key, guess.to_string(), "{keycode:?} {shift}");
+                }
+            }
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
@@ -1806,7 +2011,7 @@ mod tests {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
             assert!(guard_tx.send(Ok(release_guard(released.clone()))).is_ok());
-            let guard = await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+            let guard = await_idle_sleep_prevention(guard_rx, cx.background_executor())
                 .await
                 .expect("acquisition should succeed");
 
@@ -1820,7 +2025,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             assert!(guard_tx.send(Err(anyhow!("inhibition rejected"))).is_ok());
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1834,7 +2039,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             drop(guard_tx);
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1847,15 +2052,15 @@ mod tests {
         async fn late_guard_after_timeout_is_released(cx: &mut TestAppContext) {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
-            let task = cx.background_executor.spawn({
-                let executor = cx.background_executor.clone();
+            let task = cx.background_executor().spawn({
+                let executor = cx.executor();
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(9));
+            cx.advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()
@@ -2074,6 +2279,33 @@ mod display_mode_tests {
         );
     }
 
+    #[cfg(not(feature = "keyring"))]
+    #[test]
+    fn credentials_are_unsupported_without_keyring() {
+        run_scenario(
+            "credentials_are_unsupported_without_keyring",
+            WindowingModes::HEADLESS,
+            |cx| {
+                Box::pin(async move {
+                    let key = "com.example.app:test";
+                    let write = cx.update(|cx| cx.write_credentials(key, "alice", b"test"));
+                    let read = cx.update(|cx| cx.read_credentials(key));
+                    let delete = cx.update(|cx| cx.delete_credentials(key));
+
+                    for error in [
+                        write.await.unwrap_err(),
+                        read.await.unwrap_err(),
+                        delete.await.unwrap_err(),
+                    ] {
+                        let error = error.downcast::<std::io::Error>().unwrap();
+                        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+                        assert!(error.to_string().contains("keyring"));
+                    }
+                })
+            },
+        );
+    }
+
     #[test]
     fn display_modes_limit_switching() {
         run_scenario(
@@ -2109,7 +2341,10 @@ mod display_mode_tests {
 
     type Scenario = fn(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()>;
 
-    pub(super) fn run_app(platform: Rc<LinuxPlatform>, scenario: Scenario) {
+    pub(super) fn run_app(
+        platform: Rc<LinuxPlatform>,
+        scenario: impl FnOnce(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()> + 'static,
+    ) {
         let completed = Rc::new(Cell::new(false));
         Application::with_platform(platform)
             .with_quit_mode(QuitMode::Explicit)

@@ -1,4 +1,5 @@
-use crate::{Action, App, KeyBinding, Platform, SharedString};
+use crate::{Action, App, AppCell, KeyBinding, Platform, SharedString};
+use std::rc::Rc;
 
 /// A native command's availability and preferred shortcut in the current focus context.
 pub struct MenuCommandState {
@@ -6,6 +7,23 @@ pub struct MenuCommandState {
     pub enabled: bool,
     /// The highest-precedence active binding, if any.
     pub binding: Option<KeyBinding>,
+}
+
+/// A hint identifying a system menu independently of its title.
+///
+/// The first menu with a given role wins, visiting each menu before its
+/// submenus in menu bar order. Platforms without that system menu ignore it.
+///
+/// Roles only apply to menus passed to [`App::set_menus`].
+/// Submenus passed to [`App::set_dock_menu`] ignore them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuRole {
+    /// The macOS Window menu, including window management commands.
+    Window,
+    /// The Services menu, usually a submenu of the application menu. AppKit
+    /// fills it, so it exists only on macOS.
+    #[cfg(target_os = "macos")]
+    Services,
 }
 
 /// A menu of the application, either a main menu or a submenu
@@ -19,6 +37,9 @@ pub struct Menu {
 
     /// Whether this menu is disabled
     pub disabled: bool,
+
+    /// The system menu this menu represents, if any.
+    pub role: Option<MenuRole>,
 }
 
 impl Menu {
@@ -28,7 +49,14 @@ impl Menu {
             name: name.into(),
             items: vec![],
             disabled: false,
+            role: None,
         }
+    }
+
+    /// Designate a system menu while keeping its title and items.
+    pub fn role(mut self, role: MenuRole) -> Self {
+        self.role = Some(role);
+        self
     }
 
     /// Set items to be in this menu
@@ -53,15 +81,21 @@ impl Menu {
 /// OS menus are menus that are recognized by the operating system
 /// This allows the operating system to provide specialized items for
 /// these menus
+#[deprecated(
+    since = "0.4.0",
+    note = "use Menu with MenuRole::Services on macOS instead"
+)]
 #[derive(Clone)]
 pub struct OsMenu {
     /// The name of the menu
     pub name: SharedString,
 
     /// The type of menu
+    #[expect(deprecated)]
     pub menu_type: SystemMenuType,
 }
 
+#[expect(deprecated)]
 impl OsMenu {
     /// Returns this menu unchanged.
     #[deprecated(since = "0.4.0", note = "OsMenu already owns its contents")]
@@ -71,6 +105,7 @@ impl OsMenu {
 }
 
 /// The type of system menu
+#[deprecated(since = "0.4.0", note = "use MenuRole instead")]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum SystemMenuType {
     /// The 'Services' menu in the Application menu on macOS
@@ -86,6 +121,11 @@ pub enum MenuItem {
     Submenu(Menu),
 
     /// A menu, managed by the system (for example, the Services menu on macOS)
+    #[deprecated(
+        since = "0.4.0",
+        note = "use MenuItem::Submenu with MenuRole::Services on macOS instead"
+    )]
+    #[expect(deprecated)]
     SystemMenu(OsMenu),
 
     /// An action that can be performed
@@ -108,6 +148,7 @@ pub enum MenuItem {
     },
 }
 
+#[expect(deprecated, reason = "Support the legacy SystemMenu variant")]
 impl MenuItem {
     /// Creates a new menu item that is a separator
     pub fn separator() -> Self {
@@ -120,6 +161,10 @@ impl MenuItem {
     }
 
     /// Creates a new submenu that is populated by the OS
+    #[deprecated(
+        since = "0.4.0",
+        note = "use MenuItem::submenu(Menu::new(name).role(MenuRole::Services)) on macOS instead"
+    )]
     pub fn os_submenu(name: impl Into<SharedString>, menu_type: SystemMenuType) -> Self {
         Self::SystemMenu(OsMenu {
             name: name.into(),
@@ -217,9 +262,14 @@ pub type OwnedMenu = Menu;
 #[deprecated(since = "0.4.0", note = "use MenuItem instead")]
 pub type OwnedMenuItem = MenuItem;
 /// Compatibility alias for [`OsMenu`].
-#[deprecated(since = "0.4.0", note = "use OsMenu instead")]
+#[deprecated(
+    since = "0.4.0",
+    note = "use Menu with MenuRole::Services on macOS instead"
+)]
+#[expect(deprecated)]
 pub type OwnedOsMenu = OsMenu;
 
+#[expect(deprecated, reason = "Preserve legacy SystemMenu items when cloning")]
 impl Clone for MenuItem {
     fn clone(&self) -> Self {
         match self {
@@ -271,46 +321,41 @@ pub enum OsAction {
     Redo,
 }
 
-pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
-    platform.on_will_open_app_menu(Box::new({
-        let cx = cx.to_async();
-        move || {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
-            }
-        }
-    }));
+pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
+    platform.on_will_open_app_menu(app.callback(App::clear_pending_keystrokes));
 
     platform.on_validate_app_menu_command(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            let app = cx.app.upgrade()?;
-            let cx = app.try_borrow_mut().ok()?;
-            if let Some(handle) = cx.active_window() {
-                let window = cx.windows.get(handle.window_id())?.as_ref()?;
-                return Some(MenuCommandState {
-                    enabled: window.is_action_available(action, &cx),
-                    binding: window.highest_precedence_binding_for_action(action),
-                });
-            }
-            Some(MenuCommandState {
-                enabled: cx.has_global_action_listener(action),
-                binding: cx
-                    .keymap
-                    .try_borrow()
-                    .ok()?
-                    .bindings_for_action_in_context(action, &[])
-                    .next_back()
-                    .cloned(),
+            let app = app.upgrade()?;
+            app.try_read(|cx| {
+                if let Some(handle) = cx.active_window() {
+                    let window = cx.windows.get(handle.window_id())?.as_ref()?;
+                    return Some(MenuCommandState {
+                        enabled: window.is_action_available(action, cx),
+                        binding: window.highest_precedence_binding_for_action(action, cx),
+                    });
+                }
+                Some(MenuCommandState {
+                    enabled: cx.has_global_action_listener(action),
+                    binding: cx
+                        .keymap
+                        .try_borrow()
+                        .ok()?
+                        .bindings_for_action_in_context(action, &[])
+                        .next_back()
+                        .cloned(),
+                })
             })
+            .ok()?
         }
     }));
 
     platform.on_app_menu_action(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.dispatch_action(action));
+            if let Some(app) = app.upgrade() {
+                app.update(|cx| cx.dispatch_action(action));
             }
         }
     }));
@@ -318,7 +363,7 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
 
 #[cfg(test)]
 mod tests {
-    use crate::{App, Menu, MenuItem, NoAction};
+    use crate::{App, Menu, MenuItem, MenuRole, NoAction};
 
     #[gpui::test]
     fn menu_shortcuts_follow_focus(cx: &mut gpui::TestAppContext) {
@@ -362,10 +407,11 @@ mod tests {
                 })
                 .unwrap();
             cx.run_until_parked();
-            let mut callback = cx.test_platform().menu_command_state.borrow_mut();
+            let mut callback = cx.platform().menu_command_state.borrow_mut();
             let validate = callback.as_mut().unwrap();
-            let binding = validate(&Run).unwrap().binding.unwrap();
+            let binding = cx.read(|_| validate(&Run)).unwrap().binding.unwrap();
             assert_eq!(binding.keystrokes()[0].key(), key);
+            cx.update(|_| assert!(validate(&Run).is_none()));
             let state = validate(&Override).unwrap();
             assert_eq!(state.enabled, index == 1);
             assert_eq!(state.binding.is_some(), index == 1);
@@ -375,14 +421,20 @@ mod tests {
     #[gpui::test]
     fn app_menu_snapshot(cx: &App) {
         assert!(cx.get_menus().is_none());
-        cx.set_menus(
-            [Menu::new("App").items([MenuItem::action("Toggle", NoAction).checked(true)])],
-        );
+        cx.set_menus([Menu::new("App").items([
+            MenuItem::action("Toggle", NoAction).checked(true),
+            MenuItem::submenu(Menu::new("창").role(MenuRole::Window)),
+        ])]);
         let snapshot = cx.get_menus().unwrap();
         cx.set_menus([]);
         assert!(cx.get_menus().unwrap().is_empty());
         assert_eq!(snapshot[0].name.as_ref(), "App");
         assert!(snapshot[0].items[0].is_checked());
+        assert_eq!(snapshot[0].role, None);
+        let MenuItem::Submenu(window) = &snapshot[0].items[1] else {
+            panic!("expected the Window submenu");
+        };
+        assert_eq!(window.role, Some(MenuRole::Window));
     }
 
     #[test]
@@ -433,6 +485,7 @@ mod tests {
             name: "Submenu".into(),
             items: vec![],
             disabled: true,
+            role: None,
         });
         assert_eq!(
             match &submenu {

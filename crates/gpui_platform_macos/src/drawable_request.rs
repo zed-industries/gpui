@@ -324,7 +324,7 @@ mod tests {
         let mut renderer = MetalRenderer::new(Default::default(), false, false).unwrap();
         renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
         let layer = renderer.layer().unwrap().retain();
-        let executor = &cx.background_executor;
+        let executor = cx.background_executor();
         let request = DrawableRequest::default();
         let prefetch = || request.prefetch(&layer, executor);
         let draw = |renderer: &MetalRenderer| request.for_draw(renderer, executor);
@@ -395,9 +395,7 @@ mod tests {
 
         // AppKit stops the link before a transaction. Finish only after the
         // transaction reclaims the call. Both outcomes must wake the waiter.
-        let real =
-            gpui::ForegroundExecutor::new(Arc::new(gpui_platform_apple::AppleDispatcher::new()))
-                .background_executor();
+        let real = gpui_platform_apple::AppleDispatcher::background_executor();
         for fail in [false, true] {
             prefetch();
             let acquiring = request.mailbox.begin().unwrap();

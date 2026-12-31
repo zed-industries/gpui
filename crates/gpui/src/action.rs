@@ -1,7 +1,7 @@
-use anyhow::{Context as _, Result};
-pub use gpui_macros::Action;
-use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 pub use no_action::{NoAction, Unbind, is_no_action, is_unbind};
+
+use anyhow::{Context as _, Result};
+use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 use serde_json::json;
 use std::{
     any::{Any, TypeId},
@@ -67,7 +67,7 @@ macro_rules! actions {
 ///
 /// The derive macro for `Action` requires that the type implement `Clone` and `PartialEq`. It also
 /// requires `serde::Deserialize` and `schemars::JsonSchema` unless `#[action(no_json)]` is
-/// specified or the action is a unit struct.
+/// specified or the action is a struct without fields.
 ///
 /// Multiple arguments separated by commas may be specified in `#[action(...)]`:
 ///
@@ -422,14 +422,15 @@ mod no_action {
     actions!(
         gpui,
         [
-            /// Action with special handling which unbinds the keybinding this is associated with,
-            /// if it is the highest precedence match.
+            /// Action with special handling which disables all bindings for the same keystrokes that
+            /// have lower precedence, unless they come from a stronger source.
+            ///
+            /// In keymap JSON this is written as `null`.
             NoAction
         ]
     );
 
-    /// Action with special handling which unbinds later bindings for the same keystrokes when they
-    /// dispatch the named action, regardless of that action's context.
+    /// Like [`NoAction`], but only disables bindings that dispatch the named action.
     ///
     /// In keymap JSON this is written as:
     ///

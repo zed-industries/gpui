@@ -435,7 +435,7 @@ mod tests {
     #[gpui::test]
     fn image_crop_skips_empty_source_tile(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 4, 4);
-        let (_, cx) = cx.add_window_view(|window, _| {
+        let (_, mut cx) = cx.add_window_view(|window, _| {
             let params = crate::RenderImageParams {
                 image_id: image.id,
                 frame_index: 0,
@@ -459,7 +459,7 @@ mod tests {
         });
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
         });
     }
@@ -470,7 +470,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(2048);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -479,19 +479,19 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(1);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
 
         active_frame.set(2);
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
@@ -503,7 +503,7 @@ mod tests {
         let animation_id = animation.id;
         let active_frame = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(4096);
             AtlasTestView {
                 image: Some(animation.clone()),
@@ -515,7 +515,7 @@ mod tests {
         for frame_index in 0..3 {
             active_frame.set(frame_index);
             view.update(cx, |_, cx| cx.notify());
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
         }
 
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
@@ -530,7 +530,7 @@ mod tests {
         let image_c = make_test_render_image(1, 16, 16);
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|window, _| {
+        let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.set_max_inactive_image_atlas_bytes(1024);
             AtlasTestView {
                 image: Some(image_a.clone()),
@@ -539,14 +539,14 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = Some(image_b.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
 
@@ -554,7 +554,7 @@ mod tests {
             view.image = Some(image_c.clone());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
@@ -562,7 +562,7 @@ mod tests {
 
     #[gpui::test]
     fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (_, mut cx) = cx.add_window_view(|_, _| {
             PaintTestView(Rc::new(|window| {
                 let mask = ContentMask {
                     bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
@@ -608,7 +608,7 @@ mod tests {
             }))
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
     }
 
     #[gpui::test]
@@ -617,20 +617,20 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |view, cx| {
             view.image = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         drop(image);
@@ -641,19 +641,19 @@ mod tests {
     #[gpui::test]
     fn test_drop_image_survives_repaint_until_inactive(cx: &mut TestAppContext) {
         let image = make_test_render_image(1, 8, 8);
-        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (view, ref mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: Default::default(),
             cached_child: None,
         });
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.drop_image(image.clone()).unwrap();
             assert!(window.has_image_atlas_entry(&image));
 
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.has_image_atlas_entry(&image));
         });
 
@@ -662,7 +662,7 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(!window.has_image_atlas_entry(&image));
         });
     }
@@ -676,7 +676,7 @@ mod tests {
         let frame_index = Rc::new(Cell::new(0usize));
         let child_render_count = Rc::new(Cell::new(0usize));
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| {
             let cached_child = cx.new(|_| CachedImageChild {
                 image: Some(image.clone()),
                 render_count: child_render_count.clone(),
@@ -688,7 +688,7 @@ mod tests {
             }
         });
 
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -696,7 +696,7 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         view.update(cx, |_, cx| cx.notify());
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert_eq!(child_render_count.get(), 1);
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -704,7 +704,7 @@ mod tests {
             view.cached_child = None;
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
         drop(image);
     }
@@ -715,7 +715,7 @@ mod tests {
         let image_id = image.id;
         let frame_index = Rc::new(Cell::new(0usize));
 
-        let (_view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+        let (_view, mut cx) = cx.add_window_view(|_, _| AtlasTestView {
             image: Some(image.clone()),
             frame_index: frame_index.clone(),
             cached_child: None,
@@ -756,7 +756,7 @@ mod tests {
                     )))
                 })
                 .unwrap();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
@@ -765,7 +765,7 @@ mod tests {
 
         cx.update(|window, cx| {
             window.set_scale_factor(initial_scale + 1.0);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
@@ -807,7 +807,7 @@ mod tests {
     #[gpui::test]
     fn exact_svg_crop_stays_inside_the_fractional_image_edge(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.25);
         let full = Bounds::new(Point::default(), size(px(10.8), px(8.)));
         let view = window.update(|window, cx| {
@@ -817,14 +817,14 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(13), DevicePixels(10)));
             view.update(cx, |view, _| {
                 view.clip = Bounds::new(point(px(2.1), px(0.)), size(px(20.), px(8.)));
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let crop = window.rendered_frame.scene.polychrome_sprites[0];
             assert_eq!(crop.tile.bounds.bottom_right(), tile.bounds.bottom_right());
             assert_eq!(
@@ -848,7 +848,7 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect x="65" width="35" height="100"/></svg>"#,
             1.,
         ).unwrap();
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let full = Bounds::new(point(px(-1.), px(-9999.)), size(px(2.), px(10000.)));
         let atlas = Rc::new(ImageUploadAtlas::default());
@@ -860,7 +860,7 @@ mod tests {
                 full,
             })
         });
-        window.run_until_parked();
+        window.run_frame();
         window.update(|window, cx| {
             let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(tile.bounds.size, size(DevicePixels(1), DevicePixels(8192)));
@@ -868,7 +868,7 @@ mod tests {
             view.update(cx, |view, _| {
                 view.clip = Bounds::new(Point::default(), size(px(1.), px(1.)));
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let crop = window.rendered_frame.scene.polychrome_sprites[0].tile;
             assert_eq!(crop.bounds.size, size(DevicePixels(1), DevicePixels(1)));
             assert_eq!(crop.bounds.bottom_right(), tile.bounds.bottom_right());
@@ -882,7 +882,7 @@ mod tests {
             ((5120, 5120), (6144, 6144), (4096, 4096)),
             ((1, 10000), (1, 12000), (1, 8192)),
         ] {
-            let window = cx.add_empty_window();
+            let mut window = cx.add_empty_window();
             window.simulate_scale_factor_change(1.);
             let full = Bounds::new(Point::default(), size(px(w as f32), px(h as f32)));
             let view = window.update(|window, cx| {
@@ -892,7 +892,7 @@ mod tests {
                     full,
                 })
             });
-            window.run_until_parked();
+            window.run_frame();
             window.update(|window, cx| {
                 let tile = window.rendered_frame.scene.polychrome_sprites[0].tile;
                 assert_eq!(
@@ -903,7 +903,7 @@ mod tests {
                     view.full.size = size(px(w2 as f32), px(h2 as f32));
                     view.clip = view.full;
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = window.rendered_frame.scene.polychrome_sprites[0];
                 assert_eq!(
                     sprite.bounds.size.map(DevicePixels::from),
@@ -917,7 +917,7 @@ mod tests {
     #[gpui::test]
     fn svg_image_respects_atlas_limit(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(32)),
@@ -936,7 +936,7 @@ mod tests {
                     view.full.size = size(px(width), px(width / 2.));
                     view.clip = view.full;
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = window.rendered_frame.scene.polychrome_sprites[0];
                 assert_eq!(
                     sprite.tile.bounds.size,
@@ -950,7 +950,7 @@ mod tests {
             assert_eq!(atlas.uploads.borrow().len(), 1);
             atlas.remove_where(&mut |_| true);
             atlas.reject_next.set(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 window.rendered_frame.scene.polychrome_sprites[0]
                     .tile
@@ -958,7 +958,7 @@ mod tests {
                     .size,
                 size(DevicePixels(16), DevicePixels(16))
             );
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(
                 window.rendered_frame.scene.polychrome_sprites[0]
                     .tile
@@ -989,7 +989,7 @@ mod tests {
                 ).size_full()
             }
         }
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let atlas = Rc::new(ImageUploadAtlas {
             limit: Some(DevicePixels(64)),
@@ -999,7 +999,7 @@ mod tests {
             window.sprite_atlas = atlas.clone();
             window.replace_root(cx, |_, _| Portrait);
             for _ in 0..2 {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let sprite = &window.rendered_frame.scene.monochrome_sprites[0];
                 assert_eq!(
                     sprite.tile.bounds.size,
@@ -1013,7 +1013,7 @@ mod tests {
             }
             assert_eq!(atlas.uploads.borrow().len(), 1);
             atlas.remove_where(&mut |_| true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(atlas.uploads.borrow().len(), 2);
         });
     }
@@ -1096,7 +1096,7 @@ mod tests {
         }
 
         let image = test_svg_image(cx);
-        let (root, cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
+        let (root, ref mut cx) = cx.add_window_view(|_, _| MaskedImage(image.clone(), true));
         cx.update(|window, _| {
             window.set_max_inactive_image_atlas_bytes(0);
             assert!(!window.has_image_atlas_entry(&image));
@@ -1106,7 +1106,7 @@ mod tests {
                 root.1 = clipped;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_frame();
             cx.update(|window, _| {
                 assert_eq!(window.has_image_atlas_entry(&image), !clipped);
                 assert_eq!(window.rendered_frame.painted_images.is_empty(), clipped);
@@ -1122,7 +1122,7 @@ mod tests {
             frame_index: 0,
         };
         let atlas = Rc::new(FixedTextureBytesAtlas::new(0));
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.update(|window, cx| {
             window.sprite_atlas = atlas.clone();
             window.replace_root(cx, |_, _| AtlasTestView {
@@ -1131,12 +1131,12 @@ mod tests {
                 cached_child: None,
             });
 
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(window.rendered_frame.scene.polychrome_sprites.is_empty());
             assert!(window.rendered_frame.painted_images.is_empty());
 
             atlas.insert_image_on_texture(params, 0).unwrap();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
     }

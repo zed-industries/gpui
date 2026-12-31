@@ -1313,7 +1313,7 @@ mod tests {
                         before_cached(window);
                     }
                     window.refresh();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     let observation = after_draw(window);
                     let mut bounds = window
                         .rendered_frame
@@ -1889,9 +1889,10 @@ mod tests {
         let mut node_counts = Vec::new();
         for _ in 0..20 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
+            cx.run_frame();
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     window.layout_node_count()
                 })
                 .expect("window should remain open");

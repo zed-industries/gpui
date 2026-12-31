@@ -1,20 +1,24 @@
 use crate::{
-    AppleActivity, AppleDispatcher, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
+    AppleActivity, BoolExt, MacDisplay, MacKeyboardLayout, MacWindow, NSStringExt,
     events::key_to_menu_equivalent, main_thread_marker, ns_string, pasteboard::Pasteboard,
     renderer, set_active_window_cursor_style, system_notifications::NotificationCommand,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
-use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
+use core_foundation::{
+    runloop::{CFRunLoopGetMain, CFRunLoopRun, CFRunLoopStop},
+    string::CFStringRef,
+};
 use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding, Keymap, Menu,
-    MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
-    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
+    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, MenuRole, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -49,7 +53,7 @@ use std::{
     rc::Rc,
     str,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -178,6 +182,45 @@ struct MenuActions {
     dock: Vec<(Box<dyn Action>, bool)>,
 }
 
+#[derive(Default)]
+struct SystemMenus {
+    window: Option<Retained<NSMenu>>,
+    services: Option<Retained<NSMenu>>,
+    legacy_window: Option<Retained<NSMenu>>,
+}
+
+impl SystemMenus {
+    fn record_top_level(&mut self, config: &Menu, menu: &Retained<NSMenu>) {
+        self.record_role(config.role, menu);
+        if config.name == "Window" {
+            self.legacy_window.get_or_insert_with(|| menu.clone());
+        }
+    }
+
+    fn record_role(&mut self, role: Option<MenuRole>, menu: &Retained<NSMenu>) {
+        let slot = match role {
+            Some(MenuRole::Window) => &mut self.window,
+            Some(MenuRole::Services) => &mut self.services,
+            None => return,
+        };
+        slot.get_or_insert_with(|| menu.clone());
+    }
+
+    fn install(self, app: &NSApplication) {
+        // Remove the title fallback after one release.
+        let window = self.window.or_else(|| {
+            let menu = self.legacy_window?;
+            static WARN: Once = Once::new();
+            WARN.call_once(|| {
+                log::warn!("Selecting the Window menu by title is deprecated. Set .role(MenuRole::Window) instead.");
+            });
+            Some(menu)
+        });
+        app.setWindowsMenu(window.as_deref());
+        app.setServicesMenu(self.services.as_deref());
+    }
+}
+
 #[derive(Copy, Clone)]
 enum MenuSurface {
     Main,
@@ -224,10 +267,12 @@ impl MenuActions {
 }
 
 pub(crate) struct MacPlatformState {
+    _foreground_session: gpui_platform_apple::AppleForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
-    headless: bool,
+    /// Opens the windows of a platform created headless, which never runs `NSApplication`.
+    headless_windows: Option<HeadlessWindows>,
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
@@ -272,9 +317,18 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 }
 
 impl MacPlatform {
+    fn run_quit_callback(&self) {
+        let callback = self.0.lock().quit.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().quit.get_or_insert(callback);
+        }
+    }
+
     pub fn new(headless: bool) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
-        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
+        let foreground_session = gpui_platform_apple::AppleForegroundSession::new();
+        let foreground_executor = foreground_session.executor().clone();
 
         #[cfg(feature = "font-kit")]
         let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
@@ -290,10 +344,11 @@ impl MacPlatform {
         };
 
         let state = Mutex::new(MacPlatformState {
-            headless,
+            headless_windows: headless.then(|| HeadlessWindows::new(foreground_executor.clone())),
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
+            _foreground_session: foreground_session,
             foreground_executor,
             renderer_context: renderer::Context::default(),
             general_pasteboard: Pasteboard::general(),
@@ -327,16 +382,21 @@ impl MacPlatform {
         delegate: *mut AnyObject,
         actions: &mut MenuActions,
         keymap: &Keymap,
-    ) -> Retained<NSMenu> {
+    ) -> (Retained<NSMenu>, SystemMenus) {
+        let mut system_menus = SystemMenus::default();
         unsafe {
             let application_menu = NSMenu::new(self.1);
             let _: () = msg_send![&application_menu, setDelegate: delegate];
+            // Automatic enabling can overwrite the `disabled` state of the menus in the bar.
+            application_menu.setAutoenablesItems(false);
 
             for menu_config in menus {
                 let menu = NSMenu::new(self.1);
                 let menu_title = NSString::from_str(&menu_config.name);
                 menu.setTitle(&menu_title);
                 let _: () = msg_send![&menu, setDelegate: delegate];
+
+                system_menus.record_top_level(menu_config, &menu);
 
                 for item_config in &menu_config.items {
                     menu.addItem(&self.create_menu_item(
@@ -345,21 +405,18 @@ impl MacPlatform {
                         actions,
                         MenuSurface::Main,
                         keymap,
+                        Some(&mut system_menus),
                     ));
                 }
 
                 let menu_item = NSMenuItem::new(self.1);
                 menu_item.setTitle(&menu_title);
                 menu_item.setSubmenu(Some(&menu));
+                menu_item.setEnabled(!menu_config.disabled);
                 application_menu.addItem(&menu_item);
-
-                if menu_config.name == "Window" {
-                    let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                    let _: () = msg_send![app, setWindowsMenu: &*menu];
-                }
             }
 
-            application_menu
+            (application_menu, system_menus)
         }
     }
 
@@ -380,6 +437,7 @@ impl MacPlatform {
                     actions,
                     MenuSurface::Dock,
                     keymap,
+                    None,
                 ));
             }
 
@@ -394,6 +452,7 @@ impl MacPlatform {
         actions: &mut MenuActions,
         surface: MenuSurface,
         keymap: &Keymap,
+        mut system_menus: Option<&mut SystemMenus>,
     ) -> Retained<NSMenuItem> {
         unsafe {
             match item {
@@ -446,35 +505,46 @@ impl MacPlatform {
                     name,
                     items,
                     disabled,
+                    role,
                 }) => {
                     let item = NSMenuItem::new(self.1);
                     let submenu = NSMenu::new(self.1);
+                    if let Some(menus) = &mut system_menus {
+                        menus.record_role(*role, &submenu);
+                    }
                     let _: () = msg_send![&submenu, setDelegate: delegate];
                     for item in items {
-                        submenu.addItem(
-                            &self.create_menu_item(item, delegate, actions, surface, keymap),
-                        );
+                        submenu.addItem(&self.create_menu_item(
+                            item,
+                            delegate,
+                            actions,
+                            surface,
+                            keymap,
+                            system_menus.as_deref_mut(),
+                        ));
                     }
                     item.setSubmenu(Some(&submenu));
                     item.setEnabled(!disabled);
                     item.setTitle(&NSString::from_str(name));
                     item
                 }
-                MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
-                    let item = NSMenuItem::new(self.1);
-                    let submenu = NSMenu::new(self.1);
-                    let _: () = msg_send![&submenu, setDelegate: delegate];
-                    item.setSubmenu(Some(&submenu));
-                    item.setTitle(&NSString::from_str(name));
-
-                    match menu_type {
-                        SystemMenuType::Services => {
-                            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                            let _: () = msg_send![app, setServicesMenu: &*item];
-                        }
-                    }
-
-                    item
+                #[expect(
+                    deprecated,
+                    reason = "Support the previous Services API for one release"
+                )]
+                MenuItem::SystemMenu(gpui::OsMenu { name, menu_type }) => {
+                    let role = match menu_type {
+                        gpui::SystemMenuType::Services => MenuRole::Services,
+                    };
+                    let submenu = MenuItem::submenu(Menu::new(name.clone()).role(role));
+                    self.create_menu_item(
+                        &submenu,
+                        delegate,
+                        actions,
+                        surface,
+                        keymap,
+                        system_menus,
+                    )
                 }
             }
         }
@@ -530,14 +600,17 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
-        if state.headless {
+        if state.headless_windows.is_some() {
             drop(state);
             on_finish_launching();
+            // SAFETY: The platform is only created and run on the main thread.
             unsafe { CFRunLoopRun() };
-        } else {
-            state.finish_launching = Some(on_finish_launching);
-            drop(state);
+            // `quit` stopped the loop. There is no app delegate to report termination to.
+            self.run_quit_callback();
+            return;
         }
+        state.finish_launching = Some(on_finish_launching);
+        drop(state);
 
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
@@ -579,6 +652,10 @@ impl Platform for MacPlatform {
         self.0.lock().application_created = false;
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        false
+    }
+
     fn quit(&self) {
         // Quitting the app causes us to close windows, which invokes `Window::on_close` callbacks
         // synchronously before this method terminates. If we call `Platform::quit` while holding a
@@ -586,17 +663,33 @@ impl Platform for MacPlatform {
         // double-borrowing the app state in the `on_close` callbacks for our open windows. To solve
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
-
-        unsafe {
-            DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
-        }
-
-        extern "C" fn quit(_: *mut c_void) {
-            unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
-            }
-        }
+        //
+        // Queueing on the foreground executor also orders `quit` behind any foreground tasks
+        // spawned earlier, even when a burst yields across `CFRunLoop` slices.
+        let (headless, executor) = {
+            let state = self.0.lock();
+            (
+                state.headless_windows.is_some(),
+                state.foreground_executor.clone(),
+            )
+        };
+        executor
+            .spawn(async move {
+                if headless {
+                    // Without `NSApplication` running, `terminate:` would exit without calling back.
+                    // SAFETY: The main run loop lives as long as the process.
+                    unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
+                } else {
+                    // SAFETY: `foreground_executor` polls on the main thread, and `terminate:`
+                    // accepts a null sender.
+                    unsafe {
+                        let app: *mut AnyObject =
+                            msg_send![class!(NSApplication), sharedApplication];
+                        let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
+                    }
+                }
+            })
+            .detach();
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
@@ -656,7 +749,7 @@ impl Platform for MacPlatform {
     fn set_activation_policy(&self, policy: ActivationPolicy) {
         let mut state = self.0.lock();
         state.activation_policy = policy;
-        let should_apply = state.application_created && !state.headless;
+        let should_apply = state.application_created && state.headless_windows.is_none();
         drop(state);
         if should_apply {
             unsafe {
@@ -672,7 +765,7 @@ impl Platform for MacPlatform {
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<Result<()>> {
         let state = self.0.lock();
-        if state.headless {
+        if state.headless_windows.is_some() {
             return Task::ready(Err(anyhow!(
                 "a platform created headless has no application to switch windowing modes"
             )));
@@ -691,7 +784,7 @@ impl Platform for MacPlatform {
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         let state = self.0.lock();
-        (!state.headless && state.activation_policy == ActivationPolicy::Regular)
+        (state.headless_windows.is_none() && state.activation_policy == ActivationPolicy::Regular)
             .then(GraphicalEnvironment::detect)
     }
 
@@ -722,12 +815,18 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         MacWindow::active_window(self.1)
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         Some(MacWindow::ordered_windows())
     }
 
@@ -736,6 +835,12 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        // Read before locking: AppKit can call back into the platform.
+        let appearance = self.window_appearance();
+        if let Some(windows) = &self.0.lock().headless_windows {
+            return Ok(windows.open(options, appearance));
+        }
+
         // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = options.kind {
@@ -873,6 +978,12 @@ impl Platform for MacPlatform {
                     _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
                     return;
                 };
+                if let Some(url) = options
+                    .starting_directory
+                    .and_then(NSURL::from_directory_path)
+                {
+                    panel.setDirectoryURL(Some(&url));
+                }
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);
@@ -1166,16 +1277,19 @@ impl Platform for MacPlatform {
     }
 
     fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
-        unsafe {
-            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-            let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
-            actions.replace(MenuSurface::Main);
-            let delegate: *mut AnyObject = msg_send![app, delegate];
-            let menu = self.create_menu_bar(menus, delegate, actions, keymap);
-            drop(state);
-            let _: () = msg_send![app, setMainMenu: &*menu];
-        }
+        let app = NSApplication::sharedApplication(self.1);
+        let mut state = self.0.lock();
+        let actions = &mut state.menu_actions;
+        actions.replace(MenuSurface::Main);
+        // SAFETY: The application delegate and menus are used on the AppKit main thread.
+        let (menu, system_menus) = unsafe {
+            let delegate: *mut AnyObject = msg_send![&app, delegate];
+            self.create_menu_bar(menus, delegate, actions, keymap)
+        };
+        drop(state);
+        // AppKit looks up the Window menu when installing Enter Full Screen.
+        system_menus.install(&app);
+        app.setMainMenu(Some(&menu));
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
@@ -1236,32 +1350,27 @@ impl Platform for MacPlatform {
         self.0.lock().clipboard_image_preferences = preferences;
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state
-            .general_pasteboard
-            .as_ref()?
-            .read(&state.clipboard_image_preferences)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.general_pasteboard {
-            pasteboard.write(item);
+        match kind {
+            ClipboardKind::Standard => state
+                .general_pasteboard
+                .as_ref()?
+                .read(&state.clipboard_image_preferences),
+            ClipboardKind::Find => state
+                .find_pasteboard
+                .as_ref()?
+                .read(&ClipboardImagePreferences::default()),
         }
     }
 
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let state = self.0.lock();
-        state
-            .find_pasteboard
-            .as_ref()?
-            .read(&ClipboardImagePreferences::default())
-    }
-
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.find_pasteboard {
+        let pasteboard = match kind {
+            ClipboardKind::Standard => &state.general_pasteboard,
+            ClipboardKind::Find => &state.find_pasteboard,
+        };
+        if let Some(pasteboard) = pasteboard {
             pasteboard.write(item);
         }
     }
@@ -1441,12 +1550,7 @@ extern "C-unwind" fn should_handle_reopen(
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.quit.take() {
-        drop(lock);
-        callback();
-        platform.0.lock().quit.get_or_insert(callback);
-    }
+    platform.run_quit_callback();
 }
 
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
