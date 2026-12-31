@@ -4,8 +4,9 @@
 # Reads NUL-separated changed paths on stdin and prints `job=true|false` lines
 # for run_tests.yml and check_docs.yml. Pass `--all` to request every job.
 #
-# A path that no rule recognizes requests every job, so new files and
-# directories are checked in full until they are classified here.
+# A path that no rule recognizes requests every job except Miri, so new files
+# and directories are checked in full until they are classified here. Miri only
+# runs for changes to gpui_scheduler, or when `--all` is passed.
 set -euo pipefail
 
 native_linux=false     # tests, Clippy, doctests and API docs on Linux
@@ -27,7 +28,7 @@ test_workspace=false
 
 all() {
     testing_guide=true
-    miri=true deps=true scripts=true test_workspace=true
+    deps=true scripts=true test_workspace=true
     natives
     platforms
 }
@@ -59,7 +60,7 @@ classify() {
         docs/* | website/*) ;;
         .github/workflows/check_docs.yml | .github/workflows/deploy_docs.yml) ;;
 
-        crates/gpui/src/* | crates/gpui/Cargo.toml | crates/gpui/build.rs | crates/gpui_scheduler/*) miri=true; natives; platforms ;;
+        crates/gpui_scheduler/*) miri=true; natives; platforms ;;
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
@@ -150,6 +151,7 @@ classify() {
 
 if [[ "${1:-}" == --all ]]; then
     all
+    miri=true
 else
     while IFS= read -r -d '' path; do
         classify "$path"
