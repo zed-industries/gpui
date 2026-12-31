@@ -1128,6 +1128,14 @@ mod tests {
     }
 
     #[test]
+    fn test_rgba_blend_preserves_precision_for_identical_colors() {
+        // Blending identical colors must preserve RGB exactly. At 0.9, a one-ULP
+        // rounding error can change an 8-bit channel from 230 to 229.
+        let grey = opaque_grey(0.9, 0.5).to_rgb();
+        assert_eq!(grey.blend(grey), grey.alpha(0.75));
+    }
+
+    #[test]
     fn test_background_solid() {
         let color = Hsla::from(rgba(0xff0099ff));
         let mut background = Background::from(color);
