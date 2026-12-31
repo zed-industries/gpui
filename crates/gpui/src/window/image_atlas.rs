@@ -581,7 +581,15 @@ mod tests {
                         let sprites = window.rendered_frame.scene.polychrome_sprites.len();
 
                         window
-                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            )
                             .unwrap();
 
                         window
@@ -796,7 +804,15 @@ mod tests {
                 |_, _, _| (),
                 move |_, _, window, _| {
                     window
-                        .paint_image(clip, full, Corners::default(), image, 0, false)
+                        .paint_image(
+                            clip,
+                            full,
+                            Corners::default(),
+                            Corners::default(),
+                            image,
+                            0,
+                            false,
+                        )
                         .unwrap();
                 },
             )
@@ -1086,7 +1102,15 @@ mod tests {
                         };
                         window.with_content_mask(clipped.then_some(mask), |window| {
                             window
-                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .paint_image(
+                                    bounds,
+                                    bounds,
+                                    Corners::default(),
+                                    Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                )
                                 .unwrap();
                         });
                     },
@@ -1300,6 +1324,7 @@ mod tests {
                                         bounds,
                                         bounds,
                                         Corners::default(),
+                                        Corners::default(),
                                         image,
                                         frame_index,
                                         false,
@@ -1331,7 +1356,15 @@ mod tests {
                         |_, _, _| {},
                         move |bounds, _, window, _| {
                             window
-                                .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                                .paint_image(
+                                    bounds,
+                                    bounds,
+                                    Corners::default(),
+                                    Corners::default(),
+                                    image,
+                                    0,
+                                    false,
+                                )
                                 .unwrap();
                         },
                     )

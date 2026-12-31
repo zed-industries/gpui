@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    CornerShape, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
     linear_gradient,
@@ -427,6 +427,95 @@ fn tiny_tile_churn_does_not_overlap_a_live_tile() -> Result<()> {
     Ok(())
 }
 
+fn render_corner_shape_quad(
+    renderer: &mut dyn PlatformHeadlessRenderer,
+    corner_shapes: Corners<CornerShape>,
+    border_width: f32,
+) -> Result<BgraImage> {
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 100., 100., gpui::black()));
+    let mut quad = solid_quad(0., 0., 100., 100., gpui::red());
+    quad.corner_radii = Corners::all(ScaledPixels(40.));
+    quad.corner_shapes = corner_shapes;
+    if border_width > 0. {
+        quad.border_widths = Edges::all(ScaledPixels(border_width));
+        quad.border_color = gpui::blue();
+    }
+    scene.insert_primitive(quad);
+    scene.finish();
+    renderer.render_scene_to_image(&scene, device_size(100, 100))
+}
+
+#[test]
+fn quad_corner_shapes_render_expected_superellipse_geometry() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let renderer = renderer.as_mut();
+
+    // Diagonal probes from top-left (0, 0) toward corner center (40, 40):
+    // Square crosses at (0, 0), Squircle at ~(6.4, 6.4), Round at ~(11.7, 11.7),
+    // Bevel at (20, 20), Scoop at ~(28.3, 28.3), Notch at (40, 40).
+    let square = render_corner_shape_quad(renderer, Corners::all(CornerShape::SQUARE), 0.)?;
+    assert_pixel(&square, 2, 2, RED);
+
+    let squircle = render_corner_shape_quad(renderer, Corners::all(CornerShape::SQUIRCLE), 0.)?;
+    assert_pixel(&squircle, 2, 2, BLACK);
+    assert_pixel(&squircle, 9, 9, RED);
+
+    let round = render_corner_shape_quad(renderer, Corners::all(CornerShape::ROUND), 0.)?;
+    assert_pixel(&round, 9, 9, BLACK);
+    assert_pixel(&round, 16, 16, RED);
+
+    let bevel = render_corner_shape_quad(renderer, Corners::all(CornerShape::BEVEL), 0.)?;
+    assert_pixel(&bevel, 16, 16, BLACK);
+    assert_pixel(&bevel, 25, 25, RED);
+
+    let scoop = render_corner_shape_quad(renderer, Corners::all(CornerShape::SCOOP), 0.)?;
+    assert_pixel(&scoop, 25, 25, BLACK);
+    assert_pixel(&scoop, 33, 33, RED);
+
+    let notch = render_corner_shape_quad(renderer, Corners::all(CornerShape::NOTCH), 0.)?;
+    assert_pixel(&notch, 33, 33, BLACK);
+    assert_pixel(&notch, 42, 10, RED);
+    assert_pixel(&notch, 10, 42, RED);
+
+    // Per-corner shapes are selected independently per quadrant.
+    let mixed = render_corner_shape_quad(
+        renderer,
+        Corners {
+            top_left: CornerShape::SQUARE,
+            top_right: CornerShape::SQUIRCLE,
+            bottom_right: CornerShape::BEVEL,
+            bottom_left: CornerShape::NOTCH,
+        },
+        0.,
+    )?;
+    assert_pixel(&mixed, 2, 2, RED);
+    assert_pixel(&mixed, 97, 2, BLACK);
+    assert_pixel(&mixed, 90, 9, RED);
+    assert_pixel(&mixed, 83, 83, BLACK);
+    assert_pixel(&mixed, 74, 74, RED);
+    assert_pixel(&mixed, 33, 66, BLACK);
+    assert_pixel(&mixed, 42, 89, RED);
+
+    // Borders follow both convex and concave corner shapes.
+    let bordered_bevel = render_corner_shape_quad(renderer, Corners::all(CornerShape::BEVEL), 6.)?;
+    assert_pixel(&bordered_bevel, 16, 16, BLACK);
+    assert_pixel(&bordered_bevel, 22, 22, BLUE);
+    assert_pixel(&bordered_bevel, 32, 32, RED);
+
+    let bordered_notch = render_corner_shape_quad(renderer, Corners::all(CornerShape::NOTCH), 6.)?;
+    assert_pixel(&bordered_notch, 33, 33, BLACK);
+    assert_pixel(&bordered_notch, 42, 10, BLUE);
+    assert_pixel(&bordered_notch, 50, 50, RED);
+
+    let bordered_scoop = render_corner_shape_quad(renderer, Corners::all(CornerShape::SCOOP), 6.)?;
+    assert_pixel(&bordered_scoop, 25, 25, BLACK);
+    assert_pixel(&bordered_scoop, 31, 31, BLUE);
+    assert_pixel(&bordered_scoop, 45, 45, RED);
+
+    Ok(())
+}
+
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
     Size {
         width: DevicePixels(width),
@@ -453,6 +542,7 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         background: color.into(),
         border_color: color,
         corner_radii: Corners::default(),
+        corner_shapes: Corners::default(),
         border_widths: Edges::default(),
     }
 }
@@ -476,6 +566,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
         bounds,
         content_mask: ContentMask { bounds },
         corner_radii: Corners::default(),
+        corner_shapes: Corners::default(),
     });
     scene.finish();
     scene

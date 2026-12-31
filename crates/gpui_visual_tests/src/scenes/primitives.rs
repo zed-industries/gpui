@@ -495,9 +495,9 @@ pub(crate) fn shadows() -> SceneSpec {
                                 radii,
                                 fill,
                             } = case.cell(&palette, px(blur));
-                            window.paint_drop_shadows(bounds, radii, &shadows);
+                            window.paint_drop_shadows(bounds, radii, Default::default(), &shadows);
                             window.paint_quad(filled(bounds, radii, fill));
-                            window.paint_inset_shadows(bounds, radii, &shadows);
+                            window.paint_inset_shadows(bounds, radii, Default::default(), &shadows);
                         })
                     });
                     grid = grid.row(format!("blur {blur}"), cells);

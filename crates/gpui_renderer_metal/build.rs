@@ -259,6 +259,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "UnderlineInputIndex".into(),
         "Quad".into(),
         "BorderStyle".into(),
+        "CornerShape".into(),
         "SpriteInputIndex".into(),
         "MonochromeSprite".into(),
         "PolychromeSprite".into(),

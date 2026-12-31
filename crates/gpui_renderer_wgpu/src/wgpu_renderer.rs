@@ -2997,6 +2997,7 @@ mod tests {
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
+            corner_shapes: Corners::default(),
             border_widths: Edges::default(),
         }
     }
@@ -3129,15 +3130,15 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
+        assert_eq!(std::mem::size_of::<Quad>(), 44 * 4);
+        assert_eq!(std::mem::size_of::<Shadow>(), 32 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 28 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 28 * 4);
     }
 
     #[test]
@@ -3201,6 +3202,12 @@ mod tests {
                 bottom_right: 28.0.into(),
                 bottom_left: 29.0.into(),
             },
+            corner_shapes: Corners {
+                top_left: gpui::CornerShape::ROUND,
+                top_right: gpui::CornerShape::SQUIRCLE,
+                bottom_right: gpui::CornerShape::BEVEL,
+                bottom_left: gpui::CornerShape::SCOOP,
+            },
             border_widths: Edges {
                 top: 30.0.into(),
                 right: 31.0.into(),
@@ -3250,6 +3257,10 @@ mod tests {
                 27.0_f32.to_bits(),
                 28.0_f32.to_bits(),
                 29.0_f32.to_bits(),
+                1.0_f32.to_bits(),
+                2.0_f32.to_bits(),
+                0.0_f32.to_bits(),
+                (-1.0_f32).to_bits(),
                 30.0_f32.to_bits(),
                 31.0_f32.to_bits(),
                 32.0_f32.to_bits(),

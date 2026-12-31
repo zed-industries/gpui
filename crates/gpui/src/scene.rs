@@ -1045,6 +1045,7 @@ pub struct Quad {
     pub background: Background,
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
+    pub corner_shapes: Corners<CornerShape>,
     pub border_widths: Edges<ScaledPixels>,
 }
 
@@ -1090,6 +1091,7 @@ pub struct Shadow {
     pub color: Hsla,
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
+    pub corner_shapes: Corners<CornerShape>,
     pub inset: PaddedBool32,
     pub pad: u32, // align to 8 bytes
 }
@@ -1097,6 +1099,72 @@ pub struct Shadow {
 impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
+    }
+}
+
+/// The shape of an element's corner, matching CSS `corner-shape`.
+///
+/// Represented as the CSS `superellipse(k)` exponent parameter `k`, where the
+/// corner curve uses exponent `2^k`:
+/// - `k = 1` ([`Self::ROUND`]): circular/elliptical arc
+/// - `k = 2` ([`Self::SQUIRCLE`]): squircle (`n = 4`)
+/// - `k = 0` ([`Self::BEVEL`]): straight diagonal bevel
+/// - `k = -1` ([`Self::SCOOP`]): concave circular arc
+/// - `k = +infinity` ([`Self::SQUARE`]): sharp 90-degree outer corner
+/// - `k = -infinity` ([`Self::NOTCH`]): sharp 90-degree concave cutout
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[repr(transparent)]
+pub struct CornerShape(f32);
+
+impl CornerShape {
+    const MAX_EXPONENT: f32 = 16.0;
+
+    /// A circular or elliptical arc (`superellipse(1)`).
+    pub const ROUND: Self = Self(1.0);
+    /// A smooth squircle (`superellipse(2)`).
+    pub const SQUIRCLE: Self = Self(2.0);
+    /// A straight diagonal bevel (`superellipse(0)`).
+    pub const BEVEL: Self = Self(0.0);
+    /// A concave circular arc (`superellipse(-1)`).
+    pub const SCOOP: Self = Self(-1.0);
+    /// A sharp 90-degree outer corner (`superellipse(infinity)`).
+    pub const SQUARE: Self = Self(Self::MAX_EXPONENT);
+    /// A sharp 90-degree concave cutout (`superellipse(-infinity)`).
+    pub const NOTCH: Self = Self(-Self::MAX_EXPONENT);
+
+    /// Creates a superellipse corner shape with CSS parameter `k` (curve exponent `2^k`).
+    ///
+    /// Positive values produce convex curves, `0.0` produces a bevel, and negative values
+    /// produce concave curves. `NaN` falls back to [`Self::ROUND`], and magnitudes beyond
+    /// `16.0` (including infinities) clamp to [`Self::SQUARE`] or [`Self::NOTCH`].
+    pub fn superellipse(k: f32) -> Self {
+        if k.is_nan() {
+            Self::ROUND
+        } else {
+            Self(k.clamp(-Self::MAX_EXPONENT, Self::MAX_EXPONENT))
+        }
+    }
+
+    /// Returns the clamped CSS `superellipse(k)` parameter `k`.
+    pub const fn exponent(self) -> f32 {
+        self.0
+    }
+}
+
+impl Default for CornerShape {
+    fn default() -> Self {
+        Self::ROUND
+    }
+}
+
+impl From<CornerShape> for Corners<CornerShape> {
+    fn from(shape: CornerShape) -> Self {
+        Self {
+            top_left: shape,
+            top_right: shape,
+            bottom_right: shape,
+            bottom_left: shape,
+        }
     }
 }
 
@@ -1207,6 +1275,7 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub corner_shapes: Corners<CornerShape>,
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -1669,5 +1738,29 @@ mod tests {
         assert_eq!(nested.quads.len(), direct.quads.len());
         assert_eq!(nested.underlines.len(), direct.underlines.len());
         assert_eq!(nested.native_views.len(), direct.native_views.len());
+    }
+
+    #[test]
+    fn corner_shape_constants_and_clamping() {
+        assert_eq!(CornerShape::default(), CornerShape::ROUND);
+        assert_eq!(CornerShape::superellipse(1.0), CornerShape::ROUND);
+        assert_eq!(CornerShape::superellipse(2.0), CornerShape::SQUIRCLE);
+        assert_eq!(CornerShape::superellipse(0.0), CornerShape::BEVEL);
+        assert_eq!(CornerShape::superellipse(-1.0), CornerShape::SCOOP);
+        assert_eq!(
+            CornerShape::superellipse(f32::INFINITY),
+            CornerShape::SQUARE
+        );
+        assert_eq!(
+            CornerShape::superellipse(f32::NEG_INFINITY),
+            CornerShape::NOTCH
+        );
+        assert_eq!(CornerShape::superellipse(f32::NAN), CornerShape::ROUND);
+        assert_eq!(CornerShape::superellipse(100.0), CornerShape::SQUARE);
+        assert_eq!(CornerShape::superellipse(-100.0), CornerShape::NOTCH);
+        assert_eq!(
+            Corners::from(CornerShape::SQUIRCLE),
+            Corners::all(CornerShape::SQUIRCLE)
+        );
     }
 }

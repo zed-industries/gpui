@@ -389,6 +389,7 @@ impl Element for Img {
                             bounds,
                             new_bounds,
                             corner_radii,
+                            style.corner_shapes,
                             data,
                             layout_state.frame_index,
                             self.style.grayscale,
@@ -647,6 +648,7 @@ mod tests {
                                             clip,
                                             image_bounds,
                                             Corners::default(),
+                                            Corners::default(),
                                             image.clone(),
                                             0,
                                             false,
@@ -796,6 +798,7 @@ mod tests {
                             .paint_image(
                                 bounds,
                                 image_bounds,
+                                Corners::default(),
                                 Corners::default(),
                                 image.clone(),
                                 0,

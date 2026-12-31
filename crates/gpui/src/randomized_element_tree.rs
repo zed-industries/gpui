@@ -3386,7 +3386,7 @@ fn paint_icons(
     });
     let bounds = Bounds::new(origin, size(px(12.), px(12.)));
     window.paint_layer(|window| {
-        window.paint_image(bounds, bounds, crate::Corners::all(px(3.)), image.clone(), 0, grayscale).unwrap();
+        window.paint_image(bounds, bounds, crate::Corners::all(px(3.)), crate::Corners::default(), image.clone(), 0, grayscale).unwrap();
         window.paint_svg(
             bounds,
             "randomized-tree/check.svg".into(),

@@ -1,9 +1,9 @@
 use crate::{
-    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
-    Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CornerShape, Corners,
+    CursorStyle, DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures,
+    FontStyle, FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent,
+    Length, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -519,6 +519,73 @@ pub trait Styled: Sized {
     /// Sets the border style of the element.
     fn border_dashed(mut self) -> Self {
         self.style().border_style = Some(BorderStyle::Dashed);
+        self
+    }
+
+    /// Sets the corner shape of the element, matching CSS `corner-shape`.
+    fn corner_shape(mut self, shape: impl Into<Corners<CornerShape>>) -> Self {
+        let shape = shape.into();
+        let corners = &mut self.style().corner_shapes;
+        corners.top_left = Some(shape.top_left);
+        corners.top_right = Some(shape.top_right);
+        corners.bottom_right = Some(shape.bottom_right);
+        corners.bottom_left = Some(shape.bottom_left);
+        self
+    }
+
+    /// Sets the corner shape of the top corners of the element.
+    fn corner_shape_t(mut self, shape: CornerShape) -> Self {
+        let corners = &mut self.style().corner_shapes;
+        corners.top_left = Some(shape);
+        corners.top_right = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the bottom corners of the element.
+    fn corner_shape_b(mut self, shape: CornerShape) -> Self {
+        let corners = &mut self.style().corner_shapes;
+        corners.bottom_left = Some(shape);
+        corners.bottom_right = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the left corners of the element.
+    fn corner_shape_l(mut self, shape: CornerShape) -> Self {
+        let corners = &mut self.style().corner_shapes;
+        corners.top_left = Some(shape);
+        corners.bottom_left = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the right corners of the element.
+    fn corner_shape_r(mut self, shape: CornerShape) -> Self {
+        let corners = &mut self.style().corner_shapes;
+        corners.top_right = Some(shape);
+        corners.bottom_right = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the top-left corner of the element.
+    fn corner_shape_tl(mut self, shape: CornerShape) -> Self {
+        self.style().corner_shapes.top_left = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the top-right corner of the element.
+    fn corner_shape_tr(mut self, shape: CornerShape) -> Self {
+        self.style().corner_shapes.top_right = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the bottom-left corner of the element.
+    fn corner_shape_bl(mut self, shape: CornerShape) -> Self {
+        self.style().corner_shapes.bottom_left = Some(shape);
+        self
+    }
+
+    /// Sets the corner shape of the bottom-right corner of the element.
+    fn corner_shape_br(mut self, shape: CornerShape) -> Self {
+        self.style().corner_shapes.bottom_right = Some(shape);
         self
     }
 

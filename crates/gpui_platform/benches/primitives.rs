@@ -345,6 +345,7 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
         Kind::Shadow => window.paint_drop_shadows(
             rectangle.bounds,
             Corners::all(px(4.)),
+            Corners::default(),
             &[BoxShadow {
                 color: rectangle.color,
                 offset: point(px(0.), px(2.)),
@@ -433,6 +434,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 background: rectangle.background,
                 border_color: Default::default(),
                 corner_radii: Default::default(),
+                corner_shapes: Default::default(),
                 border_widths: Default::default(),
             }),
             Kind::Shadow => scene.insert_primitive(gpui::Shadow {
@@ -444,6 +446,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 color: rectangle.color,
                 shape_bounds: bounds,
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
+                corner_shapes: Corners::default(),
                 inset: false.into(),
                 pad: 0,
             }),

@@ -2324,7 +2324,7 @@ pub struct Corners<T: Clone + Debug + Default + PartialEq> {
 
 impl<T> Corners<T>
 where
-    T: Add<T, Output = T> + Half + Clone + Debug + Default + PartialEq,
+    T: Clone + Debug + Default + PartialEq,
 {
     /// Constructs `Corners` where all sides are set to the same specified value.
     ///
@@ -2358,7 +2358,12 @@ where
             bottom_left: value,
         }
     }
+}
 
+impl<T> Corners<T>
+where
+    T: Add<T, Output = T> + Half + Clone + Debug + Default + PartialEq,
+{
     /// Returns the requested corner value, supporting all eight corner positions.
     ///
     /// For the four basic corners (TopLeft, TopRight, BottomLeft, BottomRight),

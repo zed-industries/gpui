@@ -339,6 +339,7 @@ mod tests {
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
+            corner_shapes: Corners::default(),
             border_widths: Edges::default(),
         }
     }
