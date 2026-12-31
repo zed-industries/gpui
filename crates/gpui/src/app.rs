@@ -2991,17 +2991,13 @@ impl App {
         self.pending_effects.push_back(Effect::RefreshWindows);
     }
 
-    /// Returns how the app decides whether to wait for a longer key binding.
-    pub fn key_sequence_precedence(&self) -> KeySequencePrecedence {
-        self.keymap.borrow().key_sequence_precedence()
-    }
-
     /// Sets how the app decides whether to wait for a longer key binding when the keystrokes so
     /// far also match a shorter one. Clearing the key bindings keeps this setting.
     pub fn set_key_sequence_precedence(&mut self, precedence: KeySequencePrecedence) {
         self.keymap
             .borrow_mut()
             .set_key_sequence_precedence(precedence);
+        self.pending_effects.push_back(Effect::RefreshWindows);
     }
 
     /// Get all key bindings in the app.
@@ -4200,6 +4196,25 @@ mod test {
         assert_eq!(render_count.get(), render_count_before_refresh);
         cx.run_frame();
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn setting_key_sequence_precedence_refreshes_windows(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        cx.run_frame();
+        cx.run_frame();
+        let render_count_before_change = render_count.get();
+
+        // Shown shortcuts depend on it.
+        cx.update(|cx| {
+            cx.set_key_sequence_precedence(crate::KeySequencePrecedence::DeepestThenLatest)
+        });
+        cx.run_frame();
+        assert_eq!(render_count.get(), render_count_before_change + 1);
     }
 
     #[gpui::test]

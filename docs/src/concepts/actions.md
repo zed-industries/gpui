@@ -174,8 +174,10 @@ as the strongest.
 A keystroke can match one binding and also start a longer one, like `ctrl-k` and
 `ctrl-k ctrl-s`. GPUI waits for the next keystroke if the longer binding matches a
 deeper context or was added later. If the next keystroke doesn't continue the
-longer binding, or none comes within a second, the shorter one runs. Otherwise,
-the shorter binding runs immediately.
+longer binding, or none comes within a second, the shorter one runs.
+
+If the longer binding is neither deeper nor later, GPUI doesn't wait, and the
+shorter one runs immediately.
 
 To let a shorter binding in a deeper context always run immediately, call
 `cx.set_key_sequence_precedence(KeySequencePrecedence::DeepestThenLatest)`. A

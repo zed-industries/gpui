@@ -3772,7 +3772,9 @@ impl Window {
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
-        self.is_action_available_on_node(action, node_id, cx)
+        self.rendered_frame
+            .dispatch_tree
+            .is_action_available(action, node_id, cx)
     }
 
     /// Determine whether the given action is available along the dispatch path to the given
@@ -3784,22 +3786,10 @@ impl Window {
         focus_handle: &FocusHandle,
         cx: &App,
     ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
+        let dispatch_tree = &self.rendered_frame.dispatch_tree;
+        dispatch_tree
             .focusable_node_id(focus_handle.id)
-            .is_some_and(|node_id| self.is_action_available_on_node(action, Some(node_id), cx))
-    }
-
-    fn is_action_available_on_node(
-        &self,
-        action: &dyn Action,
-        node_id: Option<DispatchNodeId>,
-        cx: &App,
-    ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
-            .is_action_available(action, node_id)
-            || cx.has_global_action_listener(action)
+            .is_some_and(|node_id| dispatch_tree.is_action_available(action, Some(node_id), cx))
     }
 
     /// The position of the mouse relative to the window.
@@ -7621,9 +7611,7 @@ impl Window {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action_on_node(action, node_id, |action| {
-                self.is_action_available_on_node(action, node_id, cx)
-            })
+            .bindings_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
@@ -7636,9 +7624,7 @@ impl Window {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action_on_node(action, node_id, |action| {
-                self.is_action_available_on_node(action, node_id, cx)
-            })
+            .highest_precedence_binding_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the key bindings for an action in a context.
@@ -7675,9 +7661,7 @@ impl Window {
         let Some(node_id) = dispatch_tree.focusable_node_id(focus_handle.id) else {
             return vec![];
         };
-        dispatch_tree.bindings_for_action_on_node(action, Some(node_id), |action| {
-            self.is_action_available_on_node(action, Some(node_id), cx)
-        })
+        dispatch_tree.bindings_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Returns the highest precedence key binding that would invoke an action on the given focus
@@ -7691,11 +7675,7 @@ impl Window {
     ) -> Option<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
-        dispatch_tree.highest_precedence_binding_for_action_on_node(
-            action,
-            Some(node_id),
-            |action| self.is_action_available_on_node(action, Some(node_id), cx),
-        )
+        dispatch_tree.highest_precedence_binding_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Find the bindings that can follow the current input sequence for the current context stack.

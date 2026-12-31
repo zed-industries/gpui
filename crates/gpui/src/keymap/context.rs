@@ -180,9 +180,6 @@ pub enum KeyBindingContextPredicate {
     Identifier(SharedString),
     /// A predicate that will match a given key-value pair.
     Equal(SharedString, SharedString),
-    /// A predicate that will match a given key-value pair not being present in any context,
-    /// like [`Self::Not`] around [`Self::Equal`].
-    NotEqual(SharedString, SharedString),
     /// A predicate that will match a given predicate appearing below another predicate.
     /// in the element tree
     Descendant(
@@ -208,25 +205,21 @@ impl fmt::Display for KeyBindingContextPredicate {
         match self {
             Self::Identifier(name) => write!(f, "{name}"),
             Self::Equal(left, right) => write!(f, "{left} == {right}"),
-            Self::NotEqual(left, right) => write!(f, "{left} != {right}"),
             // `>` groups to the left, so only a nested child needs parentheses.
             Self::Descendant(parent, child) => match child.as_ref() {
                 Self::Descendant(..) => write!(f, "{parent} > ({child})"),
                 Self::Identifier(_)
                 | Self::Equal(..)
-                | Self::NotEqual(..)
                 | Self::Not(_)
                 | Self::And(..)
                 | Self::Or(..) => write!(f, "{parent} > {child}"),
             },
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
-                Self::Equal(..)
-                | Self::NotEqual(..)
-                | Self::Descendant(..)
-                | Self::Not(_)
-                | Self::And(..)
-                | Self::Or(..) => write!(f, "!({pred})"),
+                Self::Equal(left, right) => write!(f, "{left} != {right}"),
+                Self::Descendant(..) | Self::Not(_) | Self::And(..) | Self::Or(..) => {
+                    write!(f, "!({pred})")
+                }
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
                 matches!(node, Self::Or(..) | Self::Descendant(..))
@@ -308,9 +301,6 @@ impl KeyBindingContextPredicate {
                 .get(left)
                 .map(|value| value == right)
                 .unwrap_or(false),
-            Self::NotEqual(left, right) => !all_contexts
-                .iter()
-                .any(|context| context.get(left) == Some(right)),
             Self::Not(pred) => {
                 for i in 0..all_contexts.len() {
                     if pred.eval_inner(&all_contexts[..=i], all_contexts) {
@@ -367,7 +357,6 @@ impl KeyBindingContextPredicate {
             }
             KeyBindingContextPredicate::Identifier(_) => false,
             KeyBindingContextPredicate::Equal(_, _) => false,
-            KeyBindingContextPredicate::NotEqual(_, _) => false,
             KeyBindingContextPredicate::Not(_) => false,
             KeyBindingContextPredicate::Or(_, _) => false,
         }
@@ -378,7 +367,7 @@ impl KeyBindingContextPredicate {
     fn depends_on_outer_contexts(&self) -> bool {
         match self {
             Self::Identifier(_) | Self::Equal(..) => false,
-            Self::NotEqual(..) | Self::Not(_) => true,
+            Self::Not(_) => true,
             Self::Descendant(parent, _) => parent.depends_on_outer_contexts(),
             Self::And(left, right) | Self::Or(left, right) => {
                 left.depends_on_outer_contexts() || right.depends_on_outer_contexts()
@@ -479,7 +468,7 @@ impl KeyBindingContextPredicate {
 
     fn new_neq(self, other: Self) -> Result<Self> {
         if let (Self::Identifier(left), Self::Identifier(right)) = (self, other) {
-            Ok(Self::NotEqual(left, right))
+            Ok(Self::Not(Box::new(Self::Equal(left, right))))
         } else {
             anyhow::bail!("operands of != must be identifiers");
         }
@@ -557,6 +546,7 @@ fn skip_whitespace(source: &str) -> &str {
 mod tests {
     use super::*;
     use KeyBindingContextPredicate::*;
+    use itertools::{Itertools as _, repeat_n};
 
     #[test]
     fn test_parse_context() {
@@ -621,22 +611,17 @@ mod tests {
                 ("||", left, right) => Some(Or(Box::new(left), Box::new(right))),
                 ("&&", left, right) => Some(And(Box::new(left), Box::new(right))),
                 ("==", Identifier(left), Identifier(right)) => Some(Equal(left, right)),
-                ("!=", Identifier(left), Identifier(right)) => Some(NotEqual(left, right)),
+                ("!=", Identifier(left), Identifier(right)) => {
+                    Some(Not(Box::new(Equal(left, right))))
+                }
                 _ => None,
             }
         }
 
         // Three operators between four operands, each negated up to two times.
-        for combination in 0..5usize.pow(3) * 3usize.pow(4) {
-            let mut rest = combination;
-            let mut choose = |count: usize| {
-                let choice = rest % count;
-                rest /= count;
-                choice
-            };
-            let operators = [(); 3].map(|()| OPERATORS[choose(5)]);
-            let negations = [(); 4].map(|()| choose(3));
-
+        let operators = repeat_n(OPERATORS, 3).multi_cartesian_product();
+        let negations = repeat_n(0..3, 4).multi_cartesian_product();
+        for (operators, negations) in operators.cartesian_product(negations) {
             let mut source = String::new();
             let mut operands = Vec::new();
             for (ix, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
@@ -692,7 +677,7 @@ mod tests {
                 Box::new(Identifier("a".into())),
                 Box::new(Or(
                     Box::new(Equal("b".into(), "c".into())),
-                    Box::new(NotEqual("d".into(), "e".into())),
+                    Box::new(Not(Box::new(Equal("d".into(), "e".into())))),
                 )),
             ),
         );
@@ -798,6 +783,12 @@ mod tests {
             assert_depths(predicate, &[("Workspace > Pane > Editor", None)]);
         }
 
+        // Any matching parent will do, not only the nearest.
+        assert_depths(
+            "Pane > (Split > Editor)",
+            &[("Pane > Split > Pane > Editor", Some(4))],
+        );
+
         // A negation checks all contexts.
         assert_depths(
             "!Editor",
@@ -824,7 +815,7 @@ mod tests {
             );
         }
 
-        // Below a parent, it checks all contexts below that parent. Any matching parent will do.
+        // Below a parent, it checks all contexts below that parent.
         assert_depths(
             "Pane > !Modal",
             &[
@@ -848,9 +839,6 @@ mod tests {
         }
         fn eq(a: &str, b: &str) -> Box<KeyBindingContextPredicate> {
             Box::new(Equal(SharedString::new(a), SharedString::new(b)))
-        }
-        fn not_eq(a: &str, b: &str) -> Box<KeyBindingContextPredicate> {
-            Box::new(NotEqual(SharedString::new(a), SharedString::new(b)))
         }
         fn and(
             a: Box<KeyBindingContextPredicate>,
@@ -877,7 +865,7 @@ mod tests {
         let test_cases = [
             (ident("a"), "a"),
             (eq("a", "b"), "a == b"),
-            (not_eq("a", "b"), "a != b"),
+            (not(eq("a", "b")), "a != b"),
             (descendant(ident("a"), ident("b")), "a > b"),
             (not(ident("a")), "!a"),
             (not(and(ident("a"), ident("b"))), "!(a && b)"),

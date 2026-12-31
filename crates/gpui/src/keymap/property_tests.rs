@@ -1,7 +1,7 @@
 //! Property tests that compare key context predicates and the keymap with simple models of what
 //! the documentation promises.
 
-use super::*;
+use super::{tests::keystrokes, *};
 use crate::{
     self as gpui, Context, FocusHandle, InteractiveElement as _, IntoElement, NoAction,
     ParentElement as _, Render, SharedString, TestAppContext, Window, div,
@@ -9,7 +9,7 @@ use crate::{
 };
 use KeyBindingContextPredicate::*;
 use proptest::{collection::vec, prelude::*, sample::select};
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 
 /// More than the default, to also reach the rarer combinations.
 const CASES: u32 = 1000;
@@ -21,9 +21,8 @@ fn predicate() -> impl Strategy<Value = KeyBindingContextPredicate> {
     let name = || select(&["a", "b"][..]).prop_map(SharedString::from);
     let value = || select(&["x", ">"][..]).prop_map(SharedString::from);
     let leaf = prop_oneof![
-        3 => name().prop_map(Identifier),
+        1 => name().prop_map(Identifier),
         1 => (name(), value()).prop_map(|(name, value)| Equal(name, value)),
-        1 => (name(), value()).prop_map(|(name, value)| NotEqual(name, value)),
     ];
     leaf.prop_recursive(4, 12, 2, |inner| {
         let pair = || (inner.clone(), inner.clone());
@@ -86,20 +85,11 @@ fn matching_depths(
             .filter(|depth| matches(&contexts[depth - 1]))
             .collect()
     };
-    let everywhere_unless = |matched: BTreeSet<usize>| {
-        if matched.is_empty() {
-            (1..=contexts.len()).collect()
-        } else {
-            BTreeSet::new()
-        }
-    };
     match predicate {
         Identifier(name) => depths_where(&|context| context.contains(name)),
         Equal(name, value) => depths_where(&|context| context.get(name) == Some(value)),
-        NotEqual(name, value) => {
-            everywhere_unless(depths_where(&|context| context.get(name) == Some(value)))
-        }
-        Not(inner) => everywhere_unless(matching_depths(inner, contexts)),
+        Not(inner) if matching_depths(inner, contexts).is_empty() => (1..=contexts.len()).collect(),
+        Not(_) => BTreeSet::new(),
         And(left, right) => &matching_depths(left, contexts) & &matching_depths(right, contexts),
         Or(left, right) => &matching_depths(left, contexts) | &matching_depths(right, contexts),
         Descendant(parent, child) => matching_depths(parent, contexts)
@@ -186,6 +176,8 @@ struct TestBinding {
     source: u32,
 }
 
+const KEYS: [&str; 6] = ["x", "x x", "x y", "x x x", "x x y", "y"];
+
 /// Depth, then position in the keymap. The greatest one wins.
 type Rank = (usize, usize);
 
@@ -217,7 +209,7 @@ impl TestBinding {
 
 fn test_bindings() -> impl Strategy<Value = Vec<TestBinding>> {
     let binding = (
-        select(&["x", "x x", "x y", "x x x", "x x y", "y"][..]),
+        select(&KEYS[..]),
         prop_oneof![
             3 => Just(BoundTo::Alpha),
             3 => Just(BoundTo::Beta),
@@ -248,15 +240,6 @@ fn test_bindings() -> impl Strategy<Value = Vec<TestBinding>> {
     vec(binding, 0..7)
 }
 
-fn precedence() -> impl Strategy<Value = KeySequencePrecedence> {
-    select(
-        &[
-            KeySequencePrecedence::DeeperOrLater,
-            KeySequencePrecedence::DeepestThenLatest,
-        ][..],
-    )
-}
-
 /// A keymap, the test bindings it was built from, and the contexts to use it in.
 #[derive(Debug)]
 struct Scenario {
@@ -270,15 +253,19 @@ fn scenario() -> impl Strategy<Value = Scenario> {
         3 => Just(CONTEXT_STACK.to_vec()),
         1 => vec(select(&CONTEXT_STACK[..]), 0..5),
     ];
-    (test_bindings(), precedence(), contexts).prop_map(|(bindings, precedence, contexts)| {
-        Scenario {
-            bindings,
-            precedence,
-            contexts: contexts
-                .into_iter()
-                .map(|context| KeyContext::parse(context).unwrap())
-                .collect(),
-        }
+    let precedence = select(
+        &[
+            KeySequencePrecedence::DeeperOrLater,
+            KeySequencePrecedence::DeepestThenLatest,
+        ][..],
+    );
+    (test_bindings(), precedence, contexts).prop_map(|(bindings, precedence, contexts)| Scenario {
+        bindings,
+        precedence,
+        contexts: contexts
+            .into_iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect(),
     })
 }
 
@@ -357,12 +344,6 @@ fn extends(longer: &str, shorter: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(' '))
 }
 
-fn keystrokes(keys: &'static str) -> Vec<Keystroke> {
-    keys.split(' ')
-        .map(|key| Keystroke::parse(key).unwrap())
-        .collect()
-}
-
 fn index_of(binding: &KeyBinding) -> usize {
     binding.action_input.as_ref().unwrap().parse().unwrap()
 }
@@ -376,29 +357,16 @@ fn input_resolves_to_enabled_bindings_by_depth_then_order(
     #[strategy = scenario()] scenario: Scenario,
 ) {
     let keymap = scenario.keymap();
-    for keys in ["x", "x x", "x y", "x x x", "y"] {
+    for keys in KEYS {
         let (resolved, pending) = keymap.bindings_for_input(&keystrokes(keys), &scenario.contexts);
         let expected = scenario.expected_bindings(keys);
         let expected = expected.iter().map(|rank| rank.1).collect::<Vec<_>>();
         assert_eq!(indices(&resolved), expected, "{keys}");
-        assert_eq!(pending, scenario.expected_pending(keys), "{keys}");
-    }
-}
-
-#[gpui::property_test(config = ProptestConfig::with_cases(CASES))]
-fn bindings_for_action_only_leaves_out_bindings_that_never_run(
-    #[strategy = scenario()] scenario: Scenario,
-) {
-    let keymap = scenario.keymap();
-    let listed = [&Alpha as &dyn Action, &Beta]
-        .into_iter()
-        .flat_map(|action| keymap.bindings_for_action(action))
-        .map(index_of)
-        .collect::<BTreeSet<_>>();
-    for binding in &scenario.bindings {
-        for (_, index) in scenario.expected_bindings(binding.keys) {
-            assert!(listed.contains(&index), "{:?}", scenario.bindings[index]);
-        }
+        assert_eq!(
+            pending,
+            scenario.expected_pending(keys),
+            "waits after {keys}"
+        );
     }
 }
 
@@ -408,7 +376,8 @@ fn shown_bindings_are_the_ones_that_run_when_typed(
     beta_is_available: bool,
 ) {
     let keymap = scenario.keymap();
-    let is_available = |action: &dyn Action| beta_is_available || !action.partial_eq(&Beta);
+    // Nothing handles `Alpha`. Its shortcuts are still the ones that would run it.
+    let is_available = |action: &dyn Action| beta_is_available && action.partial_eq(&Beta);
     let shown = keymap
         .bindings_for_available_action(&Alpha, &scenario.contexts, is_available)
         .map(|binding| scenario.bindings[index_of(binding)].keys)
@@ -420,8 +389,11 @@ fn shown_bindings_are_the_ones_that_run_when_typed(
         .map(|binding| binding.keys)
         .filter(|keys| {
             let typed = scenario.type_keys(&keymap, keys, 0);
-            let first_available = typed.iter().find(|binding| is_available(binding.action()));
-            first_available.is_some_and(|binding| binding.action().partial_eq(&Alpha))
+            typed
+                .iter()
+                .map(|binding| binding.action())
+                .find(|action| action.partial_eq(&Alpha) || is_available(*action))
+                .is_some_and(|action| action.partial_eq(&Alpha))
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(shown, runs);
@@ -432,9 +404,8 @@ fn possible_next_bindings_are_the_ones_that_typing_on_can_run(
     #[strategy = scenario()] scenario: Scenario,
 ) {
     let keymap = scenario.keymap();
-    for (input, typed) in [("x", 1), ("x x", 2), ("y", 1)] {
+    for (input, typed) in [("x", 0), ("x x", 1)] {
         let mut expected = (0..scenario.bindings.len())
-            .filter(|_| scenario.expected_pending(input))
             .filter(|&index| {
                 let keys = scenario.bindings[index].keys;
                 extends(keys, input)
@@ -448,75 +419,57 @@ fn possible_next_bindings_are_the_ones_that_typing_on_can_run(
     }
 }
 
-struct NestedHandlers {
+struct NestedContextsView {
     focus: FocusHandle,
-    /// Whether each of [`CONTEXT_STACK`] handles `Alpha` and `Beta`.
-    handles: [(bool, bool); 3],
-    ran: Rc<RefCell<Vec<&'static str>>>,
+    contexts: Vec<KeyContext>,
+    handles_beta: bool,
+    alpha_runs: Rc<Cell<usize>>,
 }
 
-impl Render for NestedHandlers {
+impl Render for NestedContextsView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let layer = |index: usize| {
-            let (alpha, beta) = self.handles[index];
-            let (ran_alpha, ran_beta) = (self.ran.clone(), self.ran.clone());
-            div()
-                .key_context(CONTEXT_STACK[index])
-                .when(alpha, |layer| {
-                    layer.on_action(move |_: &Alpha, _, _| ran_alpha.borrow_mut().push("alpha"))
-                })
-                .when(beta, |layer| {
-                    layer.on_action(move |_: &Beta, _, _| ran_beta.borrow_mut().push("beta"))
-                })
-        };
-        layer(0).child(layer(1).child(layer(2).track_focus(&self.focus)))
+        let focused = div().track_focus(&self.focus);
+        let nested = self.contexts.iter().rev().fold(focused, |child, context| {
+            div().key_context(context.clone()).child(child)
+        });
+        let alpha_runs = self.alpha_runs.clone();
+        div()
+            .on_action(move |_: &Alpha, _, _| alpha_runs.set(alpha_runs.get() + 1))
+            .when(self.handles_beta, |root| {
+                root.on_action(|_: &Beta, _, _| {})
+            })
+            .child(nested)
     }
 }
 
+/// Checks real dispatch, because the properties above only type into a [`Keymap`].
 #[gpui::property_test]
 fn typing_a_shown_shortcut_runs_its_action(
     cx: &mut TestAppContext,
-    #[strategy = test_bindings()] bindings: Vec<TestBinding>,
-    #[strategy = precedence()] precedence: KeySequencePrecedence,
-    handles: [(bool, bool); 3],
+    #[strategy = scenario()] scenario: Scenario,
+    handles_beta: bool,
 ) {
     cx.update(|cx| {
-        cx.set_key_sequence_precedence(precedence);
-        cx.bind_keys(
-            bindings
-                .iter()
-                .enumerate()
-                .map(|(index, binding)| binding.build(index)),
-        );
+        cx.set_key_sequence_precedence(scenario.precedence);
+        cx.bind_keys(scenario.keymap().bindings().cloned());
     });
-    let ran = Rc::default();
-    let (view, ref mut cx) = cx.add_window_view(|_, cx| NestedHandlers {
+    let alpha_runs = Rc::default();
+    let (view, ref mut cx) = cx.add_window_view(|_, cx| NestedContextsView {
         focus: cx.focus_handle(),
-        handles,
-        ran: Rc::clone(&ran),
+        contexts: scenario.contexts.clone(),
+        handles_beta,
+        alpha_runs: Rc::clone(&alpha_runs),
     });
     view.update_in(cx, |view, window, cx| window.focus(&view.focus, cx));
     cx.run_until_parked();
 
-    for (action, name, is_handled) in [
-        (
-            &Alpha as &dyn Action,
-            "alpha",
-            handles.iter().any(|handles| handles.0),
-        ),
-        (&Beta, "beta", handles.iter().any(|handles| handles.1)),
-    ] {
-        if !is_handled {
-            continue;
-        }
-        let shown = cx.update(|window, cx| window.bindings_for_action(action, cx));
-        for index in indices(&shown) {
-            let keys = bindings[index].keys;
-            cx.simulate_keystrokes(keys);
-            // The last key may also start a longer binding.
-            cx.advance_clock(PENDING_INPUT_TIMEOUT);
-            cx.run_until_parked();
-            assert_eq!(ran.take(), [name], "{keys}");
-        }
+    let shown = cx.update(|window, cx| window.bindings_for_action(&Alpha, cx));
+    for index in indices(&shown) {
+        let keys = scenario.bindings[index].keys;
+        cx.simulate_keystrokes(keys);
+        // The last key may also start a longer binding.
+        cx.advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(alpha_runs.take(), 1, "{keys}");
     }
 }

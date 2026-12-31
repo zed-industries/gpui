@@ -554,6 +554,7 @@ impl DispatchTree {
         &self,
         action: &dyn Action,
         target: Option<DispatchNodeId>,
+        cx: &App,
     ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -565,7 +566,7 @@ impl DispatchTree {
                 return true;
             }
         }
-        false
+        cx.has_global_action_listener(action)
     }
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
@@ -602,16 +603,18 @@ impl DispatchTree {
     }
 
     /// Like [`Self::bindings_for_action`] while `target` is focused. Also includes a binding that
-    /// runs because `is_available` returns false for the actions of the bindings that shadow it.
+    /// runs because nothing handles the actions of the bindings that shadow it.
     pub(crate) fn bindings_for_action_on_node(
         &self,
         action: &dyn Action,
         target: Option<DispatchNodeId>,
-        is_available: impl Fn(&dyn Action) -> bool,
+        cx: &App,
     ) -> Vec<KeyBinding> {
         self.keymap
             .borrow()
-            .bindings_for_available_action(action, &self.context_stack(target), is_available)
+            .bindings_for_available_action(action, &self.context_stack(target), |action| {
+                self.is_action_available(action, target, cx)
+            })
             .cloned()
             .collect()
     }
@@ -622,11 +625,13 @@ impl DispatchTree {
         &self,
         action: &dyn Action,
         target: Option<DispatchNodeId>,
-        is_available: impl Fn(&dyn Action) -> bool,
+        cx: &App,
     ) -> Option<KeyBinding> {
         self.keymap
             .borrow()
-            .bindings_for_available_action(action, &self.context_stack(target), is_available)
+            .bindings_for_available_action(action, &self.context_stack(target), |action| {
+                self.is_action_available(action, target, cx)
+            })
             .next_back()
             .cloned()
     }
