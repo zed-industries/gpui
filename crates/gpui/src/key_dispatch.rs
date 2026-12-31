@@ -828,9 +828,10 @@ mod tests {
 
     use crate::{
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
-        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
-        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
-        TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
+        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent,
+        KeySequencePrecedence, Keymap, Modifiers, Pixels, PlatformInput, PlatformWindow, Point,
+        Render, Subscription, TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window,
+        action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -1328,6 +1329,84 @@ mod tests {
 
         assert_eq!(result.pending.len(), 1);
         assert!(!result.pending_has_binding);
+    }
+
+    /// An `Editor` in a `Workspace`. The workspace handles `TestAction`.
+    struct NestedContextsTestView {
+        editor: FocusHandle,
+        editor_handles_secondary_action: bool,
+        action_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for NestedContextsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, prelude::FluentBuilder as _};
+            let action_count = self.action_count.clone();
+            crate::div()
+                .key_context("Workspace")
+                .on_action(move |_: &TestAction, _, _| action_count.set(action_count.get() + 1))
+                .child(
+                    crate::div()
+                        .key_context("Editor")
+                        .track_focus(&self.editor)
+                        .when(self.editor_handles_secondary_action, |editor| {
+                            editor.on_action(|_: &SecondaryTestAction, _, _| {})
+                        }),
+                )
+        }
+    }
+
+    fn setup_nested_contexts_test(
+        cx: &mut TestAppContext,
+        bindings: impl IntoIterator<Item = KeyBinding>,
+    ) -> (Entity<NestedContextsTestView>, VisualTestContext) {
+        cx.update(|cx| cx.bind_keys(bindings));
+        let (view, mut cx) = cx.add_window_view(|_, cx| NestedContextsTestView {
+            editor: cx.focus_handle(),
+            editor_handles_secondary_action: false,
+            action_count: Rc::default(),
+        });
+        view.update_in(&mut cx, |view, window, cx| window.focus(&view.editor, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[crate::test]
+    fn test_deeper_key_sequence_runs_despite_later_shorter_binding(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-k x", TestAction, Some("Editor")),
+                KeyBinding::new("ctrl-k", SecondaryTestAction, Some("Workspace")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-k x");
+        view.read_with(cx, |view, _| assert_eq!(view.action_count.get(), 1));
+    }
+
+    #[crate::test]
+    fn test_app_sets_key_sequence_precedence(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-k", TestAction, Some("Editor")),
+                KeyBinding::new("ctrl-k x", SecondaryTestAction, Some("Workspace")),
+            ],
+        );
+        let action_count = view.read_with(cx, |view, _| view.action_count.clone());
+
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(action_count.get(), 0);
+        cx.update(|window, cx| {
+            assert!(window.has_pending_keystrokes());
+            window.clear_pending_keystrokes(cx);
+            cx.set_key_sequence_precedence(KeySequencePrecedence::DeepestThenLatest);
+        });
+
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(action_count.get(), 1);
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
     }
 
     #[crate::test]

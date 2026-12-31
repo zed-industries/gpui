@@ -73,13 +73,14 @@ use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext,
+    KeySequencePrecedence, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph,
+    PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton, PromptHandle, PromptLevel,
+    Render, RenderImage, RenderablePromptHandle, Reservation, SharedString, Subscription,
+    SvgRenderer, SystemNotification, SystemNotificationResponse, Task, TextRenderingMode,
+    TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -2988,6 +2989,19 @@ impl App {
     pub fn clear_key_bindings(&mut self) {
         self.keymap.borrow_mut().clear();
         self.pending_effects.push_back(Effect::RefreshWindows);
+    }
+
+    /// Returns how the app decides whether to wait for a longer key binding.
+    pub fn key_sequence_precedence(&self) -> KeySequencePrecedence {
+        self.keymap.borrow().key_sequence_precedence()
+    }
+
+    /// Sets how the app decides whether to wait for a longer key binding when the keystrokes so
+    /// far also match a shorter one. Clearing the key bindings keeps this setting.
+    pub fn set_key_sequence_precedence(&mut self, precedence: KeySequencePrecedence) {
+        self.keymap
+            .borrow_mut()
+            .set_key_sequence_precedence(precedence);
     }
 
     /// Get all key bindings in the app.

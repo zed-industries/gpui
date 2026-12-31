@@ -227,7 +227,7 @@ pub use interactive::{
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,
-    KeyContext, Keymap, KeymapVersion,
+    KeyContext, KeySequencePrecedence, Keymap, KeymapVersion,
 };
 pub use path::{FillOptions, Path, PathBuilder, PathCurve, PathStyle, PathTile, StrokeOptions};
 #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
