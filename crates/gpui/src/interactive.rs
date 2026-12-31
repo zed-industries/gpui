@@ -98,8 +98,11 @@ pub enum TouchPhase {
     Cancelled,
 }
 
-/// A direct touch drag claimed by an element before touch input becomes a tap,
-/// long press, or scrolling gesture.
+/// A direct touch drag claimed by an element. The drag is offered once per
+/// touch, when the touch starts, before it becomes a tap, a long press, or a
+/// pan. A touch that catches a coasting list is the exception: its scroll
+/// `Started` is already dispatched when the drag is offered, and a claimed
+/// drag closes that scroll with a zero-distance [`TouchPhase::Ended`].
 #[derive(Clone, Debug)]
 pub struct TouchDragEvent {
     /// The phase of the touch drag.
