@@ -2561,6 +2561,7 @@ dependencies = [
  "smallvec",
  "swash",
  "unicode-bidi",
+ "unicode-properties",
  "unicode-script",
  "unicode-segmentation",
  "web-sys",
