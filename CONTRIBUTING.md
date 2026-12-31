@@ -120,7 +120,7 @@ When preparing your PR:
 
 - **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md) for testing details and the self-review checklist.
 - **For visual changes, attach screenshots or a video.** For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Add a [release note fragment](./release_notes/README.md)** for breaking changes, noteworthy new features, observable behavior changes and bug fixes, or changes to platform support or system requirements. Skip minor API additions unless they give applications a noteworthy new capability.
+- **Add a [release note fragment](./release_notes/README.md)** for breaking changes, noteworthy new features, observable behavior changes and bug fixes, or changes to platform support or system requirements. Skip minor API additions unless they give applications a noteworthy new capability. Also skip fixes for regressions that [no release contains](./release_notes/README.md#changes-to-unreleased-work).
 - **[Document nontrivial migrations](./release_notes/README.md#documenting-migrations)** in the same fragment. Run `./script/release-notes check` to validate it.
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.

@@ -17,8 +17,9 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - Add a [release note fragment](release_notes/README.md) for breaking changes,
   noteworthy new features, observable behavior changes and bug fixes, or
   changes to platform support or system requirements. Skip minor API additions
-  unless they give applications a noteworthy new capability. Run
-  `./script/release-notes check`.
+  unless they give applications a noteworthy new capability. Also skip fixes for
+  regressions that [no release contains](release_notes/README.md#changes-to-unreleased-work).
+  Run `./script/release-notes check`.
 
 ## Platform backends
 

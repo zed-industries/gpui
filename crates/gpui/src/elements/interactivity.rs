@@ -3188,12 +3188,17 @@ impl Interactivity {
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             let laid_out = element_state.and_then(|state| state.laid_out_group_hover.as_ref());
-            let is_group_hovered =
-                if let Some(group_hitbox) = GroupHitboxes::get(&group_hover.group, window, cx) {
-                    window.paint_hover_style(group_hitbox, &group_hover.style, laid_out, cx)
-                } else {
-                    laid_out.is_some_and(|laid_out| laid_out.get().is_hovered())
-                };
+            // The group stack still contains only ancestors when we resolve our own style.
+            let group_hitbox = if self.group.as_ref() == Some(&group_hover.group) {
+                hitbox.map(|hitbox| GroupHitbox::Static(hitbox.id))
+            } else {
+                GroupHitboxes::get(&group_hover.group, window, cx)
+            };
+            let is_group_hovered = if let Some(group_hitbox) = group_hitbox {
+                window.paint_hover_style(group_hitbox, &group_hover.style, laid_out, cx)
+            } else {
+                laid_out.is_some_and(|laid_out| laid_out.get().is_hovered())
+            };
             if is_group_hovered {
                 style.refine(&group_hover.style);
             }
