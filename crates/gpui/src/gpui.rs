@@ -162,6 +162,8 @@ pub use assets::{
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
 pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
+#[doc(hidden)]
+pub use color::premultiply;
 pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
     linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,

@@ -2129,6 +2129,11 @@ pub trait PlatformAtlas {
         DevicePixels(i32::MAX)
     }
 
+    /// Returns the tile for `key`, building and uploading it if it isn't cached.
+    ///
+    /// For [`AtlasTextureKind::Polychrome`] keys, the builder returns BGRA8 pixels with
+    /// straight alpha. The atlas premultiplies them before upload.
+    ///
     /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -2172,6 +2177,11 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    /// Allocates a tile and uploads `bytes` to it.
+    ///
+    /// [`AtlasTextureKind::Polychrome`] tiles arrive as BGRA8 with premultiplied alpha.
+    /// Shaders that sample them must scale all four channels by opacity and coverage, and
+    /// blend with a source color factor of one.
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2242,11 +2252,8 @@ fn premultiply_bgra(bytes: &mut Cow<'_, [u8]>) {
     if bytes.chunks_exact(4).all(|pixel| pixel[3] == 255) {
         return;
     }
-    for pixel in bytes.to_mut().chunks_exact_mut(4) {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
+    for pixel in bytes.to_mut().as_chunks_mut().0 {
+        crate::color::premultiply(pixel);
     }
 }
 
@@ -2288,8 +2295,9 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
                 let kind = entry.key().texture_kind();
-                if kind == AtlasTextureKind::Polychrome {
-                    premultiply_bgra(&mut bytes);
+                match kind {
+                    AtlasTextureKind::Polychrome => premultiply_bgra(&mut bytes),
+                    AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel => {}
                 }
                 let tile = self.backend.insert(kind, is_image, size, &bytes)?;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
