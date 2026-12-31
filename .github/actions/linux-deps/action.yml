@@ -4,20 +4,93 @@ inputs:
   link:
     description: Whether the job links native GPUI binaries
     default: 'true'
+  compositor:
+    description: Display server whose window test tools to install too (x11 or wayland)
+    default: ''
 
 runs:
   using: composite
   steps:
-    - name: Install system packages
+    - name: Select system packages
+      id: packages
       shell: bash
       env:
         LINK_NATIVE: ${{ inputs.link }}
+        COMPOSITOR: ${{ inputs.compositor }}
       run: |
         # Clippy, rustdoc and Miri don't link the desktop backends. The
         # fontconfig build script still probes the system library.
         if [[ "$LINK_NATIVE" == false ]] && pkg-config --exists fontconfig; then
           echo "Found fontconfig; no desktop libraries needed for this check."
           exit 0
+        fi
+
+        packages=(
+          build-essential
+          libfontconfig-dev
+          libwayland-dev
+          libx11-xcb-dev
+          libxcb-randr0-dev
+          libxcb-xfixes0-dev
+          libxkbcommon-dev
+          libxkbcommon-x11-dev
+          mesa-vulkan-drivers
+          pkg-config
+        )
+        case "$COMPOSITOR" in
+          '') ;;
+          x11) packages+=(libegl1 xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils) ;;
+          wayland) packages+=(sway wtype wl-clipboard) ;;
+          *)
+            echo "Unknown compositor: $COMPOSITOR" >&2
+            exit 1
+            ;;
+        esac
+
+        # The packages to download depend on what the runner image contains.
+        hash=$(printf '%s\n' "${packages[@]}" | sha256sum | cut -d ' ' -f 1)
+        prefix="linux-packages-${ImageOS:-unknown}-$RUNNER_ARCH-$hash-"
+        {
+          echo "packages=${packages[*]}"
+          echo "key=$prefix${ImageVersion:-unknown}"
+          # As in ci-setup, only scheduled and manual runs save. They must not
+          # start from another image's packages, or they would save those again.
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "save=true"
+          else
+            echo "restore-key=$prefix"
+          fi
+        } >> "$GITHUB_OUTPUT"
+
+    # The Ubuntu mirror is very slow from some runners, but the cache isn't.
+    - name: Restore system packages
+      if: steps.packages.outputs.packages != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/gpui-linux-packages
+        key: ${{ steps.packages.outputs.key }}
+        restore-keys: ${{ steps.packages.outputs.restore-key }}
+
+    - name: Install system packages
+      id: install
+      if: steps.packages.outputs.packages != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ steps.packages.outputs.packages }}
+        SAVE: ${{ steps.packages.outputs.save }}
+      run: |
+        read -r -a packages <<< "$PACKAGES"
+        cache="$HOME/.cache/gpui-linux-packages"
+
+        # Packages saved on another image can conflict with this one or lack a
+        # package that it doesn't include.
+        if [[ -d "$cache" ]]; then
+          if sudo apt-get install -y --no-install-recommends "$cache"/*.deb &&
+            dpkg --status "${packages[@]}" > /dev/null; then
+            exit 0
+          fi
+          echo "The cached packages don't fit this image; downloading them instead."
+          rm -rf "$cache"
         fi
 
         # Ubuntu mirrors occasionally serve indexes mid-sync, which fails with
@@ -33,14 +106,27 @@ runs:
           echo "apt-get update failed (attempt $attempt), retrying in 30s..."
           sleep 30
         done
+        archives="$RUNNER_TEMP/linux-packages"
+        mkdir -p "$archives/partial"
         sudo apt-get install -y --no-install-recommends \
-          build-essential \
-          libfontconfig-dev \
-          libwayland-dev \
-          libx11-xcb-dev \
-          libxcb-randr0-dev \
-          libxcb-xfixes0-dev \
-          libxkbcommon-dev \
-          libxkbcommon-x11-dev \
-          mesa-vulkan-drivers \
-          pkg-config
+          -o Dir::Cache::archives="$archives" \
+          -o APT::Keep-Downloaded-Packages=true \
+          "${packages[@]}"
+
+        if [[ "$SAVE" == true ]] && compgen -G "$archives/*.deb" > /dev/null; then
+          mkdir -p "$cache"
+          for package in "$archives"/*.deb; do
+            # apt writes the colon in a version as `%3a`, but can decode it
+            # again when it is given the file's path.
+            name=${package##*/}
+            cp "$package" "$cache/${name//%3a/_}"
+          done
+          echo "downloaded=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save system packages
+      if: steps.install.outputs.downloaded == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/gpui-linux-packages
+        key: ${{ steps.packages.outputs.key }}

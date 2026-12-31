@@ -32,11 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - backend: x11
-            packages: libegl1 xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
-          - backend: wayland
-            packages: sway wtype wl-clipboard
+        backend: [x11, wayland]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -50,12 +46,8 @@ jobs:
           r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
           bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
       - uses: ./.github/actions/linux-deps
-      - name: Install the test compositor
-        env:
-          PACKAGES: ${{ matrix.packages }}
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
+        with:
+          compositor: ${{ matrix.backend }}
       # Checking the whole workspace would unify the two backends via defaults,
       # and building the tests adds the dev-dependencies' features.
       - name: Check the backend in isolation
