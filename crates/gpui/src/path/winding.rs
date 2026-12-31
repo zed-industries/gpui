@@ -99,13 +99,22 @@ impl PathTiles {
     }
 }
 
-pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
-    debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
-    if curves.is_empty() {
+pub(super) fn bin(
+    curves: &[PathCurve],
+    even_odd: bool,
+    scale: f32,
+    origin: Point<f32>,
+) -> PathTiles {
+    if curves.is_empty()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !origin.x.is_finite()
+        || !origin.y.is_finite()
+    {
         return PathTiles::default();
     }
     BINNER.with_borrow_mut(|binner| {
-        let (min, max, length) = binner.scale(curves, scale);
+        let (min, max, length) = binner.transform(curves, scale, origin);
         let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
             return PathTiles::default();
@@ -219,13 +228,18 @@ struct Span {
 }
 
 impl Binner {
-    fn scale(&mut self, curves: &[PathCurve], scale: f32) -> (Point<f32>, Point<f32>, f32) {
+    fn transform(
+        &mut self,
+        curves: &[PathCurve],
+        scale: f32,
+        origin: Point<f32>,
+    ) -> (Point<f32>, Point<f32>, f32) {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut length = 0.0;
         self.input.clear();
         self.input.extend(curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
+            let curve = curve.transformed(scale, origin);
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());
@@ -624,13 +638,13 @@ impl Measure {
 }
 
 impl PathCurve {
-    fn scaled(&self, scale: f32) -> Self {
-        let scale_point = |p: Point<f32>| point(p.x * scale, p.y * scale);
+    fn transformed(&self, scale: f32, origin: Point<f32>) -> Self {
+        // Only the endpoints are positions. The polynomial coefficients are vectors.
         Self {
-            p0: scale_point(self.p0),
-            p1: scale_point(self.p1),
-            a: scale_point(self.a),
-            b: scale_point(self.b),
+            p0: self.p0 * scale + origin,
+            p1: self.p1 * scale + origin,
+            a: self.a * scale,
+            b: self.b * scale,
             sign: self.sign,
             pad: 0,
         }
@@ -710,6 +724,57 @@ mod tests {
         ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
     };
     use gpui_util::collections::FxHashMap;
+
+    #[test]
+    fn placement_matches_building_at_window_coordinates() {
+        let build = |origin: Point<Pixels>, scale: f32| {
+            let at = |x, y| origin + point(px(x), px(y)) * scale;
+            let mut builder = PathBuilder::fill();
+            builder.move_to(at(0., 0.));
+            builder.curve_to(at(256., 256.), at(64., 192.));
+            builder.line_to(at(0., 256.));
+            builder.close();
+            builder.build().unwrap()
+        };
+        let path = build(Point::default(), 1.);
+        let paint = |path, display_scale| {
+            let bounds = Bounds {
+                origin: point(px(40.), px(96.)),
+                size: size(px(64.), px(64.)),
+            };
+            PaintedPath::new(path, display_scale, ContentMask { bounds }, black().into())
+        };
+        for (origin, scale) in [
+            (point(px(-8.5), px(16.25)), 1.),
+            (point(px(32.5), px(64.25)), 0.5),
+        ] {
+            for display_scale in [1.25, 1.5] {
+                let placed = path.placed_at(origin, scale);
+                assert!(std::sync::Arc::ptr_eq(&path.curves, &placed.curves));
+                let total = placed.bin(display_scale).tiles().len();
+                let actual = paint(placed, display_scale);
+                assert!(actual.tile_count() > 0 && actual.tile_count() < total);
+                assert_eq!(actual, paint(build(origin, scale), display_scale));
+            }
+        }
+        assert_eq!(
+            paint(path.clone(), 1.5),
+            paint(path.placed_at(Point::default(), 1.), 1.5)
+        );
+        let outside = path.placed_at(point(px(200.), px(200.)), 1.);
+        assert_eq!(paint(outside, 1.5).tile_count(), 0);
+    }
+
+    #[test]
+    fn placement_overflow_skips_the_path() {
+        let path = square(0., 0., 100., 100.);
+        for (origin, scale) in [
+            (point(px(f32::MAX), px(0.)), 1.),
+            (Point::default(), f32::MAX),
+        ] {
+            assert!(path.placed_at(origin, scale).bin(2.).tiles().is_empty());
+        }
+    }
 
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
