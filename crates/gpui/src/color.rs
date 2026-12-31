@@ -1122,6 +1122,12 @@ mod tests {
     }
 
     #[test]
+    fn test_rgba_blend_over_transparent_background() {
+        let foreground = rgba(0x00ff0080);
+        assert_eq!(rgba(0xff000000).blend(foreground), foreground);
+    }
+
+    #[test]
     fn test_background_solid() {
         let color = Hsla::from(rgba(0xff0099ff));
         let mut background = Background::from(color);
