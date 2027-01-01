@@ -1082,6 +1082,8 @@ impl WindowsWindowInner {
     // messages), so report the change after that update completes.
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
+        // The new display's vsync worker may have scanned before the window moved there.
+        self.wake_vsync_if_shown();
         let this = self.clone();
         self.resources
             .executor

@@ -50,7 +50,7 @@ use crate::messages::{
 };
 use crate::system_notifications::SystemNotificationState;
 use crate::util::{OleApartment, get_window_long, load_cursor, set_window_long, system_appearance};
-use crate::vsync::VSyncProvider;
+use crate::vsync::{FrameClock, VSyncProvider, slow_displays};
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
@@ -114,9 +114,30 @@ struct WindowsPlatformState {
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
-    vsync: RefCell<Option<Arc<VsyncWorker>>>,
+    vsync: RefCell<Option<VsyncWorkers>>,
     power_mode: Cell<PowerMode>,
     effective_power: RefCell<Option<(power::Registration, Task<()>)>>,
+}
+
+type DeviceCheck = Arc<Mutex<dyn FnMut() -> Result<()> + Send>>;
+
+/// The vsync workers of a graphics session.
+struct VsyncWorkers {
+    compositor: Arc<VsyncWorker>,
+    /// One worker for each display slower than the compositor.
+    slow_displays: SmallVec<[Arc<VsyncWorker>; 2]>,
+    check_device: DeviceCheck,
+}
+
+impl VsyncWorkers {
+    fn iter(&self) -> impl Iterator<Item = &Arc<VsyncWorker>> {
+        let Self {
+            compositor,
+            slow_displays,
+            check_device: _,
+        } = self;
+        std::iter::once(compositor).chain(slow_displays)
+    }
 }
 
 #[derive(Default)]
@@ -328,7 +349,11 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn install_vsync_for_test(&self) -> Arc<VsyncWorker> {
         let worker = Arc::new(VsyncWorker::default());
-        self.inner.replace_vsync(Some(worker.clone()));
+        self.inner.replace_vsync(Some(VsyncWorkers {
+            compositor: worker.clone(),
+            slow_displays: SmallVec::new(),
+            check_device: Arc::new(Mutex::new(|| Ok(()))),
+        }));
         worker
     }
 
@@ -417,7 +442,7 @@ impl WindowsPlatform {
             }
         });
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
-        self.begin_vsync_thread(device_monitor);
+        self.inner.begin_vsync(Arc::new(Mutex::new(device_monitor)));
         Ok(())
     }
 
@@ -425,26 +450,6 @@ impl WindowsPlatform {
     fn detach_gpu(&self) {
         self.inner.replace_vsync(None);
         self.inner.state.graphics.borrow_mut().take();
-    }
-
-    fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let worker = Arc::new(VsyncWorker::default());
-        self.inner.replace_vsync(Some(worker.clone()));
-        let all_windows = self.inner.windows.vsync_windows();
-
-        self.foreground_executor
-            .background_executor()
-            .dedicated()
-            .name("VSyncProvider")
-            .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
-                worker.run(
-                    || vsync_provider.wait_for_vsync(),
-                    device_monitor,
-                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
-                );
-            })
-            .detach();
     }
 }
 
@@ -731,11 +736,11 @@ impl Platform for WindowsPlatform {
         });
         let state = &self.inner.state;
         let graphics = state.graphics.try_borrow().ok();
-        let vsync_running = state
-            .vsync
-            .try_borrow()
-            .ok()
-            .map(|worker| worker.as_ref().is_some_and(|worker| !worker.is_stopped()));
+        let vsync_running = state.vsync.try_borrow().ok().map(|workers| {
+            workers
+                .as_ref()
+                .is_some_and(|workers| !workers.compositor.is_stopped())
+        });
         serde_json::json!({
             "registered_window_ids": registered_window_ids,
             "foreground_window_id": self.inner.windows.get(foreground)
@@ -1162,16 +1167,87 @@ impl WindowsPlatformInner {
             .unwrap_or_else(|| system_appearance().log_err().unwrap_or_default())
     }
 
-    fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
+    fn replace_vsync(&self, next: Option<VsyncWorkers>) {
         if let Some(previous) = self.state.vsync.replace(next) {
             // Never join here. Recovery may be sending a synchronous UI message.
-            previous.stop();
+            previous.iter().for_each(|worker| worker.stop());
         }
     }
 
+    fn begin_vsync(&self, check_device: DeviceCheck) {
+        let compositor = self.spawn_vsync_worker(
+            FrameClock::Compositor,
+            check_device.clone(),
+            VSyncProvider::compositor,
+        );
+        self.replace_vsync(Some(VsyncWorkers {
+            compositor,
+            slow_displays: SmallVec::new(),
+            check_device,
+        }));
+        self.restart_slow_display_vsync();
+    }
+
+    /// Matches the vsync workers to the connected displays and their modes.
+    fn restart_slow_display_vsync(&self) {
+        let displays = slow_displays(WindowsDisplay::refresh_intervals());
+        let mut vsync = self.state.vsync.borrow_mut();
+        let Some(VsyncWorkers {
+            compositor: _,
+            slow_displays: workers,
+            check_device,
+        }) = vsync.as_mut()
+        else {
+            return;
+        };
+        for worker in workers.drain(..) {
+            worker.stop();
+        }
+        self.windows
+            .set_slow_displays(displays.iter().map(|display| display.id).collect());
+        workers.extend(displays.into_iter().map(|display| {
+            self.spawn_vsync_worker(
+                FrameClock::Display(display.id),
+                check_device.clone(),
+                move || VSyncProvider::for_display(display),
+            )
+        }));
+    }
+
+    fn spawn_vsync_worker(
+        &self,
+        clock: FrameClock,
+        check_device: DeviceCheck,
+        provider: impl FnOnce() -> VSyncProvider + Send + 'static,
+    ) -> Arc<VsyncWorker> {
+        let worker = Arc::new(VsyncWorker::default());
+        let windows = self.windows.vsync_windows();
+        self.foreground
+            .executor()
+            .background_executor()
+            .dedicated()
+            .name("VSyncProvider")
+            .spawn({
+                let worker = worker.clone();
+                move |_| async move {
+                    let provider = provider();
+                    worker.run(
+                        || provider.wait_for_vsync(),
+                        || (*check_device.lock())(),
+                        |at, source| {
+                            let windows = windows.upgrade()?;
+                            Some(windows.request_frames(&worker, clock, at, source))
+                        },
+                    );
+                }
+            })
+            .detach();
+        worker
+    }
+
     pub(crate) fn wake_vsync(&self) {
-        if let Some(worker) = self.state.vsync.borrow().as_ref() {
-            worker.wake();
+        if let Some(workers) = self.state.vsync.borrow().as_ref() {
+            workers.iter().for_each(|worker| worker.wake());
         }
     }
 
@@ -1311,6 +1387,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
+        self.restart_slow_display_vsync();
         self.wake_vsync();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
