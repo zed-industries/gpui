@@ -375,6 +375,7 @@ impl LineLayout {
         PlacedLine::new(
             self,
             &[],
+            false,
             line_height,
             align,
             align_width.unwrap_or(self.width),
@@ -1096,6 +1097,7 @@ mod tests {
                             glyph_ix: 2,
                         }]),
                         wrap_width: Some(px(16.)),
+                        right_to_left: false,
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
@@ -1166,8 +1168,15 @@ mod tests {
             let offset = underline_y_offset(height, line.ascent, line.descent);
             let mut observed = Vec::new();
             paint_line(
-                PlacedLine::new(&line.layout, &wraps, height, TextAlign::Left, line.width())
-                    .at(origin),
+                PlacedLine::new(
+                    &line.layout,
+                    &wraps,
+                    false,
+                    height,
+                    TextAlign::Left,
+                    line.width(),
+                )
+                .at(origin),
                 &line.decoration_runs,
                 window,
                 &mut |_, pos, _, _, _| observed.push(pos.y),
@@ -1218,6 +1227,7 @@ mod tests {
                             glyph_ix: 3,
                         }]),
                         wrap_width: Some(px(32.)),
+                        right_to_left: false,
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),
@@ -2052,6 +2062,7 @@ mod tests {
                 unwrapped_layout: Arc::new(layout),
                 wrap_boundaries: wraps,
                 wrap_width: Some(width),
+                right_to_left: false,
             }),
             text: "é".repeat(cells.len()).into(),
             decoration_runs: spans.into_iter().map(|span| span.style).collect(),
@@ -2232,8 +2243,14 @@ mod tests {
             window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
                 let mask = window.content_mask().bounds;
                 let last = height * (rows - 1);
-                let placed =
-                    PlacedLine::new(&layout, &wraps, height, TextAlign::Left, layout.width);
+                let placed = PlacedLine::new(
+                    &layout,
+                    &wraps,
+                    false,
+                    height,
+                    TextAlign::Left,
+                    layout.width,
+                );
                 let sprites = |window: &mut Window| {
                     window
                         .flatten_painted_scene()
