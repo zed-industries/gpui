@@ -431,7 +431,7 @@ fn task_dialog(
             PromptButton::Ok(_) => IDOK.0,
             PromptButton::Cancel(_) => IDCANCEL.0,
             // Win32 reserves low positive IDs for standard buttons.
-            PromptButton::Other(_) => -(index as i32) - 1,
+            PromptButton::Other(_) | PromptButton::Destructive(_) => -(index as i32) - 1,
         };
         buttons.push(TASKDIALOG_BUTTON {
             nButtonID: id,
