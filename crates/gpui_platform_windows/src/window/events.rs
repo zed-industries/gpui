@@ -30,7 +30,7 @@ use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, MouseArea, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    caret::physical_caret_rect, is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
@@ -89,6 +89,14 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_SETFOCUS => {
+                self.schedule_system_caret_sync();
+                None
+            }
+            WM_KILLFOCUS => {
+                self.clear_system_caret();
+                None
+            }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
@@ -186,6 +194,7 @@ impl WindowsWindowInner {
             )?);
         }
         self.state.notify_moved();
+        self.state.system_caret.notify_window_moved(handle);
         Some(0)
     }
 
@@ -234,6 +243,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_change(&self, should_resize_renderer: bool) {
+        self.state.system_caret.mark_dirty();
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
@@ -304,6 +314,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self) -> Option<isize> {
+        self.clear_system_caret();
         self.destroyed.set(true);
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
@@ -366,6 +377,9 @@ impl WindowsWindowInner {
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
+        if pressed_button == Some(MouseButton::Left) {
+            self.state.system_caret.mark_dirty();
+        }
         if handled { Some(0) } else { Some(1) }
     }
 
@@ -446,6 +460,7 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.state.system_caret.mark_dirty();
         let Some(input) = handle_key_event(
             wparam,
             lparam,
@@ -490,6 +505,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+        self.state.system_caret.mark_dirty();
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
@@ -523,6 +539,7 @@ impl WindowsWindowInner {
                         handler.paste(item);
                     }
                 });
+                this.schedule_system_caret_sync();
             })
             .detach();
         Some(0)
@@ -556,6 +573,9 @@ impl WindowsWindowInner {
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
+        if button == MouseButton::Left {
+            self.state.system_caret.mark_dirty();
+        }
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -609,6 +629,9 @@ impl WindowsWindowInner {
             self.state.scale_factor.get(),
         );
         let result = self.dispatch_mouse_up(button, logical_position, click_count);
+        if button == MouseButton::Left {
+            self.state.system_caret.mark_dirty();
+        }
         if !press.is_held() {
             return if result.is_some_and(|result| !result.propagate) {
                 Some(0)
@@ -717,6 +740,7 @@ impl WindowsWindowInner {
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
+        self.state.system_caret.mark_dirty();
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -753,6 +777,7 @@ impl WindowsWindowInner {
         });
         let handled = !func(event).propagate;
         self.state.callbacks.input.set(Some(func));
+        self.state.system_caret.mark_dirty();
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -770,11 +795,118 @@ impl WindowsWindowInner {
         })
     }
 
-    fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+    fn handle_ime_position(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         if let Some(caret_position) = self.retrieve_caret_position() {
             self.update_ime_position(handle, caret_position);
         }
+        self.schedule_system_caret_sync();
         Some(0)
+    }
+
+    fn retrieve_caret_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.with_input_handler(|input_handler| {
+            if input_handler.focus_id().is_some()
+                && !input_handler.query_accepts_focused_text_input()
+            {
+                return None;
+            }
+            let selection = input_handler.selected_text_range(false)?;
+            let caret_offset = if selection.reversed {
+                selection.range.start
+            } else {
+                selection.range.end
+            };
+            input_handler
+                .bounds_for_range(caret_offset..caret_offset)
+                .or_else(|| {
+                    if selection.range.is_empty() {
+                        return None;
+                    }
+                    let full = input_handler.bounds_for_range(selection.range)?;
+                    let x = if selection.reversed {
+                        full.left()
+                    } else {
+                        full.right()
+                    };
+                    Some(Bounds::new(
+                        point(x, full.top()),
+                        size(px(0.), full.size.height),
+                    ))
+                })
+        })?
+    }
+
+    pub(super) fn schedule_system_caret_sync(self: &Rc<Self>) {
+        if !self.is_registered() {
+            self.clear_system_caret();
+            return;
+        }
+        self.state.system_caret.mark_dirty();
+        if self.state.system_caret.is_in_draw() || !self.state.system_caret.begin_sync() {
+            return;
+        }
+        let this = Rc::downgrade(self);
+        self.resources
+            .executor
+            .spawn(async move {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                this.state.system_caret.finish_sync();
+                if !this.is_registered() {
+                    this.clear_system_caret();
+                    return;
+                }
+                if !this.state.system_caret.take_dirty() {
+                    return;
+                }
+                this.update_ime_enabled(this.hwnd);
+                this.sync_system_caret(this.hwnd);
+            })
+            .detach();
+    }
+
+    pub(super) fn clear_system_caret(&self) {
+        self.state.system_caret.clear(self.hwnd);
+    }
+
+    fn can_own_system_caret(&self, handle: HWND) -> bool {
+        // SAFETY: `GetFocus` inspects the calling UI thread's focus state with no pointers.
+        self.is_registered() && self.state.ime_enabled.get() && unsafe { GetFocus() } == handle
+    }
+
+    fn apply_system_caret_bounds(&self, handle: HWND, bounds: Bounds<Pixels>) {
+        if let Some(rect) = physical_caret_rect(
+            bounds,
+            self.state.scale_factor.get(),
+            self.state.client_size.get(),
+        ) {
+            self.state.system_caret.update(handle, rect);
+        } else {
+            self.state.system_caret.clear(handle);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn update_system_caret_bounds(&self, handle: HWND, bounds: Bounds<Pixels>) {
+        self.state.system_caret.clear_dirty();
+        if !self.can_own_system_caret(handle) {
+            self.state.system_caret.clear(handle);
+            return;
+        }
+        self.apply_system_caret_bounds(handle, bounds);
+    }
+
+    fn sync_system_caret(&self, handle: HWND) {
+        self.state.system_caret.clear_dirty();
+        if !self.can_own_system_caret(handle) {
+            self.state.system_caret.clear(handle);
+            return;
+        }
+        match self.retrieve_caret_bounds() {
+            Some(bounds) => self.apply_system_caret_bounds(handle, bounds),
+            None => self.state.system_caret.clear(handle),
+        }
     }
 
     pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
@@ -814,6 +946,9 @@ impl WindowsWindowInner {
             return;
         }
         self.state.ime_enabled.set(ime_enabled);
+        if ime_enabled {
+            self.state.system_caret.mark_dirty();
+        }
         unsafe {
             if ime_enabled {
                 ImmAssociateContextEx(handle, HIMC::default(), IACE_DEFAULT)
@@ -836,9 +971,12 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_ime_composition(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        let result = self.handle_ime_composition_inner(*ctx, lparam);
+        drop(ctx);
+        self.schedule_system_caret_sync();
+        result
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -1697,6 +1835,7 @@ impl WindowsWindowInner {
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
+            self.state.system_caret.mark_dirty();
             if let Some(mut func) = self.state.callbacks.input.take() {
                 for event in events {
                     func(event);
@@ -1720,6 +1859,7 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let caret_draw_guard = self.state.system_caret.enter_draw();
         request_frame(RequestFrameOptions {
             bypass_inactive_throttling: false,
             require_presentation: false,
@@ -1727,9 +1867,15 @@ impl WindowsWindowInner {
             signal_at,
             signal_source,
         });
+        drop(caret_draw_guard);
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
+        if !self.state.ime_enabled.get() {
+            self.clear_system_caret();
+        } else if self.state.system_caret.take_dirty() {
+            self.sync_system_caret(handle);
+        }
 
         Some(0)
     }

@@ -1,5 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod caret;
 mod direct_manipulation;
 mod events;
 mod registry;
@@ -49,6 +50,7 @@ use crate::system_settings::WindowsSystemSettings;
 use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
+use crate::window::caret::SystemCaret;
 use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::*;
 
@@ -170,6 +172,7 @@ struct WindowsWindowState {
     frame_requested: Arc<AtomicBool>,
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
+    system_caret: SystemCaret,
     pending_surrogate: Cell<Option<u16>>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
@@ -271,6 +274,7 @@ impl WindowsWindowState {
             frame_requested: Arc::new(AtomicBool::new(false)),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
+            system_caret: SystemCaret::default(),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -1074,6 +1078,7 @@ impl Drop for WindowsWindow {
             return;
         }
         self.inner.unregister();
+        self.inner.clear_system_caret();
         // Hiding the HWND can report deactivation, visibility, or size changes
         // after the GPUI window is gone. Clear any frame callback stashed while
         // minimized so a later `WM_SIZE` cannot restore it before destruction.
@@ -1297,6 +1302,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.state
+            .system_caret
+            .note_focus_id(input_handler.focus_id());
         self.state.input_handler.set(Some(input_handler));
     }
 
@@ -1579,6 +1587,19 @@ impl PlatformWindow for WindowsWindow {
 
         self.inner
             .update_ime_position(self.inner.hwnd, caret_position);
+        self.inner.schedule_system_caret_sync();
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        match change {
+            TextInputStateChange::FocusLost => {
+                self.state.system_caret.clear_focus_id();
+                self.inner.clear_system_caret();
+            }
+            TextInputStateChange::FocusGained
+            | TextInputStateChange::SelectionChanged
+            | TextInputStateChange::ContentChanged => self.inner.schedule_system_caret_sync(),
+        }
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
