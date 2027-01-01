@@ -587,8 +587,9 @@ impl Platform for WindowsPlatform {
         if self.inner.shutting_down.get() {
             return;
         }
+        let inner = self.inner.clone();
         self.foreground_executor()
-            .spawn(async { unsafe { PostQuitMessage(0) } })
+            .spawn(async move { inner.foreground.post_quit() })
             .detach();
     }
 
@@ -661,6 +662,7 @@ impl Platform for WindowsPlatform {
             log::error!("failed to restart: PowerShell is unavailable");
             return;
         };
+        let inner = self.inner.clone();
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
@@ -679,7 +681,7 @@ impl Platform for WindowsPlatform {
                 let restart_process = command.spawn();
 
                 match restart_process {
-                    Ok(_) => unsafe { PostQuitMessage(0) },
+                    Ok(_) => inner.foreground.post_quit(),
                     Err(e) => log::error!("failed to spawn restart script: {:?}", e),
                 }
             })
@@ -1421,7 +1423,7 @@ impl WindowsPlatformInner {
         // Shutdown couldn't run synchronously, since the AppCell is already borrowed.
         // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
         // we may get to gracefully shut down the app before we're terminated by the OS.
-        unsafe { PostQuitMessage(0) };
+        self.foreground.post_quit();
         Some(0)
     }
 
@@ -1456,6 +1458,7 @@ impl WindowsPlatformInner {
                 callback();
             },
         );
+        self.foreground.resume_after_quit();
 
         // A native dialog can synchronously message its owner while cancelling.
         // Keep servicing those messages until the foreground tasks destroy their HWNDs.
@@ -2197,7 +2200,7 @@ mod tests {
 
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
+        use std::{cell::RefCell, future::poll_fn, rc::Rc, task::Poll};
 
         use anyhow::Context as _;
         use gpui::{AppContext, Application, Empty, WindowOptions};
@@ -2207,12 +2210,14 @@ mod tests {
 
         enum QuitScenario {
             OpenWindow,
+            OpenWindowAndBusyTask,
             ClosingWindowWithDialog,
         }
 
         let _desktop = WindowsPlatform::lock_desktop_for_test();
         for scenario in [
             QuitScenario::OpenWindow,
+            QuitScenario::OpenWindowAndBusyTask,
             QuitScenario::ClosingWindowWithDialog,
         ] {
             let platform = Rc::new(WindowsPlatform::for_window_tests()?);
@@ -2241,6 +2246,15 @@ mod tests {
                             anyhow::ensure!(vsync.contains(hwnd), "window missing from vsync");
                             let dialog = match scenario {
                                 QuitScenario::OpenWindow => None,
+                                QuitScenario::OpenWindowAndBusyTask => {
+                                    cx.foreground_executor()
+                                        .spawn(poll_fn(|cx| {
+                                            cx.waker().wake_by_ref();
+                                            Poll::<()>::Pending
+                                        }))
+                                        .detach();
+                                    None
+                                }
                                 QuitScenario::ClosingWindowWithDialog => {
                                     let dialog =
                                         hold_dialog_until_quit(inner.dialog_owner.clone(), cx)
