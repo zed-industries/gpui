@@ -35,12 +35,14 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSPoint, NSProcessInfo, NSString,
+    NSURL,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -56,10 +58,15 @@ use std::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use strum::IntoEnumIterator as _;
 
 const MAC_PLATFORM_IVAR: &CStr = c"platform";
+
+/// How often to repeat `stop:` while quitting.
+const STOP_INTERVAL: Duration = Duration::from_millis(50);
+
 static mut APP_CLASS: *const AnyClass = ptr::null();
 static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
 
@@ -70,6 +77,10 @@ unsafe fn build_classes() {
             let mut decl = ClassBuilder::new(c"GPUIApplication", class!(NSApplication))
                 .expect("failed to register GPUIApplication");
             decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+            decl.add_method(
+                sel!(terminate:),
+                terminate as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
             decl.register()
         }
     };
@@ -89,10 +100,6 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
                 should_handle_reopen as extern "C-unwind" fn(_, Sel, *mut AnyObject, Bool) -> Bool,
-            );
-            decl.add_method(
-                sel!(applicationWillTerminate:),
-                will_terminate as extern "C-unwind" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
                 sel!(handleGPUIMenuItem:),
@@ -322,6 +329,15 @@ impl MacPlatform {
         if let Some(mut callback) = callback {
             callback();
             self.0.lock().quit.get_or_insert(callback);
+        }
+    }
+
+    /// Takes the app's windows off the screen once `run` is over. `MacWindow` closes its native
+    /// window in a foreground task, which gets no turn anymore, so the window would otherwise
+    /// stay there, frozen, until the process exits.
+    fn hide_native_windows(&self) {
+        for window in NSApplication::sharedApplication(self.1).windows() {
+            window.orderOut(None);
         }
     }
 
@@ -605,7 +621,6 @@ impl Platform for MacPlatform {
             on_finish_launching();
             // SAFETY: The platform is only created and run on the main thread.
             unsafe { CFRunLoopRun() };
-            // `quit` stopped the loop. There is no app delegate to report termination to.
             self.run_quit_callback();
             return;
         }
@@ -639,6 +654,15 @@ impl Platform for MacPlatform {
 
             autoreleasepool(|_| {
                 let _: () = msg_send![app, run];
+                self.run_quit_callback();
+                self.hide_native_windows();
+                // AppKit's `terminate:` posts this, and other libraries in the process can
+                // rely on it.
+                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+                let _: () = msg_send![center,
+                    postNotificationName: ns_string("NSApplicationWillTerminateNotification"),
+                    object: app
+                ];
             });
 
             mac_platform_ivar(&*app)
@@ -657,15 +681,9 @@ impl Platform for MacPlatform {
     }
 
     fn quit(&self) {
-        // Quitting the app causes us to close windows, which invokes `Window::on_close` callbacks
-        // synchronously before this method terminates. If we call `Platform::quit` while holding a
-        // borrow of the app state (which most of the time we will do), we will end up
-        // double-borrowing the app state in the `on_close` callbacks for our open windows. To solve
-        // this, we make quitting the application asynchronous so that we aren't holding borrows to
-        // the app state on the stack when we actually terminate the app.
-        //
-        // Queueing on the foreground executor also orders `quit` behind any foreground tasks
-        // spawned earlier, even when a burst yields across `CFRunLoop` slices.
+        // This only makes `run` return, which shuts the app down once nothing on the stack
+        // borrows it. Queueing on the foreground executor orders `quit` behind any foreground
+        // tasks spawned earlier, even when a burst yields across `CFRunLoop` slices.
         let (headless, executor) = {
             let state = self.0.lock();
             (
@@ -673,20 +691,19 @@ impl Platform for MacPlatform {
                 state.foreground_executor.clone(),
             )
         };
+        let background_executor = executor.background_executor();
         executor
             .spawn(async move {
                 if headless {
-                    // Without `NSApplication` running, `terminate:` would exit without calling back.
                     // SAFETY: The main run loop lives as long as the process.
                     unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
-                } else {
-                    // SAFETY: `foreground_executor` polls on the main thread, and `terminate:`
-                    // accepts a null sender.
-                    unsafe {
-                        let app: *mut AnyObject =
-                            msg_send![class!(NSApplication), sharedApplication];
-                        let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
-                    }
+                    return;
+                }
+                // Inside a modal session, `stop:` ends only that session. Repeat it until `run`
+                // returns, after which this task gets no more turns.
+                loop {
+                    stop_application();
+                    background_executor.timer(STOP_INTERVAL).await;
                 }
             })
             .detach();
@@ -1548,9 +1565,43 @@ extern "C-unwind" fn should_handle_reopen(
     Bool::YES
 }
 
-extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let platform = unsafe { get_mac_platform(this) };
-    platform.run_quit_callback();
+/// Replaces AppKit's way to quit from menus, the Dock and a logout, which calls `exit` without
+/// returning from `run`, so nothing the app owns would be dropped.
+extern "C-unwind" fn terminate(this: &AnyObject, _: Sel, sender: *mut AnyObject) {
+    // SAFETY: `this` is the live `GPUIApplication`, whose ivar is null unless `MacPlatform::run`
+    // is on the stack and keeps the platform alive.
+    unsafe {
+        if mac_platform_ivar(this).load::<*mut c_void>(this).is_null() {
+            let _: () = msg_send![super(this, class!(NSApplication)), terminate: sender];
+        } else {
+            get_mac_platform(this).quit();
+        }
+    }
+}
+
+/// Makes `-[NSApplication run]`, or the modal session running inside it, return.
+fn stop_application() {
+    // SAFETY: Only called from the foreground executor, which polls on the main thread. `stop:`
+    // accepts a null sender and the event a null context.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, stop: ptr::null_mut::<AnyObject>()];
+        // AppKit checks for the stop only after it has handled an event.
+        let event: *mut AnyObject = msg_send![class!(NSEvent),
+            otherEventWithType: NSEventType::ApplicationDefined,
+            location: NSPoint::ZERO,
+            modifierFlags: NSEventModifierFlags::empty(),
+            timestamp: 0f64,
+            windowNumber: 0isize,
+            context: ptr::null_mut::<AnyObject>(),
+            subtype: 0i16,
+            data1: 0isize,
+            data2: 0isize
+        ];
+        if !event.is_null() {
+            let _: () = msg_send![app, postEvent: event, atStart: Bool::YES];
+        }
+    }
 }
 
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {

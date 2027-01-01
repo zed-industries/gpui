@@ -288,6 +288,10 @@ impl Application {
     /// Start the application. The provided callback will be called once the
     /// app is fully launched.
     ///
+    /// On Linux, macOS and Windows, this returns when the application quits, with the state it
+    /// owned dropped. iOS ends the process without returning. Any system can also end it early,
+    /// such as during a logout, so do required cleanup in [`App::on_app_quit`].
+    ///
     /// On WebAssembly, this returns immediately and retains the app for the lifetime
     /// of the Wasm instance. Use [`Self::run_embedded`] to control its lifetime explicitly.
     pub fn run<F>(self, on_finish_launching: F)
