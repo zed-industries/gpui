@@ -159,7 +159,8 @@ pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
     ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, ImageDecodeLimits,
     ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
-    RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
+    RenderImageFrames, RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider,
+    retain_all,
 };
 pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 #[doc(hidden)]

@@ -2,7 +2,7 @@ use crate::{
     AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, element::ElementBox, px,
+    StyleRefinement, Styled, Task, Window, assets::PlaybackMode, element::ElementBox, px,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -85,7 +85,10 @@ pub struct Img {
     image_cache: Option<AnyImageCache>,
 }
 
-/// Create a new image element.
+/// Create a new image element. Give it an [`id`](InteractiveElement::id) to play animations.
+///
+/// Animations too large to keep in memory are decoded while they are on screen. Currently, all
+/// elements that show the same one of these images play in sync.
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
@@ -202,7 +205,7 @@ impl Element for Img {
                     let cache = window.resolve_image_cache(self.image_cache.as_ref());
                     match self.source.use_data(cache, window, cx) {
                         Some(Ok(data)) => {
-                            let frame_count = data.frame_count();
+                            let frame_count = data.retained_frames().len();
                             let max_frame_index = frame_count.saturating_sub(1);
 
                             if let Some(state) = &mut state {
@@ -276,7 +279,7 @@ impl Element for Img {
                             }
 
                             if global_id.is_some()
-                                && data.frame_count() > 1
+                                && data.is_animated()
                                 && window.is_window_active()
                                 && !cx.reduce_motion()
                             {
@@ -389,7 +392,7 @@ impl Element for Img {
 
                 let cache = window.resolve_image_cache(self.image_cache.as_ref());
                 if let Some(Ok(data)) = source.use_data(cache, window, cx) {
-                    if data.frame_count() == 0 {
+                    if data.retained_frames().is_empty() {
                         return;
                     }
                     let new_bounds = self
@@ -397,8 +400,23 @@ impl Element for Img {
                         .object_fit
                         .fit(bounds, data.render_size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    window
-                        .paint_image(
+                    if global_id.is_some() && data.stream().is_some() {
+                        let mode = if window.is_window_active() && !cx.reduce_motion() {
+                            PlaybackMode::Playing
+                        } else {
+                            PlaybackMode::Paused
+                        };
+                        window.paint_streamed_image(
+                            bounds,
+                            new_bounds,
+                            corner_radii,
+                            &data,
+                            mode,
+                            self.style.grayscale,
+                            cx,
+                        )
+                    } else {
+                        window.paint_image(
                             bounds,
                             new_bounds,
                             corner_radii,
@@ -406,7 +424,8 @@ impl Element for Img {
                             layout_state.frame_index,
                             self.style.grayscale,
                         )
-                        .log_err();
+                    }
+                    .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }

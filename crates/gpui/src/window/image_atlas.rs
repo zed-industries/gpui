@@ -1,7 +1,8 @@
 use super::frame_records::FrameRecords;
 use crate::{
-    AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
-    RenderImage, RenderImageParams, Size, Window,
+    AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageFrame, ImageId, ParsedSvg,
+    PlatformAtlas, RenderImage, RenderImageFrames, RenderImageParams, Size, Window,
+    assets::{DrawId, StreamedFrame},
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -95,7 +96,12 @@ impl WindowImageAtlasCache {
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
-        let frame_count = data.frame_count();
+        let animation_over_budget = match data.frames() {
+            RenderImageFrames::Retained(frames) => {
+                frames.len() > 1 && bytes.saturating_mul(frames.len()) > self.max_inactive_bytes
+            }
+            RenderImageFrames::Streamed { first: _ } => true,
+        };
         let entry = self.resident_tiles.entry(key);
         let drop_requested = match &entry {
             Entry::Occupied(entry) => entry.get().drop_requested,
@@ -107,8 +113,7 @@ impl WindowImageAtlasCache {
             bytes,
             last_used_frame: self.frame_counter,
             drop_requested,
-            animation_over_budget: frame_count > 1
-                && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
+            animation_over_budget,
         });
     }
 
@@ -136,7 +141,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        for frame_index in 0..data.frame_count() {
+        for frame_index in 0..data.retained_frames().len() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
@@ -293,13 +298,29 @@ impl WindowImageAtlasCache {
     }
 }
 
+pub(super) enum PaintedFrame<'a> {
+    Retained(usize, &'a ImageFrame),
+    Streamed(StreamedFrame),
+}
+
 impl Window {
+    pub(super) fn image_draw_id(&self) -> DrawId {
+        DrawId {
+            window: self.handle.window_id(),
+            frame: self.image_atlas_cache.frame_counter,
+        }
+    }
+
     pub(super) fn image_tile_for_paint(
         &mut self,
         image: &Arc<RenderImage>,
-        frame_index: usize,
+        frame: &PaintedFrame<'_>,
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
+        let (frame_index, frame) = match frame {
+            PaintedFrame::Retained(index, frame) => (*index, *frame),
+            PaintedFrame::Streamed(StreamedFrame { index, frame }) => (*index, &**frame),
+        };
         let raster = svg_size.and_then(|size| self.svg_raster(image, size));
         let (key, params, tile) = match raster {
             Some(raster) => raster,
@@ -311,10 +332,7 @@ impl Window {
                 let tile = self
                     .sprite_atlas
                     .get_or_insert_with(params.into(), &mut || {
-                        let bytes = image
-                            .as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index");
-                        Ok(Some((image.size(frame_index), Cow::Borrowed(bytes))))
+                        Ok(Some((frame.size(), Cow::Borrowed(frame.as_bytes()))))
                     })?;
                 let Some(tile) = tile else {
                     return Ok(None);
@@ -408,11 +426,24 @@ impl Window {
                 })
     }
 
-    /// Returns whether every frame of an image is present in the sprite atlas.
+    /// Returns whether every frame of an image is present in the sprite atlas, or any frame of
+    /// a streamed animation.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
-        data.frame_count() > 0
-            && (0..data.frame_count()).all(|frame| self.has_image_frame_atlas_entry(data.id, frame))
+        match data.frames() {
+            RenderImageFrames::Retained(frames) => {
+                !frames.is_empty()
+                    && (0..frames.len())
+                        .all(|frame| self.has_image_frame_atlas_entry(data.id, frame))
+            }
+            RenderImageFrames::Streamed { first: _ } => self
+                .image_atlas_cache
+                .resident_tiles
+                .iter()
+                .any(|(key, tile)| {
+                    key.image_id() == data.id && self.sprite_atlas.contains(&tile.params.into())
+                }),
+        }
     }
 }
 

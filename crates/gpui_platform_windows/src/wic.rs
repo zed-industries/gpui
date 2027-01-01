@@ -20,6 +20,7 @@ pub(crate) fn convert_to_png(bytes: &[u8], limits: ImageDecodeLimits) -> Result<
     let ImageDecodeLimits {
         max_image_bytes,
         max_frame_bytes,
+        max_retained_animation_bytes: _,
     } = limits;
     ensure!(
         !bytes.is_empty()

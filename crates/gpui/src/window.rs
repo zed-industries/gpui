@@ -50,6 +50,7 @@ use crate::{
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
+    assets::PlaybackMode,
     element::PathHash,
     key_dispatch::{DispatchNodeId, DispatchTree, Replay},
     point,
@@ -106,7 +107,9 @@ use frame_records::{
     FrameRecordsCheckpoint, FreedRecords,
 };
 use hover::HoverRound;
-use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
+use image_atlas::{
+    ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, PaintedFrame, WindowImageAtlasCache,
+};
 use native_view::NativeViewState;
 use pointer::Pointer;
 use tab_stop::TabStopMap;
@@ -5758,7 +5761,10 @@ impl Window {
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.
-    /// This method will panic if the frame_index is not valid
+    ///
+    /// `frame_index` counts the frames in [`RenderImage::frames`]. For a
+    /// [streamed](crate::RenderImageFrames::Streamed) animation that is only the first frame, so
+    /// use [`img`](crate::img) to play it. This method will panic if the index is not valid.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     /// Paint an image into `bounds`, positioning and scaling it according to `image_bounds`.
@@ -5772,6 +5778,60 @@ impl Window {
         corner_radii: Corners<Pixels>,
         data: Arc<RenderImage>,
         frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            &data,
+            || {
+                let frame = data
+                    .retained_frames()
+                    .get(frame_index)
+                    .expect("It's the caller's job to pass a valid frame index");
+                PaintedFrame::Retained(frame_index, frame)
+            },
+            grayscale,
+        )
+    }
+
+    /// Advances a streamed animation and paints its current frame, unless it is clipped.
+    pub(crate) fn paint_streamed_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        mode: PlaybackMode,
+        grayscale: bool,
+        cx: &App,
+    ) -> Result<()> {
+        let draw = self.image_draw_id();
+        self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            || {
+                data.stream()
+                    .and_then(|stream| stream.advance(mode, draw, cx.background_executor()))
+                    .map_or_else(
+                        || PaintedFrame::Retained(0, &data.retained_frames()[0]),
+                        PaintedFrame::Streamed,
+                    )
+            },
+            grayscale,
+        )
+    }
+
+    fn paint_image_frame<'a>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame: impl FnOnce() -> PaintedFrame<'a>,
         grayscale: bool,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
@@ -5798,7 +5858,7 @@ impl Window {
         }
 
         let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let Some(tile) = self.image_tile_for_paint(data, &frame(), svg_size)? else {
             return Ok(());
         };
 
