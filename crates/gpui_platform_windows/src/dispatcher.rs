@@ -71,6 +71,15 @@ impl ForegroundQueue {
         unsafe { PostQuitMessage(0) };
     }
 
+    /// Posts `WM_QUIT` again if the message loop hasn't received it yet, as a native modal
+    /// loop could have removed it. Windows keeps at most one `WM_QUIT` per thread.
+    pub(crate) fn repeat_quit(&self) {
+        if self.quit_posted.get() {
+            // SAFETY: Posts a message without a payload to the calling thread.
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
     /// Lets tasks that were held back for `WM_QUIT` continue during shutdown.
     pub(crate) fn resume_after_quit(&self) {
         if self.quit_posted.take() {

@@ -1430,6 +1430,7 @@ impl WindowsPlatformInner {
     fn dispatch_next_message(&self) -> bool {
         self.foreground
             .recover_lost_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
+        self.foreground.repeat_quit();
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -2138,6 +2139,58 @@ mod tests {
         unsafe { PostQuitMessage(0) };
         while platform.inner.dispatch_next_message() {}
         assert!(completed.get());
+        Ok(())
+    }
+
+    /// A native modal loop has to post `WM_QUIT` again when it ends, but not all of them do.
+    #[test]
+    fn quit_survives_a_native_loop_that_swallows_it() -> anyhow::Result<()> {
+        use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_NULL, WM_QUIT,
+            },
+        };
+
+        let take_quit = || {
+            let mut msg = MSG::default();
+            // SAFETY: Only removes messages of this test's own thread.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        platform
+            .foreground_executor
+            .spawn(poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            }))
+            .detach();
+        gpui::Platform::quit(&platform);
+        let quit_ran = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let quit_ran = quit_ran.clone();
+                async move { quit_ran.set(true) }
+            })
+            .detach();
+        while !quit_ran.get() {
+            anyhow::ensure!(platform.inner.dispatch_next_message(), "quit too early");
+        }
+        anyhow::ensure!(take_quit(), "quitting didn't post WM_QUIT");
+
+        // Gives the message loop something to return with, even if it has lost the quit.
+        // SAFETY: The message targets this thread's live platform window and carries no payload.
+        unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }?;
+        anyhow::ensure!(platform.inner.dispatch_next_message(), "quit too early");
+        anyhow::ensure!(take_quit(), "the message loop lost the quit");
         Ok(())
     }
 
