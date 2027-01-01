@@ -18,8 +18,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -75,6 +75,7 @@ use std::{
     time::Duration,
 };
 
+mod corner_radii;
 mod native_views;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
@@ -281,6 +282,7 @@ unsafe fn build_classes() {
                 sel!(characterIndexForPoint:),
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
+            corner_radii::add_view_methods(&mut decl);
             native_views::add_view_methods(&mut decl);
             crate::quick_look::add_view_methods(&mut decl);
             decl.register()
@@ -698,6 +700,7 @@ struct MacWindowState {
     should_close_callback: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
+    insets_changed_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
@@ -1226,6 +1229,7 @@ impl MacWindow {
                     should_close_callback: None,
                     close_callback: None,
                     appearance_changed_callback: None,
+                    insets_changed_callback: None,
                     input_handler: None,
                     last_key_equivalent: None,
                     last_left_mouse_down_event: None,
@@ -1531,6 +1535,7 @@ impl Drop for MacWindow {
         // GPUI window is gone; without a callback it has nothing to notify.
         this.visibility_callback.take();
         this.hover_callback.take();
+        this.insets_changed_callback.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -2300,6 +2305,17 @@ impl PlatformWindow for MacWindow {
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().appearance_changed_callback = Some(callback);
+    }
+
+    fn insets(&self) -> WindowInsets {
+        let view = self.0.lock().native_view.cast::<NSView>();
+        // SAFETY: This keeps its native window alive until it drops, and the native window
+        // keeps the GPUI view, an NSView subclass.
+        corner_radii::insets(unsafe { view.as_ref() })
+    }
+
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.0.lock().insets_changed_callback = Some(callback);
     }
 
     fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
