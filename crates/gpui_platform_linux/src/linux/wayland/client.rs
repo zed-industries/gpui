@@ -92,11 +92,11 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
-    reveal_path_internal,
+    DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, MAX_PIPE_READ_BYTES,
+    PIPE_READ_TIMEOUT, SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names,
+    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    read_fd_with_deadline, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -1241,7 +1241,7 @@ impl WaylandConnection {
             enter_token: None,
             cursor_style: None,
             cursor_hidden_window: None,
-            clipboard: Clipboard::new(conn.clone(), handle.clone()),
+            clipboard: Clipboard::new(conn.clone(), handle.clone(), background_executor.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
             cursor,
@@ -1637,6 +1637,18 @@ impl WaylandConnection {
         match kind {
             gpui::ClipboardKind::Standard => clipboard.read(preferences),
             gpui::ClipboardKind::Primary => clipboard.read_primary(preferences),
+        }
+    }
+
+    pub(crate) fn read_clipboard_async(
+        &self,
+        kind: gpui::ClipboardKind,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let clipboard = &self.0.borrow().clipboard;
+        match kind {
+            gpui::ClipboardKind::Standard => clipboard.read_async(preferences),
+            gpui::ClipboardKind::Primary => clipboard.read_primary_async(preferences),
         }
     }
 
@@ -3097,7 +3109,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .foreground_executor
                         .background_executor();
                     let read_task = executor.spawn(async {
-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
+                        let deadline = Instant::now() + PIPE_READ_TIMEOUT;
+                        let buffer = read_fd_with_deadline(fd, deadline, MAX_PIPE_READ_BYTES)?;
                         let text = String::from_utf8(buffer)?;
                         anyhow::Ok(text)
                     });
