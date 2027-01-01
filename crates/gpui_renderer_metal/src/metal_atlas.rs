@@ -27,8 +27,38 @@ pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
+/// The size of the first page that color sprites share. Many windows draw only a few of them,
+/// and a color page takes four bytes per pixel. A tile too large for it gets a dedicated texture.
+const FIRST_COLOR_PAGE_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+    height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+};
+
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+/// Returns the size of the next page shared by tiles of this kind.
+fn shared_page_size(
+    textures: &AtlasTextureList<MetalAtlasTexture>,
+    kind: AtlasTextureKind,
+    is_image: bool,
+) -> Size<DevicePixels> {
+    match kind {
+        AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel => DEFAULT_ATLAS_SIZE,
+        AtlasTextureKind::Polychrome => {
+            let has_page = textures
+                .textures
+                .iter()
+                .flatten()
+                .any(|texture| !texture.dedicated && texture.is_image == is_image);
+            if has_page {
+                DEFAULT_ATLAS_SIZE
+            } else {
+                FIRST_COLOR_PAGE_SIZE
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -312,10 +342,15 @@ impl MetalAtlasTextures {
         let size = if dedicated {
             min_size.min(&MAX_TEXTURE_SIZE)
         } else {
-            DEFAULT_ATLAS_SIZE
+            let textures = match kind {
+                AtlasTextureKind::Monochrome => &self.monochrome_textures,
+                AtlasTextureKind::Polychrome => &self.polychrome_textures,
+                AtlasTextureKind::Subpixel => unreachable!(),
+            };
+            shared_page_size(textures, kind, is_image)
         };
         let texture_descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are clamped to the existing 1024..=16384 atlas size limits.
+        // SAFETY: `allocate` rejects empty tiles, and both dimensions are at most `MAX_TEXTURE_SIZE`.
         unsafe {
             texture_descriptor.setWidth(size.width.0 as usize);
             texture_descriptor.setHeight(size.height.0 as usize);
@@ -739,8 +774,8 @@ mod tests {
     fn test_in_flight_packed_tile_deallocation_waits_for_frame_completion() {
         let atlas = create_atlas();
 
-        let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let small = size(DevicePixels(32), DevicePixels(32));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
@@ -767,8 +802,8 @@ mod tests {
     fn test_cancelled_frame_does_not_retire_earlier_in_flight_frame() {
         let atlas = create_atlas();
 
-        let small = size(DevicePixels(64), DevicePixels(64));
-        let medium = size(DevicePixels(500), DevicePixels(500));
+        let small = size(DevicePixels(32), DevicePixels(32));
+        let medium = size(DevicePixels(250), DevicePixels(250));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
