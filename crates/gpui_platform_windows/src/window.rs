@@ -3661,6 +3661,51 @@ mod tests {
         )?
     }
 
+    /// Dragging a window runs a modal loop in Windows, where a timer gives foreground tasks turns.
+    #[test]
+    fn a_yielding_task_lets_the_resize_loop_continue() -> anyhow::Result<()> {
+        use super::SendMessageW;
+        use gpui::WindowBounds;
+        use std::{future::poll_fn, rc::Rc, task::Poll};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_TIMER,
+        };
+
+        // Ends the task, so that draining forever fails the test instead of hanging it.
+        const GIVE_UP: usize = 1_000_000;
+
+        inspect_window(WindowBounds::Windowed, None, async move |cx, hwnd, _| {
+            let polls = Rc::new(Cell::new(0));
+            let yielding = cx.foreground_executor().spawn(poll_fn({
+                let polls = polls.clone();
+                move |cx| {
+                    if polls.get() == GIVE_UP {
+                        return Poll::Ready(());
+                    }
+                    polls.set(polls.get() + 1);
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }));
+            // SAFETY: The messages carry no payload and target this thread's live window. Only
+            // entering the modal loop starts a timer on it, which posts the message to wait for.
+            unsafe {
+                SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+                let mut timer = MSG::default();
+                let received = GetMessageW(&mut timer, Some(hwnd), WM_TIMER, WM_TIMER);
+                anyhow::ensure!(received.0 == 1, "waiting for the timer: {received:?}");
+                DispatchMessageW(&timer);
+                SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+            }
+            anyhow::ensure!(polls.get() > 0, "the timer gave the task no turn");
+            anyhow::ensure!(
+                !yielding.is_ready(),
+                "the resize loop was blocked until the task stopped yielding"
+            );
+            Ok(())
+        })?
+    }
+
     #[test]
     fn minimized_window_closed_before_restore_drops_frame_callback() -> anyhow::Result<()> {
         use super::{LPARAM, SendMessageW, WPARAM};

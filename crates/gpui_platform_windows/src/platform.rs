@@ -56,6 +56,9 @@ use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowIn
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
+/// How long foreground tasks run before the UI thread returns to native messages.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(10);
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
@@ -1375,7 +1378,7 @@ impl WindowsPlatformInner {
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {
                 self.foreground
-                    .handle_wake(Duration::from_millis(10), || self.pump_paint_and_input());
+                    .handle_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
                 Some(0)
             }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
@@ -1424,7 +1427,7 @@ impl WindowsPlatformInner {
 
     fn dispatch_next_message(&self) -> bool {
         self.foreground
-            .recover_lost_wake(Duration::from_millis(10), || self.pump_paint_and_input());
+            .recover_lost_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
         let mut msg = MSG::default();
         // SAFETY: msg is writable and belongs to the calling thread.
         if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
@@ -1491,7 +1494,7 @@ impl WindowsPlatformInner {
     }
 
     pub(crate) fn drain_during_resize(&self) {
-        self.foreground.drain_during_resize();
+        self.foreground.drain_during_resize(FOREGROUND_SLICE_BUDGET);
     }
 
     fn handle_dock_action_event(&self, action_idx: usize) -> Option<isize> {
@@ -2063,7 +2066,7 @@ mod tests {
 
         enqueue();
         enqueue();
-        platform.inner.drain_during_resize();
+        queue.drain_during_resize(Duration::MAX);
         assert_eq!(completed.get(), 2);
         enqueue();
         assert!(take_wake().is_some());

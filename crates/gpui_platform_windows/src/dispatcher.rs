@@ -115,8 +115,10 @@ impl ForegroundQueue {
     }
 
     /// The size/move timer does not consume the posted wake or own its flag.
-    pub(crate) fn drain_during_resize(&self) {
-        while self.session.turn() {}
+    /// Turns left over after `budget` wait for that wake or the next timer message.
+    pub(crate) fn drain_during_resize(&self, budget: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < budget && self.session.turn() {}
     }
 }
 
