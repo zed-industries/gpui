@@ -3033,13 +3033,16 @@ impl Window {
         })
     }
 
-    /// Spawn the future returned by the given closure on the application thread
-    /// pool, with the given priority. The closure is provided a handle to the
-    /// current window and an `AsyncWindowContext` for use within your future.
+    /// Spawn the future returned by the given closure on the main thread, like
+    /// [`Self::spawn`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
     #[track_caller]
     pub fn spawn_with_priority<AsyncFn, R>(
         &self,
-        priority: Priority,
+        _priority: Priority,
         cx: &App,
         f: AsyncFn,
     ) -> Task<R>
@@ -3047,11 +3050,7 @@ impl Window {
         R: 'static,
         AsyncFn: AsyncFnOnce(&mut AsyncWindowContext) -> R + 'static,
     {
-        let handle = self.handle;
-        cx.spawn_with_priority(priority, async move |app| {
-            let mut async_window_cx = AsyncWindowContext::new_context(app.clone(), handle);
-            f(&mut async_window_cx).await
-        })
+        self.spawn(cx, f)
     }
 
     /// Notify the window that its bounds have changed.
