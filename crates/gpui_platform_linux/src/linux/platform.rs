@@ -4,11 +4,12 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{ffi::OsString, fs::File, os::fd::AsFd};
 #[cfg(feature = "wayland")]
-use std::{io::Read as _, os::fd::AsRawFd, time::Instant};
+use std::{io::Read as _, os::fd::AsRawFd};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
@@ -81,6 +82,10 @@ pub(crate) type LinuxTextSystem = cfg_select! {
     feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
+
+/// How long foreground tasks may run before the event loop handles input and frame callbacks
+/// again. Apple platforms use the same limit.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 pub(crate) struct LinuxCommon {
     foreground_session: Rc<ForegroundSession<Coalesced>>,
@@ -180,6 +185,7 @@ impl LinuxCommon {
     /// Registers the foreground executor and power listener on a loop shared with display clients.
     ///
     /// Foreground runnables run as idle callbacks, after the loop has dispatched all pending events.
+    /// They stop after [`FOREGROUND_SLICE_BUDGET`], so a burst of them can't hold up later events.
     pub(crate) fn register_sources(
         common: &Rc<RefCell<Self>>,
         loop_handle: &calloop::LoopHandle<'static, ()>,
@@ -195,6 +201,7 @@ impl LinuxCommon {
                     let common = common.clone();
                     let session = session.clone();
                     loop_handle.insert_idle(move |_| {
+                        let start = Instant::now();
                         let pending = session.pending_turns();
                         for _ in 0..pending {
                             if !session.turn() {
@@ -204,7 +211,11 @@ impl LinuxCommon {
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
                             }
+                            if start.elapsed() >= FOREGROUND_SLICE_BUDGET {
+                                break;
+                            }
                         }
+                        // Wakes the loop again if tasks are left.
                         session.rearm_or_wake();
                     });
                 }
@@ -1853,6 +1864,7 @@ mod tests {
     use super::*;
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
+    use std::cell::Cell;
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[gpui::test]
@@ -1873,6 +1885,49 @@ mod tests {
         ] {
             assert_eq!(portal_starting_directory(directory, &executor).await, None);
         }
+    }
+
+    #[test]
+    fn a_burst_of_foreground_tasks_yields_to_other_event_sources() -> anyhow::Result<()> {
+        const TASKS: usize = 8;
+
+        let mut event_loop = EventLoop::<()>::try_new()?;
+        let loop_handle = event_loop.handle();
+        let (common, main_source, power_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        LinuxCommon::register_sources(&common, &loop_handle, main_source, power_receiver)?;
+
+        let finished = Rc::new(Cell::new(0));
+        let finished_before_event = Rc::new(Cell::new(None));
+        // Stands in for the display connection, which is a source on the same loop.
+        let (event, event_source) = calloop::ping::make_ping()?;
+        loop_handle.insert_source(event_source, {
+            let finished = finished.clone();
+            let finished_before_event = finished_before_event.clone();
+            move |(), &mut (), _| finished_before_event.set(Some(finished.get()))
+        })?;
+
+        let executor = common.borrow().foreground_executor.clone();
+        for _ in 0..TASKS {
+            let finished = finished.clone();
+            let event = event.clone();
+            executor
+                .spawn(async move {
+                    if finished.get() == 0 {
+                        event.ping();
+                    }
+                    let start = Instant::now();
+                    while start.elapsed() < FOREGROUND_SLICE_BUDGET {}
+                    finished.set(finished.get() + 1);
+                })
+                .detach();
+        }
+
+        while finished.get() < TASKS {
+            event_loop.dispatch(Some(Duration::from_secs(30)), &mut ())?;
+        }
+        assert_eq!(finished_before_event.get(), Some(1));
+        Ok(())
     }
 
     #[test]
