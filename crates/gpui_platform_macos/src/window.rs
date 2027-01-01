@@ -17,9 +17,9 @@ use gpui::{
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, TextInputConfiguration,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -1910,6 +1910,10 @@ impl PlatformWindow for MacWindow {
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.0.as_ref().lock().input_handler.take()
     }
+
+    // `NSTextInputClient` has no equivalent. AppKit's `NSTextInputTraits` belong
+    // to `NSTextCheckingClient`, which GPUI's view doesn't implement.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
 
     fn prompt(
         &self,

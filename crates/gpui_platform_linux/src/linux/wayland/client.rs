@@ -107,13 +107,13 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels,
+    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TextInputConfiguration,
+    TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -198,6 +198,51 @@ fn set_ime_cursor_rectangle_after_done(
     } else {
         set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
     }
+}
+
+/// The state of the text input session, as last sent to the input method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImeState {
+    Disabled,
+    Enabled(ContentHint),
+}
+
+/// Changing the hints of an enabled session restarts it, which would discard the
+/// text being composed. Those changes wait until the composition ends.
+fn should_update_ime_state(current: Option<ImeState>, next: ImeState, composing: bool) -> bool {
+    match (current, next) {
+        (Some(ImeState::Enabled(current)), ImeState::Enabled(next)) => {
+            current != next && !composing
+        }
+        (Some(ImeState::Disabled), ImeState::Disabled) => false,
+        (Some(ImeState::Disabled), ImeState::Enabled(_))
+        | (Some(ImeState::Enabled(_)), ImeState::Disabled)
+        | (None, ImeState::Enabled(_) | ImeState::Disabled) => true,
+    }
+}
+
+pub(super) fn content_hint(configuration: &TextInputConfiguration) -> ContentHint {
+    let TextInputConfiguration {
+        autocorrect,
+        autocapitalize,
+        suggestions,
+        // Version 1 of the protocol can't describe the enter key.
+        input_action: _,
+    } = configuration;
+
+    let mut hint = match autocapitalize {
+        Autocapitalize::None => ContentHint::None,
+        Autocapitalize::Words => ContentHint::Titlecase,
+        Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+        Autocapitalize::Characters => ContentHint::Uppercase,
+    };
+    if *autocorrect {
+        hint |= ContentHint::Spellcheck;
+    }
+    if *suggestions {
+        hint |= ContentHint::Completion | ContentHint::Spellcheck;
+    }
+    hint
 }
 
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
@@ -427,7 +472,7 @@ pub(crate) struct WaylandClientState {
     /// Long-lived sources this client registered on the loop, removed when it drops.
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
-    ime_enabled: Option<bool>,
+    ime_state: Option<ImeState>,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -777,17 +822,31 @@ impl WaylandClientStatePtr {
         true
     }
 
-    pub(super) fn enable_ime(&self) {
+    pub(super) fn update_ime_state(&self, next: ImeState) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let should_update = should_update_ime_state(state.ime_state, next, state.composing);
+        drop(state);
+        if !should_update {
+            return;
+        }
+        match next {
+            ImeState::Enabled(content_hint) => self.enable_ime(content_hint),
+            ImeState::Disabled => self.disable_ime(),
+        }
+    }
+
+    fn enable_ime(&self, content_hint: ContentHint) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        state.ime_enabled = Some(true);
+        state.ime_state = Some(ImeState::Enabled(content_hint));
         state.last_ime_cursor_rectangle = None;
         let Some(text_input) = state.text_input.take() else {
             return;
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        text_input.set_content_type(content_hint, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
@@ -803,20 +862,15 @@ impl WaylandClientStatePtr {
         state.text_input = Some(text_input);
     }
 
-    pub(super) fn disable_ime(&self) {
+    fn disable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        state.ime_enabled = Some(false);
+        state.ime_state = Some(ImeState::Disabled);
         state.composing = false;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
         }
-    }
-
-    pub(super) fn ime_enabled(&self) -> Option<bool> {
-        let client = self.get_client();
-        client.borrow().ime_enabled
     }
 
     pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -1251,7 +1305,7 @@ impl WaylandConnection {
                 ..environment.clone()
             },
             registrations: Vec::new(),
-            ime_enabled: None,
+            ime_state: None,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -2441,8 +2495,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { .. } => {
+                let window = state.keyboard_focused_window.clone();
                 drop(state);
-                this.enable_ime();
+                // Without a window yet, its next frame sends the hints.
+                let content_hint = window.map_or(ContentHint::None, |window| window.content_hint());
+                this.enable_ime(content_hint);
             }
             zwp_text_input_v3::Event::Leave { .. } => {
                 drop(state);
@@ -2707,7 +2764,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 drop(state);
                                 // text_input_v3 don't have something like a reset function
                                 this.disable_ime();
-                                this.enable_ime();
+                                this.enable_ime(window.content_hint());
                                 window.handle_ime(ImeInput::UnmarkText);
                                 state = client.borrow_mut();
                             } else if let (Some(text), Some(compose)) =
@@ -3774,6 +3831,80 @@ mod tests {
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 18)]
         );
+    }
+
+    #[test]
+    fn default_text_input_configuration_sends_no_hints() {
+        assert_eq!(
+            content_hint(&TextInputConfiguration::default()),
+            ContentHint::None
+        );
+    }
+
+    #[test]
+    fn text_input_configuration_maps_to_content_hints() {
+        for (autocapitalize, expected) in [
+            (Autocapitalize::None, ContentHint::None),
+            (Autocapitalize::Words, ContentHint::Titlecase),
+            (Autocapitalize::Sentences, ContentHint::AutoCapitalization),
+            (Autocapitalize::Characters, ContentHint::Uppercase),
+        ] {
+            let configuration = TextInputConfiguration {
+                autocapitalize,
+                ..Default::default()
+            };
+            assert_eq!(content_hint(&configuration), expected);
+        }
+
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                autocorrect: true,
+                ..Default::default()
+            }),
+            ContentHint::Spellcheck
+        );
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                suggestions: true,
+                ..Default::default()
+            }),
+            ContentHint::Completion | ContentHint::Spellcheck
+        );
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                autocorrect: true,
+                autocapitalize: Autocapitalize::Sentences,
+                suggestions: true,
+                ..Default::default()
+            }),
+            ContentHint::Completion | ContentHint::Spellcheck | ContentHint::AutoCapitalization
+        );
+    }
+
+    #[test]
+    fn changed_content_hints_restart_an_enabled_session() {
+        let plain = ImeState::Enabled(ContentHint::None);
+        let completing = ImeState::Enabled(ContentHint::Completion);
+
+        assert!(should_update_ime_state(Some(plain), completing, false));
+        assert!(!should_update_ime_state(
+            Some(completing),
+            completing,
+            false
+        ));
+    }
+
+    #[test]
+    fn composition_delays_content_hints_but_not_disabling() {
+        let plain = ImeState::Enabled(ContentHint::None);
+        let completing = ImeState::Enabled(ContentHint::Completion);
+
+        assert!(!should_update_ime_state(Some(plain), completing, true));
+        assert!(should_update_ime_state(
+            Some(plain),
+            ImeState::Disabled,
+            true
+        ));
     }
 
     const TEST_KEYMAP: &str = "xkb_keymap {

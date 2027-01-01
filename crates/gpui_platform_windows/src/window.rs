@@ -1304,6 +1304,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.input_handler.take()
     }
 
+    // IMM32 has no equivalent. Input scopes describe the kind of content, not
+    // which assistance to offer for it.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+
     fn prompt(
         &self,
         level: PromptLevel,
