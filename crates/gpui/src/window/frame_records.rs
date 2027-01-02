@@ -5,8 +5,9 @@
 //! `painted_hovers`, `paint_operations`, `dispatch_nodes`, `element_states`,
 //! `layout_scopes`) live directly on [`FrameRecord`]; rare lanes (`tooltip_requests`,
 //! `deferred_draws`, `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
-//! `window_control_hitboxes`, `native_view_hitboxes`, `timed_redraws`, `debug_bounds`) live in
-//! [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
+//! `window_control_hitboxes`, `native_view_hitboxes`, `timed_redraws`, `drag_rejections`,
+//! `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes
+//! skip in O(1).
 
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
@@ -164,6 +165,7 @@ pub(crate) struct FrameRecordsCheckpoint {
     deferred_draws: usize,
     native_view_hitboxes: usize,
     timed_redraws: usize,
+    drag_rejections: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
     touched_states_in_tx: usize,
@@ -201,6 +203,8 @@ pub(crate) struct FrameRecords {
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     timed_redraws: SparseMap<SmallVec<[TimedRedraw; 1]>>,
+    /// Hitboxes under the pointer whose element rejects the active drag.
+    drag_rejections: SparseMap<SmallVec<[HitboxId; 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
@@ -234,6 +238,7 @@ impl Default for FrameRecords {
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             timed_redraws: SparseMap::with_hasher(FxBuildHasher),
+            drag_rejections: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
@@ -598,6 +603,9 @@ impl FrameRecords {
         if !self.timed_redraws.is_empty() {
             self.timed_redraws.remove(id);
         }
+        if !self.drag_rejections.is_empty() {
+            self.drag_rejections.remove(id);
+        }
         self.clear_paint_sparse_lanes(id);
 
         if push_children {
@@ -776,6 +784,16 @@ impl FrameRecords {
             .push((after, (native_view_id, hitbox_ix)));
     }
 
+    pub(crate) fn push_drag_rejection(&mut self, hitbox: HitboxId) {
+        Self::sparse_entry(&mut self.drag_rejections, self.current).push(hitbox);
+    }
+
+    pub(crate) fn rejects_drag(&self, hitbox: HitboxId) -> bool {
+        self.drag_rejections
+            .values()
+            .any(|hitboxes| hitboxes.contains(&hitbox))
+    }
+
     pub(crate) fn push_input_handler(&mut self, handler: PlatformInputHandler) {
         let after = self.records[self.current].paint_children.len() as u32;
         Self::sparse_entry(&mut self.input_handlers, self.current)
@@ -944,6 +962,7 @@ impl FrameRecords {
                 .get(record_id)
                 .map_or(0, |v| v.len()),
             timed_redraws: self.timed_redraws.get(record_id).map_or(0, |v| v.len()),
+            drag_rejections: self.drag_rejections.get(record_id).map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -1005,6 +1024,12 @@ impl FrameRecords {
             redraws.truncate(checkpoint.timed_redraws);
             if redraws.is_empty() {
                 self.timed_redraws.remove(record_id);
+            }
+        }
+        if let Some(rejections) = self.drag_rejections.get_mut(record_id) {
+            rejections.truncate(checkpoint.drag_rejections);
+            if rejections.is_empty() {
+                self.drag_rejections.remove(record_id);
             }
         }
 

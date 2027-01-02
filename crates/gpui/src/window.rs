@@ -571,6 +571,18 @@ impl HitboxId {
         false
     }
 
+    /// Checks if a drag over this hitbox reaches it. Like a drop, it doesn't if an element in
+    /// front of this one rejects it.
+    pub(crate) fn is_dragged_over(self, window: &Window) -> bool {
+        self.is_hovered(window)
+            && !window
+                .mouse_hit_test
+                .ids
+                .iter()
+                .take_while(|id| **id != self)
+                .any(|id| window.rendered_frame.records.rejects_drag(*id))
+    }
+
     /// Checks if the hitbox with this ID contains the mouse and should handle scroll events.
     /// Typically this should only be used when handling `ScrollEvent`, and otherwise
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about

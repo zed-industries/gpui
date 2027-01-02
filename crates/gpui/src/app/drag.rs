@@ -123,6 +123,16 @@ impl App {
         })
     }
 
+    /// Evaluates `predicate` with the drag hidden from callbacks, then restores it. Returns `false`
+    /// without an active drag.
+    pub(crate) fn active_drag_matches(
+        &mut self,
+        predicate: impl FnOnce(&dyn Any, &mut App) -> bool,
+    ) -> bool {
+        self.with_active_drag_hidden(|drag, cx| predicate(drag.value.as_ref(), cx))
+            .unwrap_or(false)
+    }
+
     fn with_active_drag_hidden<R>(
         &mut self,
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
@@ -133,15 +143,19 @@ impl App {
         Some(result)
     }
 
-    /// Consumes the drag before dispatching drop predicates and listeners, even if they reject it.
+    /// Consumes the drag before dispatching drop predicates and listeners, even if they reject it,
+    /// and redraws the window without the preview.
     /// The platform session, if any, remains until the platform ends it.
     pub(crate) fn dispatch_drag_drop(
         &mut self,
-        dispatch: impl FnOnce(&dyn Any, &mut Self),
-    ) -> Option<()> {
-        let drag = self.drag.active.take()?;
-        dispatch(drag.value.as_ref(), self);
-        Some(())
+        window: &mut Window,
+        dispatch: impl FnOnce(&dyn Any, &mut Window, &mut Self),
+    ) {
+        let Some(drag) = self.drag.active.take() else {
+            return;
+        };
+        dispatch(drag.value.as_ref(), window, self);
+        window.refresh();
     }
 
     pub(crate) fn finish_mouse_drag(&mut self, window: &mut Window) {

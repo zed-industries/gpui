@@ -637,6 +637,11 @@ impl Interactivity {
     }
 
     /// Use the given predicate to determine whether or not a drop event should be dispatched to this element.
+    ///
+    /// A rejected drag doesn't fall through to the elements behind this one, such as its ancestors. They
+    /// don't receive the drop, and their `drag_over` styles don't apply while the pointer is over this
+    /// element. This only concerns drags of a type that this element has an `on_drop` listener for.
+    ///
     /// The imperative API equivalent to [`InteractiveElement::can_drop`].
     pub fn can_drop(
         &mut self,
@@ -1330,6 +1335,11 @@ pub trait InteractiveElement: Sized {
     }
 
     /// Use the given predicate to determine whether or not a drop event should be dispatched to this element.
+    ///
+    /// A rejected drag doesn't fall through to the elements behind this one, such as its ancestors. They
+    /// don't receive the drop, and their `drag_over` styles don't apply while the pointer is over this
+    /// element. This only concerns drags of a type that this element has an `on_drop` listener for.
+    ///
     /// The fluent API equivalent to [`Interactivity::can_drop`].
     fn can_drop(
         mut self,
@@ -1858,6 +1868,12 @@ type ExternalDragPayloadResolver =
 
 type DropListener = Box<dyn Fn(&dyn Any, &mut Window, &mut App) + 'static>;
 
+fn handles_drop_of(listeners: &[(TypeId, DropListener)], dragged: TypeId) -> bool {
+    listeners
+        .iter()
+        .any(|(listener_type, _)| *listener_type == dragged)
+}
+
 type CanDropPredicate = Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> bool + 'static>;
 
 pub(crate) struct TooltipBuilder {
@@ -2203,6 +2219,12 @@ impl Interactivity {
                                 None
                             };
 
+                            if let Some(hitbox) = hitbox.as_ref()
+                                && self.rejects_active_drag(hitbox, window, cx)
+                            {
+                                window.rendered_frame.records.push_drag_rejection(hitbox.id);
+                            }
+
                             // Window prepaint checks whether the active tooltip is still hovered
                             // after this, so it needs the bounds from this frame rather than the
                             // ones from when the tooltip was scheduled.
@@ -2246,6 +2268,24 @@ impl Interactivity {
                 })
             },
         )
+    }
+
+    /// Whether the pointer is over `hitbox` with a drag that this element handles but rejects.
+    fn rejects_active_drag(&self, hitbox: &Hitbox, window: &mut Window, cx: &mut App) -> bool {
+        let Some(drag) = &self.drag_drop else {
+            return false;
+        };
+        let Some(can_drop) = &drag.can_drop_predicate else {
+            return false;
+        };
+        hitbox
+            .bounds
+            .intersect(&hitbox.content_mask.bounds)
+            .contains(&window.mouse_position())
+            && cx.active_drag_matches(|value, cx| {
+                handles_drop_of(&drag.drop_listeners, value.type_id())
+                    && !can_drop(value, window, cx)
+            })
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
@@ -2656,22 +2696,22 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    if !handles_drop_of(&drop_listeners, drag_state_type) {
+                        return;
                     }
+                    cx.dispatch_drag_drop(window, |value, window, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (drop_state_type, listener) in &drop_listeners {
+                            if *drop_state_type == drag_state_type {
+                                listener(value, window, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    });
                 }
             });
         }
@@ -3247,13 +3287,13 @@ impl Interactivity {
                     if let Some(group_hitbox_id) =
                         self.group_hitbox(&group_drag_style.group, Some(hitbox), window, cx)
                         && *state_type == value.type_id()
-                        && group_hitbox_id.is_hovered(window)
+                        && group_hitbox_id.id().is_dragged_over(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                    if *state_type == value.type_id() && hitbox.id.is_dragged_over(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
@@ -3417,11 +3457,15 @@ pub(crate) enum GroupHitbox {
 }
 
 impl GroupHitbox {
-    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
+    fn id(&self) -> HitboxId {
         match self {
-            Self::Static(id) => id.is_hovered(window),
-            Self::Dynamic(cell) => cell.get().is_hovered(window),
+            Self::Static(id) => *id,
+            Self::Dynamic(cell) => cell.get(),
         }
+    }
+
+    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
+        self.id().is_hovered(window)
     }
 }
 
@@ -5153,6 +5197,223 @@ mod tests {
                 assert_eq!(quads.len(), 1);
                 assert_eq!(quads[0].background, color.into(), "at {position:?}");
             });
+        }
+    }
+
+    #[gpui::test]
+    fn a_drop_reaches_every_matching_listener_and_removes_the_preview(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct OtherItem;
+        struct View {
+            accepts_drop: bool,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                struct Preview;
+                impl Render for Preview {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        div().size(px(10.)).bg(crate::red())
+                    }
+                }
+
+                let accepts_drop = self.accepts_drop;
+                let log = |entry| {
+                    let log = self.log.clone();
+                    move || log.borrow_mut().push(entry)
+                };
+                let (predicate, first, other, second) =
+                    (log("can_drop"), log("first"), log("other"), log("second"));
+                let outer = log("outer");
+                div()
+                    .size_full()
+                    .on_mouse_up(crate::MouseButton::Left, move |_, _, _| outer())
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| Preview)),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .can_drop(move |_, _, _| {
+                                predicate();
+                                accepts_drop
+                            })
+                            .on_drop(move |_: &DraggedItem, _, cx| {
+                                assert!(!cx.has_active_drag());
+                                first();
+                            })
+                            .on_drop(move |_: &OtherItem, _, _| other())
+                            .on_drop(move |_: &DraggedItem, _, _| second()),
+                    )
+            }
+        }
+
+        for (accepts_drop, expected) in [
+            (true, &["can_drop", "first", "second"][..]),
+            (false, &["can_drop", "outer"]),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                accepts_drop,
+                log: log.clone(),
+            });
+            let previews = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| window.painted_quads().len())
+            };
+
+            let left = crate::MouseButton::Left;
+            let target = point(px(25.), px(45.));
+            cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+            cx.simulate_mouse_move(target, left, Modifiers::none());
+            assert_eq!(previews(&mut cx), 1);
+
+            // Painting drag-over styles also asks `can_drop`.
+            log.borrow_mut().clear();
+            cx.simulate_mouse_up(target, left, Modifiers::none());
+            assert_eq!(*log.borrow(), expected, "accepts drop: {accepts_drop}");
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(previews(&mut cx), 0, "accepts drop: {accepts_drop}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_child_that_rejects_a_drag_hides_it_from_its_ancestors(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct OtherItem;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Child {
+            Accepts,
+            Rejects,
+            RejectsOtherType,
+        }
+
+        struct ChildView {
+            child: Child,
+            drops: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for ChildView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.drops.clone();
+                let target = div().size_full();
+                match self.child {
+                    Child::Accepts => target.on_drop(move |_: &DraggedItem, _, _| {
+                        drops.borrow_mut().push("child");
+                    }),
+                    Child::Rejects => target
+                        .can_drop(|_, _, cx| {
+                            assert!(!cx.has_active_drag());
+                            false
+                        })
+                        .on_drop(|_: &DraggedItem, _, _| panic!("the child rejects drops")),
+                    Child::RejectsOtherType => target
+                        .can_drop(|_, _, _| false)
+                        .on_drop(|_: &OtherItem, _, _| panic!("the child rejects drops")),
+                }
+            }
+        }
+
+        struct View {
+            child: Entity<ChildView>,
+            drops: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.drops.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div()
+                            .group("parent")
+                            .size(px(100.))
+                            .bg(crate::red())
+                            .drag_over::<DraggedItem>(|style, _, _, _| style.bg(crate::blue()))
+                            .on_drop(move |_: &DraggedItem, _, _| {
+                                drops.borrow_mut().push("parent");
+                            })
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .bg(crate::red())
+                                    .group_drag_over::<DraggedItem>("parent", |style| {
+                                        style.bg(crate::blue())
+                                    }),
+                            )
+                            .child(
+                                self.child
+                                    .clone()
+                                    .cached(crate::StyleRefinement::default().size(px(50.))),
+                            ),
+                    )
+            }
+        }
+
+        let over_child = point(px(25.), px(45.));
+        let over_parent = point(px(80.), px(110.));
+        for (child, highlights_parent, expected_drop) in [
+            (Child::Accepts, true, Some("child")),
+            (Child::Rejects, false, None),
+            (Child::RejectsOtherType, true, Some("parent")),
+        ] {
+            let drops = Rc::new(RefCell::new(Vec::new()));
+            let (view, mut cx) = cx.add_window_view(|_, cx| View {
+                child: cx.new(|_| ChildView {
+                    child,
+                    drops: drops.clone(),
+                }),
+                drops: drops.clone(),
+            });
+            let assert_highlighted = |expected: bool, cx: &mut VisualTestContext| {
+                cx.run_frame();
+                let color = if expected {
+                    crate::blue()
+                } else {
+                    crate::red()
+                };
+                cx.update(|window, _| {
+                    let quads = window.painted_quads();
+                    assert_eq!(quads.len(), 2);
+                    for quad in quads {
+                        assert_eq!(quad.background, color.into(), "{child:?}");
+                    }
+                });
+            };
+
+            let left = crate::MouseButton::Left;
+            cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+            cx.simulate_mouse_move(over_parent, left, Modifiers::none());
+            assert_highlighted(true, &mut cx);
+            cx.simulate_mouse_move(over_child, left, Modifiers::none());
+            assert_highlighted(highlights_parent, &mut cx);
+
+            // Redraw the parent alone, reusing the child.
+            view.update(&mut cx, |_, cx| cx.notify());
+            assert_highlighted(highlights_parent, &mut cx);
+
+            cx.simulate_mouse_up(over_child, left, Modifiers::none());
+            assert_eq!(
+                drops.borrow().as_slice(),
+                expected_drop.as_slice(),
+                "{child:?}"
+            );
+            assert_highlighted(false, &mut cx);
         }
     }
 
