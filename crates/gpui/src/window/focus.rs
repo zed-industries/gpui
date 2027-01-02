@@ -191,6 +191,7 @@ impl Window {
 
         self.end_composition_before_focusing_native_view(handle.id, cx);
         self.focus = Some(handle.id);
+        self.pending_focus_reveal = false;
         self.sync_native_view_focus();
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
@@ -227,7 +228,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.pending_focus_reveal = true;
         }
     }
 
@@ -238,7 +240,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus(&handle, cx);
+            self.pending_focus_reveal = true;
         }
     }
 
