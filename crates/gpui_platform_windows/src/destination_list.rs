@@ -5,7 +5,10 @@ use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, PROPERTYKEY},
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
+            StructuredStorage::PROPVARIANT,
+        },
         UI::{
             Controls::INFOTIPSIZE,
             Shell::{
@@ -22,7 +25,7 @@ use windows::{
 use gpui::{Action, BackgroundExecutor, MenuItem, SharedString, Task};
 use gpui_util::ResultExt;
 
-use crate::platform::encode_arguments;
+use crate::{platform::encode_arguments, util::ComApartment};
 
 #[derive(Default)]
 pub(crate) struct JumpList {
@@ -71,6 +74,8 @@ fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
     dock_menus: &[SharedString],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
+    // Background executor threads don't initialize COM.
+    let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
     let (list, removed) = create_destination_list()?;
     fill_destination_list(&list, recent_workspaces, dock_menus, &removed)?;
     Ok(removed)
@@ -372,6 +377,24 @@ mod tests {
         let (result, accepted) = fill_fake_list(E_FAIL, smallvec![r"C:\code".into()]);
         assert!(result.is_err());
         assert!(accepted.is_empty(), "{accepted:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn jump_list_updates_on_a_thread_without_com() -> anyhow::Result<()> {
+        // The list belongs to this test executable, and is deleted again below.
+        let removed = std::thread::spawn(|| update_jump_list(&[], &["commit".into()]))
+            .join()
+            .unwrap()?;
+        assert!(removed.is_empty(), "{removed:?}");
+
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        // SAFETY: COM is initialized on this thread.
+        unsafe {
+            let list: ICustomDestinationList =
+                CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
+            list.DeleteList(None)?;
+        }
         Ok(())
     }
 }
