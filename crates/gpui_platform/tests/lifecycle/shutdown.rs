@@ -8,7 +8,7 @@ use gpui::{
 };
 use libtest_mimic::{Arguments, Failed, Trial};
 
-use crate::desktop;
+use crate::{desktop, shutdown_timeout::Configure};
 
 const CHILD: &str = "GPUI_LIFECYCLE_SCENARIO";
 const COMPLETED: &str = "GPUI shutdown completed";
@@ -26,6 +26,8 @@ enum Scenario {
     HeadlessForeground,
     BusyQuit,
     BackgroundAwaiters,
+    ShutdownTimeoutAtLaunch,
+    ShutdownTimeoutWhileRunning,
 }
 
 impl Scenario {
@@ -42,6 +44,8 @@ impl Scenario {
             }
             Self::BusyQuit => "quit_takes_effect_while_a_task_keeps_yielding",
             Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
+            Self::ShutdownTimeoutAtLaunch => "quit_waits_for_the_timeout_set_at_launch",
+            Self::ShutdownTimeoutWhileRunning => "quit_waits_for_the_timeout_set_while_running",
         }
     }
 }
@@ -57,6 +61,8 @@ pub(crate) fn run() {
         Scenario::HeadlessForeground,
         Scenario::BusyQuit,
         Scenario::BackgroundAwaiters,
+        Scenario::ShutdownTimeoutAtLaunch,
+        Scenario::ShutdownTimeoutWhileRunning,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -68,6 +74,12 @@ pub(crate) fn run() {
             Scenario::HeadlessForeground => crate::foreground::run_child(COMPLETED),
             Scenario::BusyQuit => crate::busy_quit::run_child(COMPLETED),
             Scenario::BackgroundAwaiters => crate::awaiters::run_child(COMPLETED),
+            Scenario::ShutdownTimeoutAtLaunch => {
+                crate::shutdown_timeout::run_child(Configure::AtLaunch, COMPLETED);
+            }
+            Scenario::ShutdownTimeoutWhileRunning => {
+                crate::shutdown_timeout::run_child(Configure::WhileRunning, COMPLETED);
+            }
             Scenario::LastWindowClosed => run_windowed(scenario, QuitMode::LastWindowClosed),
             Scenario::QuitWithOpenWindows
             | Scenario::ExplicitQuit
@@ -90,7 +102,9 @@ pub(crate) fn run() {
                 Scenario::Headless
                 | Scenario::HeadlessForeground
                 | Scenario::BusyQuit
-                | Scenario::BackgroundAwaiters => false,
+                | Scenario::BackgroundAwaiters
+                | Scenario::ShutdownTimeoutAtLaunch
+                | Scenario::ShutdownTimeoutWhileRunning => false,
                 Scenario::QuitWithOpenWindows
                 | Scenario::LastWindowClosed
                 | Scenario::ExplicitQuit => desktop::skip_without_display(),
@@ -140,7 +154,9 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
         | Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
-        | Scenario::BackgroundAwaiters => (0, 1),
+        | Scenario::BackgroundAwaiters
+        | Scenario::ShutdownTimeoutAtLaunch
+        | Scenario::ShutdownTimeoutWhileRunning => (0, 1),
     };
     if output.status.code() != Some(code) || completions != expected || returns != expected {
         return Err(format!(
@@ -253,7 +269,9 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
         Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
-        | Scenario::BackgroundAwaiters => {
+        | Scenario::BackgroundAwaiters
+        | Scenario::ShutdownTimeoutAtLaunch
+        | Scenario::ShutdownTimeoutWhileRunning => {
             unreachable!("runs in its own application")
         }
     };
@@ -317,7 +335,9 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             Scenario::Headless
             | Scenario::HeadlessForeground
             | Scenario::BusyQuit
-            | Scenario::BackgroundAwaiters => {
+            | Scenario::BackgroundAwaiters
+            | Scenario::ShutdownTimeoutAtLaunch
+            | Scenario::ShutdownTimeoutWhileRunning => {
                 unreachable!("runs in its own application")
             }
         })

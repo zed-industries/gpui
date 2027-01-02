@@ -14,6 +14,7 @@ cfg_select! {
         mod foreground;
         mod headless;
         mod shutdown;
+        mod shutdown_timeout;
 
         fn main() {
             shutdown::run();

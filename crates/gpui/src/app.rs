@@ -39,9 +39,11 @@ use std::{
     cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
+    fmt,
     marker::PhantomData,
     mem::DropGuard,
     ops::{Deref, DerefMut},
+    panic::Location,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -91,8 +93,9 @@ use crate::{
     window::{PromptBuilder, WindowInvalidator},
 };
 
-/// The duration for which native applications wait for futures returned from
-/// [Context::on_app_quit] before fully quitting.
+/// How long native applications wait by default for futures returned from
+/// [`App::on_app_quit`] before fully quitting. Change it with
+/// [`Application::with_shutdown_timeout`] or [`App::set_shutdown_timeout`].
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Configuration and platform resources for an application. [`Self::run`] or
@@ -106,6 +109,7 @@ pub struct Application {
     http_client: Arc<dyn HttpClient>,
     restart_arguments: Vec<OsString>,
     quit_mode: QuitMode,
+    shutdown_timeout: Duration,
     accessibility_force_disabled: bool,
     reopen: Cell<Option<Box<dyn FnMut(&mut App)>>>,
 }
@@ -209,6 +213,7 @@ impl Application {
             http_client: Arc::new(NullHttpClient),
             restart_arguments: Vec::new(),
             quit_mode: QuitMode::default(),
+            shutdown_timeout: SHUTDOWN_TIMEOUT,
             accessibility_force_disabled: false,
             reopen: Cell::new(None),
         }
@@ -271,6 +276,13 @@ impl Application {
     /// By default, [`QuitMode::Default`] is used.
     pub fn with_quit_mode(mut self, mode: QuitMode) -> Self {
         self.quit_mode = mode;
+        self
+    }
+
+    /// Sets how long quitting waits for the futures returned from [`App::on_app_quit`].
+    /// By default, this is [`SHUTDOWN_TIMEOUT`]. See [`App::set_shutdown_timeout`].
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
         self
     }
 
@@ -439,6 +451,30 @@ type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
+
+struct QuitObserver {
+    registered_at: &'static Location<'static>,
+    handler: QuitHandler,
+}
+
+/// Something that quitting waits for.
+#[derive(Debug, PartialEq)]
+enum QuitWork {
+    Handler(&'static Location<'static>),
+    #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
+    HangMonitorFlush,
+}
+
+impl fmt::Display for QuitWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handler(registered_at) => write!(f, "on_app_quit handler at {registered_at}"),
+            #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
+            Self::HangMonitorFlush => f.write_str("hang monitor flush"),
+        }
+    }
+}
+
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
@@ -981,7 +1017,7 @@ pub struct App {
     memory_warning_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
-    quit_observers: SingleSubscriberSet<QuitHandler>,
+    quit_observers: SingleSubscriberSet<QuitObserver>,
     restart_observers: SingleSubscriberSet<Handler>,
     window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
@@ -1040,6 +1076,7 @@ pub struct App {
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
+    shutdown_timeout: Duration,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1065,6 +1102,7 @@ impl App {
             http_client,
             restart_arguments,
             quit_mode,
+            shutdown_timeout,
             accessibility_force_disabled,
             reopen,
         } = application;
@@ -1155,6 +1193,7 @@ impl App {
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode,
+                shutdown_timeout,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1290,34 +1329,49 @@ impl App {
 
     /// Quit the application gracefully.
     ///
-    /// Native applications give handlers registered with [`Context::on_app_quit`]
-    /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
-    /// because its event-loop thread cannot block.
+    /// Native applications give handlers registered with [`App::on_app_quit`] until the
+    /// [shutdown timeout](Self::set_shutdown_timeout) to complete. WebAssembly runs them
+    /// asynchronously as best-effort cleanup because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        let unfinished = self.run_quit_handlers();
+        if !unfinished.is_empty() {
+            log::error!(
+                "timed out waiting on app_will_quit after {:?}, unfinished: {}",
+                self.shutdown_timeout,
+                unfinished.iter().join(", ")
+            );
+        }
+    }
+
+    /// Closes all windows, waits for the quit handlers and returns what didn't finish in time.
+    fn run_quit_handlers(&mut self) -> Vec<QuitWork> {
+        let mut pending: Vec<(QuitWork, LocalBoxFuture<'static, ()>)> = Vec::new();
+
         // Requested first so the final hang poll overlaps with the quit
-        // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
+        // handlers. It's awaited alongside them, within `shutdown_timeout`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        let hang_monitor_flush = self
+        if let Some(flushed) = self
             .hang_monitor
             .as_ref()
-            .and_then(|hang_monitor| hang_monitor.request_flush());
-
-        let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
-
-        for observer in self.quit_observers.remove() {
-            futures.push(observer(self));
-        }
-
-        #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        if let Some(flushed) = hang_monitor_flush {
-            futures.push(
+            .and_then(|hang_monitor| hang_monitor.request_flush())
+        {
+            pending.push((
+                QuitWork::HangMonitorFlush,
                 async move {
                     if flushed.await.is_err() {
                         log::warn!("hang monitor exited before flushing");
                     }
                 }
                 .boxed_local(),
-            );
+            ));
+        }
+
+        for QuitObserver {
+            registered_at,
+            handler,
+        } in self.quit_observers.remove()
+        {
+            pending.push((QuitWork::Handler(registered_at), handler(self)));
         }
 
         self.windows.clear();
@@ -1326,18 +1380,35 @@ impl App {
         self.resources.quitting.set(true);
         let _quitting = DropGuard::new(&self.resources.quitting, |quitting| quitting.set(false));
 
-        let futures = futures::future::join_all(futures);
-        #[cfg(not(target_family = "wasm"))]
-        if self
-            .resources
-            .foreground_executor
-            .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
-            .is_err()
-        {
-            log::error!("timed out waiting on app_will_quit");
+        cfg_select! {
+            target_family = "wasm" => {
+                let futures = pending.into_iter().map(|(_, future)| future);
+                self.resources
+                    .foreground_executor
+                    .spawn(futures::future::join_all(futures))
+                    .detach();
+                Vec::new()
+            }
+            _ => {
+                use std::{future::poll_fn, task::Poll};
+
+                let all_finished = poll_fn(|cx| {
+                    pending.retain_mut(|(_, future)| future.as_mut().poll(cx).is_pending());
+                    if pending.is_empty() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                // Times out exactly when something is left in `pending`.
+                let _ = self
+                    .resources
+                    .foreground_executor
+                    .block_with_timeout(self.shutdown_timeout, all_finished);
+                // Drops the unfinished futures while the app still counts as quitting.
+                pending.into_iter().map(|(work, _)| work).collect()
+            }
         }
-        #[cfg(target_family = "wasm")]
-        self.resources.foreground_executor.spawn(futures).detach();
     }
 
     /// Get the id of the current keyboard layout
@@ -2356,6 +2427,19 @@ impl App {
         self.quit_mode = mode;
     }
 
+    /// Sets how long quitting waits for the futures returned from [`App::on_app_quit`].
+    /// By default, this is [`SHUTDOWN_TIMEOUT`].
+    ///
+    /// All futures share this time, and those that haven't finished by then are dropped.
+    /// Quitting doesn't wait longer than they need. The wait blocks the main thread, so a
+    /// future that needs another foreground task to make progress uses up all of it.
+    ///
+    /// The system can end the process sooner, such as during a logout. Has no effect on the
+    /// web, where quitting doesn't wait.
+    pub fn set_shutdown_timeout(&mut self, timeout: Duration) {
+        self.shutdown_timeout = timeout;
+    }
+
     /// Sets whether the application participates in the system's foreground UI.
     ///
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
@@ -2653,7 +2737,8 @@ impl App {
     /// and passes each poll's incidents, including empty polls, to `on_poll`
     /// on that thread. When the app quits, a final poll with
     /// [`HangMonitorPollReason::Flush`] runs during shutdown, concurrently
-    /// with quit handlers and within [`SHUTDOWN_TIMEOUT`], so `on_poll` can
+    /// with quit handlers and within the
+    /// [shutdown timeout](Self::set_shutdown_timeout), so `on_poll` can
     /// deliver batched results.
     ///
     /// # Errors
@@ -3136,6 +3221,10 @@ impl App {
 
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
+    /// Quitting waits for the returned future up to the
+    /// [shutdown timeout](Self::set_shutdown_timeout). If it doesn't finish, the logged
+    /// error names the place this was called from.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
         mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
@@ -3143,10 +3232,10 @@ impl App {
     where
         Fut: 'static + Future<Output = ()>,
     {
-        self.quit_observers.insert(Box::new(move |cx| {
-            let future = on_quit(cx);
-            future.boxed_local()
-        }))
+        self.quit_observers.insert(QuitObserver {
+            registered_at: Location::caller(),
+            handler: Box::new(move |cx| on_quit(cx).boxed_local()),
+        })
     }
 
     /// Register a callback to be invoked when the application is about to restart.
@@ -3990,6 +4079,36 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn quit_handlers_that_time_out_are_reported_by_registration(cx: &mut TestAppContext) {
+        use super::QuitWork;
+
+        let entity = cx.new(|_| ());
+        cx.update(|cx| {
+            cx.on_app_quit(|_| async {}).detach();
+            let first_line = line!() + 1;
+            cx.on_app_quit(|_| std::future::pending()).detach();
+            entity.update(cx, |_, cx| {
+                cx.on_app_quit(|_, _| std::future::pending()).detach();
+            });
+
+            let unfinished = cx.run_quit_handlers();
+            let locations: Vec<_> = unfinished
+                .iter()
+                .map(|work| match work {
+                    QuitWork::Handler(location) => (location.file(), location.line()),
+                    #[cfg(feature = "profiler")]
+                    QuitWork::HangMonitorFlush => panic!("no hang monitor is running"),
+                })
+                .collect();
+            assert_eq!(
+                locations,
+                [(file!(), first_line), (file!(), first_line + 2)]
+            );
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]
