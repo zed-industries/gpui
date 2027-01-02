@@ -83,19 +83,21 @@ impl<T: 'static> TestEntityExt<T> for Entity<T> {
         Evt: 'static,
         T: EventEmitter<Evt>,
     {
-        let (tx, mut rx) = postage::mpsc::channel(1024);
+        // One pending wakeup is enough to recheck the current state. The
+        // callbacks can run on the same thread that must drain the channel.
+        let (tx, mut rx) = postage::mpsc::channel(1);
         let subscriptions = cx.update(|cx| {
             (
                 cx.observe(self, {
                     let mut tx = tx.clone();
                     move |_, _| {
-                        tx.blocking_send(()).ok();
+                        tx.try_send(()).ok();
                     }
                 }),
                 cx.subscribe(self, {
                     let mut tx = tx;
                     move |_, _: &Evt, _| {
-                        tx.blocking_send(()).ok();
+                        tx.try_send(()).ok();
                     }
                 }),
             )
@@ -154,6 +156,30 @@ mod tests {
             cx.emit(3u32);
         });
         assert_eq!(event.now_or_never(), Some(2));
+        assert_eq!(condition.now_or_never(), Some(()));
+    }
+
+    #[gpui::test]
+    fn condition_handles_bursts_between_polls(cx: &mut TestAppContext) {
+        struct Counter(u32);
+        impl EventEmitter<()> for Counter {}
+
+        let counter = cx.new(|_| Counter(0));
+        let mut writer = cx.clone();
+        let mut condition = pin!(counter.condition::<()>(cx, |counter, _| counter.0 == 2048));
+        assert!(condition.as_mut().now_or_never().is_none());
+
+        for _ in 0..2048 {
+            counter.update(&mut writer, |_, cx| cx.notify());
+        }
+        assert!(condition.as_mut().now_or_never().is_none());
+
+        counter.update(&mut writer, |counter, cx| {
+            for _ in 0..2048 {
+                counter.0 += 1;
+                cx.emit(());
+            }
+        });
         assert_eq!(condition.now_or_never(), Some(()));
     }
 }
