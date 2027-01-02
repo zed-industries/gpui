@@ -1,9 +1,9 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, QueueLock, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintSurface, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -131,7 +131,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
@@ -193,6 +192,58 @@ enum InstanceData {
     },
 }
 
+/// The device and queue a window renders with, as `gpui::GpuDevice` holds
+/// them. Textures shown with `gpui::Window::paint_gpu_texture` are
+/// `wgpu::TextureView`s of float-filterable 2D textures made on `device`,
+/// with `TEXTURE_BINDING` usage, and drawn to by submissions on `queue`.
+///
+/// Code that submits to the queue through the HAL (`wgpu::Queue::as_hal`)
+/// holds `queue_lock` around each of its submissions and presents.
+#[derive(Clone, Debug)]
+pub struct WgpuDevice {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub queue_lock: Arc<QueueLock>,
+}
+
+/// A window's surface, configured and dropped under the device's queue lock:
+/// both may wait for the device to idle (`vkDeviceWaitIdle`), which needs
+/// every queue of the device externally synchronized.
+struct LockedSurface {
+    surface: std::mem::ManuallyDrop<wgpu::Surface<'static>>,
+    queue_lock: Arc<QueueLock>,
+}
+
+impl LockedSurface {
+    fn new(surface: wgpu::Surface<'static>, queue_lock: &Arc<QueueLock>) -> Self {
+        Self {
+            surface: std::mem::ManuallyDrop::new(surface),
+            queue_lock: Arc::clone(queue_lock),
+        }
+    }
+
+    fn configure(&self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
+        let _queue = self.queue_lock.lock();
+        self.surface.configure(device, config);
+    }
+}
+
+impl std::ops::Deref for LockedSurface {
+    type Target = wgpu::Surface<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
+impl Drop for LockedSurface {
+    fn drop(&mut self) {
+        let _queue = self.queue_lock.lock();
+        // SAFETY: dropped once, here.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.surface) }
+    }
+}
+
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
@@ -204,6 +255,8 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    surface_params_buffers: Vec<wgpu::Buffer>,
+    queue_lock: Arc<QueueLock>,
 }
 
 struct CachedTextureBindGroup {
@@ -236,7 +289,7 @@ struct WgpuRendererCore {
 enum RendererState {
     /// Frames can be drawn.
     Ready {
-        surface: wgpu::Surface<'static>,
+        surface: LockedSurface,
         core: WgpuRendererCore,
     },
     /// The native surface is gone (Android `TerminateWindow`, browser context loss) but
@@ -546,6 +599,7 @@ impl WgpuRenderer {
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+        let surface = LockedSurface::new(surface, context.queue_lock());
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
@@ -709,16 +763,6 @@ impl WgpuRendererCore {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1137,6 +1181,18 @@ impl WgpuRenderer {
         })
     }
 
+    /// The device and queue this renderer draws with, for apps that draw
+    /// into textures it composites. `None` once GPU resources have been
+    /// released; after device recovery, this returns the new device.
+    pub fn gpu_device(&self) -> Option<WgpuDevice> {
+        let resources = &self.core()?.resources;
+        Some(WgpuDevice {
+            device: (*resources.device).clone(),
+            queue: (*resources.queue).clone(),
+            queue_lock: Arc::clone(&resources.queue_lock),
+        })
+    }
+
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
     }
@@ -1263,7 +1319,10 @@ impl WgpuRenderer {
             return false;
         }
 
-        core.resources.queue.present(frame);
+        {
+            let _queue = core.resources.queue_lock.lock();
+            core.resources.queue.present(frame);
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -1384,6 +1443,8 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                surface_params_buffers: Vec::new(),
+                queue_lock: Arc::clone(context.queue_lock()),
             },
             atlas,
             gamma_offset,
@@ -1467,6 +1528,7 @@ impl WgpuRendererCore {
         self.record_frame(scene, target_view, size, clear_color, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
+                let _queue = self.resources.queue_lock.lock();
                 self.resources.queue.submit(std::iter::empty());
             })
     }
@@ -1510,6 +1572,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
+        self.ensure_surface_params_buffers(scene.surfaces.len());
         self.ensure_depth_texture(size);
         let depth_view = &self
             .depth_texture
@@ -1654,9 +1717,16 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_texture_surfaces(
+                            &scene.surfaces[range.clone()],
+                            &self.resources().surface_params_buffers[range],
+                            &mut pass,
+                        );
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    PrimitiveBatch::Surfaces(_) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1666,9 +1736,10 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+        let command_buffer = encoder.finish();
+        let resources = self.resources();
+        let _queue = resources.queue_lock.lock();
+        resources.queue.submit(std::iter::once(command_buffer));
         Ok(())
     }
 
@@ -1815,6 +1886,69 @@ impl WgpuRendererCore {
                     bind_group,
                 },
             );
+        }
+    }
+
+    /// Grows the pool of per-surface uniform buffers: each surface drawn in
+    /// a frame needs its own, as queued writes all land before the submit.
+    fn ensure_surface_params_buffers(&mut self, count: usize) {
+        let resources = self.resources_mut();
+        while resources.surface_params_buffers.len() < count {
+            let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("surface_params"),
+                size: std::mem::size_of::<SurfaceParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            resources.surface_params_buffers.push(buffer);
+        }
+    }
+
+    /// Draws surfaces backed by app textures on this renderer's device.
+    /// wgpu orders the sampling after the app's earlier submissions.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn draw_texture_surfaces(
+        &self,
+        surfaces: &[PaintSurface],
+        params_buffers: &[wgpu::Buffer],
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let resources = self.resources();
+        pass.set_pipeline(&resources.pipelines.surfaces);
+        for (surface, params_buffer) in surfaces.iter().zip(params_buffers) {
+            let Some(view) = surface.texture.downcast_ref::<wgpu::TextureView>() else {
+                log::warn!("Skipping a surface whose texture is not a wgpu::TextureView");
+                continue;
+            };
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            resources
+                .queue
+                .write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
+            let bind_group = resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("texture_surface_bind_group"),
+                    layout: &resources.bind_group_layouts.surfaces,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                        },
+                    ],
+                });
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
         }
     }
 
@@ -2255,6 +2389,7 @@ impl WgpuRenderer {
         if alpha_mode_changed {
             core.rebuild_pipelines(SurfaceFormats::of(&self.surface_config).view, alpha_mode);
         }
+        let surface = LockedSurface::new(surface, &core.resources.queue_lock);
         surface.configure(&core.resources.device, &self.surface_config);
         self.state = RendererState::Ready { surface, core };
 
@@ -2469,11 +2604,12 @@ impl WgpuRendererCore {
                 depth_or_array_layers: 1,
             },
         );
-        let submission = self
-            .resources
-            .queue
-            .submit(std::iter::once(encoder.finish()))
-            .context("readback submission did not start")?;
+        let command_buffer = encoder.finish();
+        let submission = {
+            let _queue = self.resources.queue_lock.lock();
+            self.resources.queue.submit(std::iter::once(command_buffer))
+        }
+        .context("readback submission did not start")?;
         let (sender, receiver) = std::sync::mpsc::channel();
         readback_buffer
             .slice(..)
@@ -2577,11 +2713,15 @@ impl GpuFrameProfiler {
         })
     }
 
-    fn take_stats(&mut self, queue: &wgpu::Queue) -> anyhow::Result<gpui::GpuStats> {
+    fn take_stats(
+        &mut self,
+        queue: &wgpu::Queue,
+        queue_lock: &QueueLock,
+    ) -> anyhow::Result<gpui::GpuStats> {
         let mut stats = gpui::GpuStats::default();
         let passes_per_frame = std::mem::take(&mut self.passes_per_frame);
         if let Some(timestamps) = &mut self.timestamps {
-            let values = timestamps.read(&self.device, queue)?;
+            let values = timestamps.read(&self.device, queue, queue_lock)?;
             let mut passes = values.chunks_exact(2);
             for pass_count in &passes_per_frame {
                 let ticks: u64 = passes
@@ -2595,7 +2735,7 @@ impl GpuFrameProfiler {
             }
         }
         if let Some(pass_statistics) = &mut self.pass_statistics {
-            let values = pass_statistics.read(&self.device, queue)?;
+            let values = pass_statistics.read(&self.device, queue, queue_lock)?;
             let mut passes = values.chunks_exact(2);
             for pass_count in &passes_per_frame {
                 let (vertex, fragment) = passes
@@ -2681,7 +2821,12 @@ impl QueryPool {
 
     /// Waits for every query reserved since the last call and returns their
     /// values in reservation order.
-    fn read(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> anyhow::Result<Vec<u64>> {
+    fn read(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        queue_lock: &QueueLock,
+    ) -> anyhow::Result<Vec<u64>> {
         let reserved = std::mem::take(&mut self.reserved);
         if reserved == 0 {
             return Ok(Vec::new());
@@ -2718,9 +2863,12 @@ impl QueryPool {
             remaining -= queries;
         }
         encoder.copy_buffer_to_buffer(&resolve_buffer, 0, &readback_buffer, 0, size);
-        let submission = queue
-            .submit(std::iter::once(encoder.finish()))
-            .context("GPU frame query submission did not start")?;
+        let command_buffer = encoder.finish();
+        let submission = {
+            let _queue = queue_lock.lock();
+            queue.submit(std::iter::once(command_buffer))
+        }
+        .context("GPU frame query submission did not start")?;
         let (sender, receiver) = std::sync::mpsc::channel();
         readback_buffer
             .slice(..)
@@ -2887,7 +3035,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         let Some(profiler) = &mut self.gpu_frame_profiler else {
             return Err(gpui::GpuStatsUnsupported.into());
         };
-        let stats = profiler.take_stats(&self.context.queue)?;
+        let stats = profiler.take_stats(&self.context.queue, self.context.queue_lock())?;
         self.check_gpu_errors()?;
         Ok(stats)
     }
@@ -3093,6 +3241,94 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_composites_textures_in_separate_surface_batches() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let make_texture = |color: [u8; 4]| {
+            let texture = renderer
+                .context
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("headless_surface_texture"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+            renderer.context.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &color,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, gpui::GpuTexture::new(view))
+        };
+        let (_red_texture, red) = make_texture([255, 0, 0, 255]);
+        let (_green_texture, green) = make_texture([0, 255, 0, 255]);
+        let bounds = |x: f32, y: f32, width: f32, height: f32| gpui::Bounds {
+            origin: gpui::point(x.into(), y.into()),
+            size: gpui::size(width.into(), height.into()),
+        };
+        let left = bounds(0.0, 0.0, 4.0, 4.0);
+        let right = bounds(4.0, 0.0, 4.0, 4.0);
+        let quad = bounds(0.0, 3.0, 1.0, 1.0);
+        let mut scene = Scene::default();
+        scene.surfaces.extend([
+            PaintSurface {
+                order: 0,
+                bounds: left,
+                content_mask: ContentMask { bounds: left },
+                texture: red,
+            },
+            PaintSurface {
+                order: 2,
+                bounds: right,
+                content_mask: ContentMask { bounds: right },
+                texture: green,
+            },
+        ]);
+        scene.quads.push(Quad {
+            order: 1,
+            border_style: BorderStyle::Solid,
+            bounds: quad,
+            content_mask: ContentMask { bounds: quad },
+            background: gpui::blue().into(),
+            border_color: gpui::blue(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(8, 4))?;
+
+        assert_eq!(image.pixels()[1], [0, 0, 255, 255]);
+        assert_eq!(image.pixels()[6], [0, 255, 0, 255]);
         Ok(())
     }
 

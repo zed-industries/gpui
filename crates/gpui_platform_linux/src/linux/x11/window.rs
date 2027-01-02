@@ -2167,6 +2167,16 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn gpu_device(&self) -> Option<gpui::GpuDevice> {
+        self.0
+            .state
+            .borrow()
+            .renderer
+            .as_ref()?
+            .gpu_device()
+            .map(gpui::GpuDevice::new)
+    }
+
     fn play_system_bell(&self) {
         // Volume 0% means don't increase or decrease from system volume
         let _ = self.0.xcb.bell(0);

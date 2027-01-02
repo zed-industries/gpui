@@ -19,6 +19,44 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    queue_lock: Arc<QueueLock>,
+}
+
+/// Serializes the use of a device's queue between GPUI and code that submits to the same
+/// queue through the HAL (for example, a renderer that adopts the raw `VkQueue`), possibly
+/// from other threads. Vulkan needs `vkQueueSubmit`, `vkQueuePresentKHR` and
+/// `vkDeviceWaitIdle` externally synchronized, and wgpu's own locks don't cover HAL users.
+/// GPUI holds it around its submits and presents, and around surface configuration and
+/// teardown, which may wait for the device to idle. It is not held while explicitly waiting
+/// for submitted work to complete.
+#[derive(Debug, Default)]
+pub struct QueueLock(Mutex<()>);
+
+impl QueueLock {
+    /// Takes the lock until the guard drops.
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.0.lock()
+    }
+
+    /// Takes the lock without a guard, for hosts whose locking and unlocking are separate
+    /// calls. [`QueueLock::unlock_raw`] gives it back.
+    pub fn lock_raw(&self) {
+        std::mem::forget(self.0.lock());
+    }
+
+    /// Gives back the lock that [`QueueLock::lock_raw`] took.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the lock through [`QueueLock::lock_raw`].
+    pub unsafe fn unlock_raw(&self) {
+        // SAFETY: the caller must have taken and forgotten a guard with `lock_raw`; parking_lot
+        // guards have no per-thread state, so `force_unlock` is valid under that contract.
+        unsafe {
+            self.0
+                .force_unlock(parking_lot::lock_api::GuardNoSend::new())
+        }
+    }
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -310,6 +348,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            queue_lock: Arc::default(),
         }
     }
 
@@ -421,6 +460,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            queue_lock: Arc::default(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -870,6 +910,11 @@ impl WgpuContext {
     /// The device-wide error state, shared with renderers on this device.
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
+    }
+
+    /// The lock on this device's queue, shared with renderers on this device.
+    pub fn queue_lock(&self) -> &Arc<QueueLock> {
+        &self.queue_lock
     }
 }
 

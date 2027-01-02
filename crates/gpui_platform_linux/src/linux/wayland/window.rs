@@ -618,6 +618,14 @@ pub(crate) struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
+    /// Set by `GPUI_UNTHROTTLED`: frames that more frames are wanted after
+    /// start as soon as the last one is presented, rather than waiting for
+    /// the compositor's frame callback. With a mailbox swapchain this draws
+    /// as fast as the app and GPU can, beyond the display's refresh rate.
+    unthrottled: bool,
+    /// Whether this tick presented, so an unthrottled loop only restarts
+    /// immediately after real work and not while GPUI throttles frames.
+    presented_this_tick: Rc<Cell<bool>>,
 }
 
 impl WaylandWindowState {
@@ -931,6 +939,8 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
+            unthrottled: std::env::var_os("GPUI_UNTHROTTLED").is_some_and(|value| value != "0"),
+            presented_this_tick: Rc::new(Cell::new(false)),
         });
 
         // Kick things off
@@ -1022,6 +1032,7 @@ impl WaylandWindowStatePtr {
     }
 
     fn complete_frame(&self) {
+        let presented = self.presented_this_tick.take();
         let mut state = self.state.borrow_mut();
 
         let frame_loop = self.frame_loop.get();
@@ -1054,6 +1065,12 @@ impl WaylandWindowStatePtr {
         }
 
         if frame_loop == FrameLoop::RescheduleRequested || state.redraw_requested {
+            if self.unthrottled && presented {
+                self.frame_loop.set(FrameLoop::Scheduled);
+                drop(state);
+                self.frame_ping.ping();
+                return;
+            }
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
@@ -2116,7 +2133,16 @@ impl PlatformWindow for WaylandWindow {
         }
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            let in_tick = matches!(
+                self.0.frame_loop.get(),
+                FrameLoop::Ticking | FrameLoop::RescheduleRequested
+            );
+            if self.0.unthrottled && in_tick {
+                // Leave the tick's state for `complete_frame` to restart from.
+                self.0.presented_this_tick.set(true);
+            } else {
+                self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            }
         } else {
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
@@ -2311,6 +2337,14 @@ impl PlatformWindow for WaylandWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.as_ref()?.gpu_specs()
+    }
+
+    fn gpu_device(&self) -> Option<gpui::GpuDevice> {
+        self.borrow()
+            .renderer
+            .as_ref()?
+            .gpu_device()
+            .map(gpui::GpuDevice::new)
     }
 
     fn play_system_bell(&self) {

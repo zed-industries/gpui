@@ -178,7 +178,6 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
@@ -361,7 +360,7 @@ pub use window_context::WindowContext;
 #[deprecated(since = "0.4.0", note = "use `WindowContext` instead")]
 pub use window_context::WindowContext as VisualContext;
 
-use std::{any::Any, future::Future};
+use std::{any::Any, future::Future, sync::Arc};
 
 /// A group identifier and its style refinement.
 #[deprecated(
@@ -571,4 +570,65 @@ pub struct GpuSpecs {
     pub driver_name: String,
     /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
+}
+
+/// The GPU device a window renders with, as its renderer exposes it.
+///
+/// Apps that draw with the window's own device downcast this to the
+/// renderer's handle type, such as `gpui_renderer_wgpu::WgpuDevice`, and
+/// show what they draw through [`GpuTexture`].
+#[derive(Clone)]
+pub struct GpuDevice(Arc<dyn Any + Send + Sync>);
+
+impl GpuDevice {
+    /// Wraps a renderer's device handle.
+    pub fn new(device: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(device))
+    }
+
+    /// The renderer's device handle, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for GpuDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuDevice").finish_non_exhaustive()
+    }
+}
+
+/// A texture on the window's [`GpuDevice`] for the renderer to composite,
+/// such as a `wgpu::TextureView` for the wgpu renderer.
+///
+/// The renderer samples the texture when it draws the frame that painted it,
+/// on the queue the app submits to, so work the app submits before that
+/// frame is drawn is visible to it.
+#[derive(Clone)]
+pub struct GpuTexture(Arc<dyn Any + Send + Sync>);
+
+impl GpuTexture {
+    /// Wraps a renderer's texture handle.
+    pub fn new(texture: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(texture))
+    }
+
+    /// The renderer's texture handle, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl PartialEq for GpuTexture {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for GpuTexture {}
+
+impl std::fmt::Debug for GpuTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTexture").finish_non_exhaustive()
+    }
 }

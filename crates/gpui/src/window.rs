@@ -5897,6 +5897,26 @@ impl Window {
         });
     }
 
+    /// Paint a texture on the window's [`crate::GpuDevice`] into the scene
+    /// for the next frame at the current z-index, stretched over `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub fn paint_gpu_texture(&mut self, bounds: Bounds<Pixels>, texture: crate::GpuTexture) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.rendered_frame.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            texture,
+        });
+    }
+
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
     /// layout is being requested, along with the layout ids of any children. This method is called during
     /// calls to the [`Element::request_layout`] trait method and enables any element to participate in layout.
@@ -7810,6 +7830,13 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The GPU device this window renders with, for drawing into textures
+    /// that [`Self::paint_gpu_texture`] shows. `None` on platforms whose
+    /// renderer doesn't share its device, and until the window has one.
+    pub fn gpu_device(&self) -> Option<crate::GpuDevice> {
+        self.platform_window.gpu_device()
     }
 
     /// Performs the platform's titlebar double-click action where supported.
