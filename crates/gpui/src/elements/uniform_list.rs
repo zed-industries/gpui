@@ -270,7 +270,16 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let item_size = if self.item_count > 0 {
+            let style_for_measure = self
+                .interactivity
+                .compute_style(global_id, None, window, cx);
+            window.with_text_style(style_for_measure.text_style().cloned(), |window| {
+                self.measure_item(None, window, cx)
+            })
+        } else {
+            Size::default()
+        };
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
@@ -346,7 +355,9 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(None, window, cx);
+        let longest_item_size = window.with_text_style(style.text_style().cloned(), |window| {
+            self.measure_item(None, window, cx)
+        });
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -1146,5 +1157,151 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn uniform_list_propagates_text_style_to_measurement_and_rows(cx: &mut TestAppContext) {
+        use crate::{
+            App, Bounds, Context, Element, ElementId, Font, FontFallbacks, GlobalElementId,
+            InspectorElementId, IntoElement, LayoutId, Pixels, Render, Style, Styled, Window, font,
+            px, size, uniform_list,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        struct Probe {
+            call_ix: usize,
+            records: Rc<RefCell<Vec<(usize, &'static str, Font)>>>,
+        }
+
+        impl Element for Probe {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                _: &mut App,
+            ) -> (LayoutId, ()) {
+                self.records.borrow_mut().push((
+                    self.call_ix,
+                    "request_layout",
+                    window.text_style().font(),
+                ));
+                let id = window.request_measured_layout(Style::default(), |_, _, _, _| {
+                    size(px(120.), px(24.))
+                });
+                (id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                self.records.borrow_mut().push((
+                    self.call_ix,
+                    "prepaint",
+                    window.text_style().font(),
+                ));
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                self.records
+                    .borrow_mut()
+                    .push((self.call_ix, "paint", window.text_style().font()));
+            }
+        }
+
+        struct ProbeView {
+            call_counter: Rc<Cell<usize>>,
+            records: Rc<RefCell<Vec<(usize, &'static str, Font)>>>,
+            expected_font: Font,
+        }
+
+        impl Render for ProbeView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let call_counter = self.call_counter.clone();
+                let records = self.records.clone();
+                uniform_list("probe-uniform-list", 3, move |range, _, _| {
+                    let call_ix = call_counter.get();
+                    call_counter.set(call_ix + 1);
+                    range
+                        .map(|_| Probe {
+                            call_ix,
+                            records: records.clone(),
+                        })
+                        .collect()
+                })
+                .w(px(200.))
+                .h(px(100.))
+                .font(self.expected_font.clone())
+            }
+        }
+
+        let call_counter = Rc::new(Cell::new(0));
+        let records = Rc::new(RefCell::new(Vec::new()));
+        let mut expected_font = font("Custom Uniform Font").bold().italic();
+        expected_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Fallback Font".into()]));
+        let _ = cx.add_window_view({
+            let call_counter = call_counter.clone();
+            let records = records.clone();
+            let expected_font = expected_font.clone();
+            move |_, _| ProbeView {
+                call_counter,
+                records,
+                expected_font,
+            }
+        });
+
+        assert!(call_counter.get() >= 3);
+        let records = records.borrow();
+        // Call 0 is the request_layout probe, call 1 is the prepaint probe, call >= 2 are visible rows.
+        assert!(
+            records
+                .iter()
+                .any(|(call_ix, phase, _)| *call_ix == 0 && *phase == "request_layout")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|(call_ix, phase, _)| *call_ix == 1 && *phase == "request_layout")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|(call_ix, phase, _)| *call_ix >= 2 && *phase == "paint")
+        );
+        for (call_ix, phase, font) in records.iter() {
+            assert_eq!(
+                font, &expected_font,
+                "lost font style on call {call_ix} in {phase}"
+            );
+        }
     }
 }

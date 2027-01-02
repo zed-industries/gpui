@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
-    size,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled,
+    TextStyleRefinement, Window, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -226,6 +226,7 @@ struct ItemLayout {
 pub struct ListPrepaintState {
     hitbox: Hitbox,
     layout: ListLayout,
+    text_style: Option<TextStyleRefinement>,
 }
 
 #[derive(Clone)]
@@ -1624,27 +1625,34 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        let text_style = style.text_style().cloned();
         let mut autoscroll = true;
-        let layout = loop {
-            match state.prepaint_items(
-                bounds,
-                padding,
-                autoscroll,
-                &mut self.render_item,
-                window,
-                cx,
-            ) {
-                Ok(layout) => break layout,
-                Err(autoscroll_request) => {
-                    state.scroll_to(autoscroll_request);
-                    autoscroll = false;
+        let layout = window.with_text_style(text_style.clone(), |window| {
+            loop {
+                match state.prepaint_items(
+                    bounds,
+                    padding,
+                    autoscroll,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                ) {
+                    Ok(layout) => break layout,
+                    Err(autoscroll_request) => {
+                        state.scroll_to(autoscroll_request);
+                        autoscroll = false;
+                    }
                 }
             }
-        };
+        });
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
-        ListPrepaintState { hitbox, layout }
+        ListPrepaintState {
+            hitbox,
+            layout,
+            text_style,
+        }
     }
 
     fn paint(
@@ -1682,10 +1690,12 @@ impl Element for List {
             }
         });
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
-                item.element.paint(window, cx);
-            }
+        window.with_text_style(prepaint.text_style.clone(), |window| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for item in &mut prepaint.layout.item_layouts {
+                    item.element.paint(window, cx);
+                }
+            });
         });
     }
 }
@@ -4508,6 +4518,132 @@ mod test {
             })
             .w_full()
             .h_full()
+        }
+    }
+
+    #[gpui::test]
+    fn list_propagates_text_style_to_all_phases(cx: &mut TestAppContext) {
+        use crate::{
+            App, ElementId, Font, FontFallbacks, GlobalElementId, InspectorElementId, LayoutId,
+            ListAlignment, Style, font,
+        };
+
+        struct Probe {
+            records: Rc<RefCell<Vec<(&'static str, Font)>>>,
+        }
+
+        impl Element for Probe {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                _: &mut App,
+            ) -> (LayoutId, ()) {
+                self.records
+                    .borrow_mut()
+                    .push(("request_layout", window.text_style().font()));
+                let id = window.request_measured_layout(Style::default(), |_, _, _, _| {
+                    size(px(120.), px(24.))
+                });
+                (id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                self.records
+                    .borrow_mut()
+                    .push(("prepaint", window.text_style().font()));
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                window: &mut Window,
+                _: &mut App,
+            ) {
+                self.records
+                    .borrow_mut()
+                    .push(("paint", window.text_style().font()));
+            }
+        }
+
+        struct ProbeView {
+            state: ListState,
+            sizing: ListSizingBehavior,
+            records: Rc<RefCell<Vec<(&'static str, Font)>>>,
+            expected_font: Font,
+        }
+
+        impl Render for ProbeView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let records = self.records.clone();
+                list(self.state.clone(), move |_, _, _| {
+                    Probe {
+                        records: records.clone(),
+                    }
+                    .into_any_element()
+                })
+                .with_sizing_behavior(self.sizing)
+                .w(px(200.))
+                .h(px(100.))
+                .font(self.expected_font.clone())
+            }
+        }
+
+        let mut expected_font = font("Custom List Font").bold().italic();
+        expected_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Fallback Font".into()]));
+        for sizing in [ListSizingBehavior::Auto, ListSizingBehavior::Infer] {
+            let records = Rc::new(RefCell::new(Vec::new()));
+            let state = ListState::new(1, ListAlignment::Top, px(0.));
+            let _ = cx.add_window_view({
+                let records = records.clone();
+                let expected_font = expected_font.clone();
+                move |_, _| ProbeView {
+                    state,
+                    sizing,
+                    records,
+                    expected_font,
+                }
+            });
+
+            let records = records.borrow();
+            for phase in ["request_layout", "prepaint", "paint"] {
+                assert!(
+                    records
+                        .iter()
+                        .any(|(recorded_phase, _)| *recorded_phase == phase),
+                    "missing phase {phase} for sizing {sizing:?}"
+                );
+            }
+            for (phase, font) in records.iter() {
+                assert_eq!(
+                    font, &expected_font,
+                    "lost font style in {phase} for {sizing:?}"
+                );
+            }
         }
     }
 }
