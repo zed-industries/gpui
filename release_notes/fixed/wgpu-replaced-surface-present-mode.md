@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: A window that returns from the background on a surface that supports only `Fifo` present mode no longer exits, as on some Android GL drivers. The renderer checks the preferred present mode against the new surface and uses `Fifo` when the surface does not support it.
