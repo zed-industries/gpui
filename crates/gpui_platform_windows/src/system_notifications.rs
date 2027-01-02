@@ -217,9 +217,9 @@ impl Toasts {
             },
         ))?;
 
-        if let Some(previous) = self.active_toasts.remove(&notification.tag) {
-            notifier.Hide(&previous)?;
-        }
+        // Hiding fails if the previous toast has expired or the user closed it, which must
+        // not keep this one from showing.
+        self.dismiss(&notification.tag);
         notifier.Show(&toast)?;
         self.active_toasts.insert(notification.tag, toast);
         Ok(())
@@ -305,5 +305,38 @@ fn register_app_user_model_id(app_identifier: &str, app_name: &str) {
         .and_then(|key| key.set_string("DisplayName", app_name));
     if let Err(error) = result {
         log::warn!("failed to register AppUserModelID; notifications may not display: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notification_replaces_one_that_is_gone() -> anyhow::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        let notification = SystemNotification {
+            tag: "build".into(),
+            title: "Build finished".into(),
+            body: "No errors".into(),
+            actions: Vec::new(),
+        };
+        // Windows refuses to hide a toast that was never shown, like one that has expired.
+        let gone = ToastNotification::CreateToastNotification(&toast_document(&notification)?)?;
+        // Windows doesn't display toasts of an app that isn't registered.
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(h!("dev.gpui.unregistered-test"))?;
+        assert!(notifier.Hide(&gone).is_err());
+
+        let (response_sender, _responses) = mpsc::unbounded();
+        let mut toasts = Toasts {
+            notifier: Some(notifier),
+            active_toasts: FxHashMap::from_iter([(notification.tag.clone(), gone.clone())]),
+            response_sender,
+        };
+        toasts.show(false, None, notification)?;
+        assert_ne!(toasts.active_toasts["build"], gone);
+        toasts.dismiss("build");
+        Ok(())
     }
 }
