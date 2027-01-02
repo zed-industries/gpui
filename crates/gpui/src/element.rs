@@ -465,9 +465,15 @@ impl<E: Element> Drawable<E> {
                             let node_id = global_id.accesskit_node_id();
                             let mut node = accesskit::Node::new(role);
                             let scale = window.scale_factor();
-                            node.set_bounds(a11y_device_rect(bounds, scale));
+                            // The bounds are cut by the content mask in force here, which is the
+                            // node's ancestors' mask: the element pushes its own mask only in its
+                            // prepaint, below. That is also the mask its hitbox is cut by. Assistive
+                            // technology hit tests the bounds alone, so content scrolled under a
+                            // header would otherwise cover the header.
+                            let visible = a11y_visible_bounds(bounds, window.content_mask().bounds);
+                            node.set_bounds(a11y_device_rect(visible, scale));
                             self.element.write_a11y_info(&mut node);
-                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
+                            pushed_a11y_node = window.a11y.push_node(node_id, node, visible);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window
@@ -949,6 +955,24 @@ fn prepare_inspector_id(
     window.build_inspector_element_id(path)
 }
 
+/// The part of `bounds` that `mask` leaves visible, for an accessibility node. Each edge is moved
+/// into the mask. A node with no visible part keeps its place along the edge of the mask it lies
+/// beyond, with no area (a row scrolled above a list is a line on the list's top edge), so it
+/// answers no hit test and still says which way it lies.
+fn a11y_visible_bounds(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> Bounds<Pixels> {
+    let into = |value: Pixels, low: Pixels, high: Pixels| value.max(low).min(high);
+    Bounds::from_corners(
+        crate::point(
+            into(bounds.left(), mask.left(), mask.right()),
+            into(bounds.top(), mask.top(), mask.bottom()),
+        ),
+        crate::point(
+            into(bounds.right(), mask.left(), mask.right()),
+            into(bounds.bottom(), mask.top(), mask.bottom()),
+        ),
+    )
+}
+
 /// Converts logical bounds to device-pixel accessibility edges, rounding each edge.
 /// Some accessibility bridges truncate node bounds to whole pixels, so an edge a hair
 /// under a device pixel would otherwise land one pixel short.
@@ -1174,6 +1198,201 @@ mod a11y_rect_tests {
                 (rect.x0, rect.y0, rect.x1, rect.y1),
                 (786., 0., 1572., 786.)
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod a11y_visible_bounds_tests {
+    use super::*;
+    use crate::{
+        Context, InteractiveElement as _, IntoElement, Render, ScrollHandle,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, deferred, div, point, px,
+        size,
+    };
+    use accesskit::{Node, NodeId, Role, TreeUpdate};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn bounds(left: f32, top: f32, right: f32, bottom: f32) -> Bounds<Pixels> {
+        Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+    }
+
+    #[test]
+    fn a_node_inside_the_mask_keeps_its_bounds() {
+        let mask = bounds(0., 100., 400., 800.);
+        let node = bounds(16., 120., 384., 180.);
+        assert_eq!(a11y_visible_bounds(node, mask), node);
+    }
+
+    #[test]
+    fn a_node_under_an_edge_of_the_mask_is_cut_there() {
+        let mask = bounds(0., 152., 414., 896.);
+        // A row scrolled half under a header: what is above the mask is gone.
+        assert_eq!(
+            a11y_visible_bounds(bounds(17., 123., 397., 182.), mask),
+            bounds(17., 152., 397., 182.)
+        );
+        // And one that crosses the bottom and the right edge.
+        assert_eq!(
+            a11y_visible_bounds(bounds(300., 880., 500., 940.), mask),
+            bounds(300., 880., 414., 896.)
+        );
+    }
+
+    #[test]
+    fn a_node_outside_the_mask_is_a_line_on_the_edge_it_lies_beyond() {
+        let mask = bounds(0., 152., 414., 896.);
+        let above = a11y_visible_bounds(bounds(17., 40., 397., 100.), mask);
+        assert_eq!(above, bounds(17., 152., 397., 152.));
+        let below = a11y_visible_bounds(bounds(17., 3000., 397., 3060.), mask);
+        assert_eq!(below, bounds(17., 896., 397., 896.));
+        let beside = a11y_visible_bounds(bounds(-200., 200., -80., 260.), mask);
+        assert_eq!(beside, bounds(0., 200., 0., 260.));
+        for clipped in [above, below, beside] {
+            assert!(clipped.is_empty());
+            let rect = a11y_device_rect(clipped, 2.);
+            assert_eq!(rect.area(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_node_larger_than_the_mask_is_the_mask() {
+        let mask = bounds(0., 152., 414., 896.);
+        assert_eq!(
+            a11y_visible_bounds(bounds(-10., 0., 500., 5000.), mask),
+            mask
+        );
+    }
+
+    /// A header over a scrolled column of four rows, each 60 px tall, in a 100 px viewport that
+    /// starts at y 40; and a deferred overlay declared inside the column, 70 px down its content.
+    /// Every one of them records the clicks it gets.
+    struct ClippedRows {
+        scroll: ScrollHandle,
+        clicks: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ClippedRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            let button = move |name: &'static str| {
+                let clicks = clicks.clone();
+                div()
+                    .id(name)
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .on_click(move |_, _, _| clicks.borrow_mut().push(name))
+            };
+            let row = |name: &'static str| button(name).h(px(60.)).w_full().flex_none();
+            div()
+                .w(px(200.))
+                .h(px(140.))
+                .flex()
+                .flex_col()
+                .child(button("header").h(px(40.)).w_full().flex_none())
+                .child(
+                    div()
+                        .id("column")
+                        .h(px(100.))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(row("first"))
+                        .child(row("second"))
+                        .child(row("third"))
+                        .child(row("fourth"))
+                        .child(deferred(
+                            // It takes the clicks on it, as an overlay does: it lies over
+                            // the header.
+                            button("overlay")
+                                .occlude()
+                                .absolute()
+                                .top(px(70.))
+                                .left(px(0.))
+                                .w(px(50.))
+                                .h(px(30.)),
+                        )),
+                )
+        }
+    }
+
+    fn node_of<'a>(update: &'a TreeUpdate, label: &str) -> (NodeId, &'a Node) {
+        update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .map(|(id, node)| (*id, node))
+            .unwrap_or_else(|| panic!("no node is labelled {label}"))
+    }
+
+    fn rect_of(update: &TreeUpdate, label: &str) -> (f64, f64, f64, f64) {
+        let rect = node_of(update, label).1.bounds().unwrap();
+        (rect.x0, rect.y0, rect.x1, rect.y1)
+    }
+
+    #[crate::test]
+    fn nodes_of_a_scrolled_column_report_their_visible_part(cx: &mut TestAppContext) {
+        let scroll = ScrollHandle::new();
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view({
+            let (scroll, clicks) = (scroll.clone(), clicks.clone());
+            |_, _| ClippedRows { scroll, clicks }
+        });
+        cx.simulate_resize(size(px(200.), px(140.)));
+        cx.simulate_accessibility_activation();
+        // 100 px down: the first row is above the column, the second is 40 px under the header.
+        scroll.set_offset(point(px(0.), px(-100.)));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor() as f64;
+            let update = window.last_a11y_tree_update().unwrap();
+            let scaled = |(x0, y0, x1, y1): (f64, f64, f64, f64)| {
+                (x0 * scale, y0 * scale, x1 * scale, y1 * scale)
+            };
+
+            assert_eq!(rect_of(update, "header"), scaled((0., 0., 200., 40.)));
+            // Above the column: a line on its top edge, which no point is inside.
+            assert_eq!(rect_of(update, "first"), scaled((0., 40., 200., 40.)));
+            // Mostly under the header: only what shows below it.
+            assert_eq!(rect_of(update, "second"), scaled((0., 40., 200., 60.)));
+            assert_eq!(rect_of(update, "third"), scaled((0., 60., 200., 120.)));
+            // Cut by the bottom of the column.
+            assert_eq!(rect_of(update, "fourth"), scaled((0., 120., 200., 140.)));
+            // A deferred element is drawn over the column, not inside it: it is whole above the
+            // column's top edge (y 40), where the column would leave nothing of it.
+            assert_eq!(rect_of(update, "overlay"), scaled((0., 10., 50., 40.)));
+
+            // No row covers the header any more, wherever the header is asked.
+            let header = rect_of(update, "header");
+            for label in ["first", "second", "third", "fourth"] {
+                let (x0, y0, x1, y1) = rect_of(update, label);
+                let overlaps = x0 < header.2 && header.0 < x1 && y0 < header.3 && header.1 < y1;
+                assert!(!overlaps, "{label} still covers the header");
+            }
+
+            // The built-in click goes to the middle of what shows. The middle of the second
+            // row's layout bounds (y 30) is on the header; a row that shows nothing is not
+            // clicked, as the click would go to whatever is drawn on the edge it lies on.
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let tree = update.tree_id;
+                let targets = ["second", "first", "overlay"].map(|label| node_of(update, label).0);
+                for target in targets {
+                    window.handle_a11y_action(
+                        accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: tree,
+                            target_node: target,
+                            data: None,
+                        },
+                        cx,
+                    );
+                }
+                assert_eq!(*clicks.borrow(), ["second", "overlay"]);
+            }
         });
     }
 }

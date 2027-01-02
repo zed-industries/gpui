@@ -1,0 +1,1 @@
+gpui: Clip accessibility node bounds to the visible area, so content scrolled under a header no longer covers it for assistive technology hit tests. A node scrolled out of view reports an empty rectangle, and the built-in click action does not click it.
