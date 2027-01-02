@@ -4,11 +4,12 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{ffi::OsString, fs::File, os::fd::AsFd};
 #[cfg(feature = "wayland")]
-use std::{io::Read as _, os::fd::AsRawFd, time::Instant};
+use std::{io::Read as _, os::fd::AsRawFd};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
@@ -34,6 +35,10 @@ use gpui::{
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
+
+/// How long foreground tasks can hold up input and frames in one pass of the
+/// event loop: half a frame at 120 Hz.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -195,11 +200,8 @@ impl LinuxCommon {
                     let common = common.clone();
                     let session = session.clone();
                     loop_handle.insert_idle(move |_| {
-                        let pending = session.pending_turns();
-                        for _ in 0..pending {
-                            if !session.turn() {
-                                break;
-                            }
+                        let start = Instant::now();
+                        while start.elapsed() < FOREGROUND_SLICE_BUDGET && session.turn() {
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
