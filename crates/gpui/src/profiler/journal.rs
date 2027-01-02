@@ -623,20 +623,22 @@ impl ForegroundJournalWriter {
     /// suspended since the previous check. Measurements that end call this
     /// before deciding whether to keep themselves, so a suspend during them
     /// is detected even if its notification hasn't been handled yet.
-    //
+    fn detect_suspend(&mut self) {
+        if self.suspended_since_last_check() {
+            self.interrupt_measurements(self.clock.now());
+        }
+    }
+
     // Power notifications arrive on the foreground thread, so work that was
     // running when the system suspended finishes before its notification is
     // handled (and on Windows the notification may never arrive).
-    fn detect_suspend(&mut self, at: Instant) {
+    fn suspended_since_last_check(&mut self) -> bool {
         let Some(suspended_time) = (self.read_suspended_time)() else {
-            return;
+            return false;
         };
         let previous = self.suspended_time.replace(suspended_time);
-        if previous
+        previous
             .is_some_and(|previous| suspended_time.saturating_sub(previous) >= MIN_DETECTED_SUSPEND)
-        {
-            self.interrupt_measurements(at);
-        }
     }
 
     /// Seals the open interval and invalidates all measurements in progress
@@ -1038,7 +1040,7 @@ pub(crate) fn record_power_transition(state: PowerState) {
 pub(crate) fn power_interrupted_since(start: Instant) -> bool {
     let mut interrupted = false;
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
+        journal.detect_suspend();
         interrupted = journal.power_interrupted_since(start);
     });
     interrupted
@@ -1053,7 +1055,7 @@ pub(crate) fn record_window_visibility(id: WindowId, visibility: WindowVisibilit
 pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
     let mut valid = true;
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
+        journal.detect_suspend();
         valid = !journal.power_interrupted_since(start)
             && journal.windows.get(&id).is_none_or(|window| {
                 window.visibility.is_visible()
@@ -1086,7 +1088,7 @@ pub(crate) fn begin_foreground_turn() {
     // Observing before the turn's work takes its start time means a suspend
     // detected here never invalidates the work that follows it.
     with_journal(|journal| {
-        journal.detect_suspend(journal.clock.now());
+        journal.detect_suspend();
         journal.begin_turn();
     });
 }
@@ -1097,7 +1099,9 @@ pub(crate) fn end_foreground_turn() {
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
     with_journal(|journal| {
-        journal.detect_suspend(timing.end.0);
+        if journal.suspended_since_last_check() {
+            journal.interrupt_measurements(timing.end.0);
+        }
         if journal.power_interrupted_since(timing.start) {
             journal.end_turn(timing.end.0);
             return;

@@ -151,6 +151,12 @@ impl TaskTiming {
         self.end.0 - self.start
     }
 
+    /// Whether both are polls of one task. Tasks spawned from the same place at
+    /// the same instant count as one.
+    fn is_same_task(&self, other: &Self) -> bool {
+        self.spawned == other.spawned && self.location == other.location
+    }
+
     #[inline(always)]
     fn since_spawn(&self) -> Duration {
         self.end.0 - self.spawned.instant()
@@ -534,11 +540,17 @@ impl TaskStatistics {
         let runtime = task.since_spawn();
         if runtime >= self.runtime_to_beat {
             std::hint::cold_path(); // most tasks are not the worst, optimize for that
+            // Every poll of a task that is already listed beats its previous one.
             let to_replace = self
                 .longest_runtimes
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
-                .expect("guarded by the comparison with nth_longest_yield_time");
+                .position(|listed| listed.is_same_task(&task))
+                .or_else(|| {
+                    self.longest_runtimes
+                        .iter()
+                        .position_min_by_key(|task| task.since_spawn())
+                })
+                .expect("never empty");
             self.longest_runtimes[to_replace] = task;
 
             self.runtime_to_beat = self
@@ -726,18 +738,24 @@ impl Drop for ThreadTimings {
 /// Called by [`ForegroundSession`](crate::ForegroundSession) for each foreground
 /// turn and by the platform dispatchers for the tasks they run themselves. The
 /// clock of both is the system clock.
+#[cfg(feature = "profiler")]
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
     update_running_task_at(spawned, location, Instant::now());
 }
 
+#[doc(hidden)]
+#[cfg(not(feature = "profiler"))]
+#[inline(always)]
+pub fn update_running_task(_: SpawnTime, _: &'static std::panic::Location<'_>) {}
+
 /// [`update_running_task`] with the poll's start time read from the clock of
 /// the dispatcher polling it.
+#[cfg(feature = "profiler")]
 pub(crate) fn update_running_task_at(
     spawned: SpawnTime,
     location: &'static std::panic::Location<'_>,
     start: Instant,
 ) {
-    #[cfg(feature = "profiler")]
     journal::begin_foreground_turn();
     THREAD_TIMINGS.with(|timings| {
         timings.lock().update_running_task(spawned, location, start);
@@ -764,23 +782,23 @@ pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop
 #[doc(hidden)]
 /// Records that the poll begun with [`update_running_task`] yielded. Its
 /// callers are the same, and so is their clock.
+#[cfg(feature = "profiler")]
 pub fn save_task_timing() {
     save_task_timing_at(Instant::now());
 }
 
+#[doc(hidden)]
+#[cfg(not(feature = "profiler"))]
+#[inline(always)]
+pub fn save_task_timing() {}
+
 /// [`save_task_timing`] with the yield time read from the same clock as the
 /// poll's start.
+#[cfg(feature = "profiler")]
 pub(crate) fn save_task_timing_at(yielded_at: Instant) {
     let yielded_at = YieldTime(yielded_at);
-    #[cfg(feature = "profiler")]
-    {
-        let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
-        journal::record_task_poll(timing);
-    }
-    #[cfg(not(feature = "profiler"))]
-    THREAD_TIMINGS.with(|timings| {
-        timings.lock().save_task_timing(yielded_at);
-    });
+    let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
+    journal::record_task_poll(timing);
 }
 
 #[doc(hidden)]
@@ -1839,6 +1857,37 @@ mod tests {
                 .count(),
             10
         );
+    }
+
+    #[test]
+    fn a_task_takes_one_slot_of_the_five_longest_runtimes() {
+        let now = Instant::now();
+        let at = |millis| now + Duration::from_millis(millis);
+        let location = std::panic::Location::caller();
+        let mut timings = ThreadTimings::new(None, std::thread::current().id());
+        let mut poll = |spawned, polled| {
+            timings.update_running_task(SpawnTime::new(at(spawned)), location, at(polled));
+            timings.save_task_timing(YieldTime(at(polled)));
+            let mut runtimes = timings
+                .stats
+                .longest_runtimes
+                .map(|task| task.since_spawn().as_millis());
+            runtimes.sort();
+            runtimes
+        };
+
+        for spawned in [60, 70, 80, 90] {
+            poll(spawned, 100);
+        }
+        for polled in 100..110 {
+            poll(0, polled);
+        }
+        assert_eq!(poll(0, 110), [10, 20, 30, 40, 110]);
+
+        // The shortest task in the report running on raises what it takes to get in.
+        assert_eq!(poll(90, 125), [20, 30, 35, 40, 110]);
+        assert_eq!(poll(125, 140), [20, 30, 35, 40, 110]);
+        assert_eq!(poll(115, 140), [25, 30, 35, 40, 110]);
     }
 
     #[test]
