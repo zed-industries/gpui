@@ -1322,9 +1322,29 @@ fn keystroke_inserts_text(modifiers: &Modifiers, is_mac: bool) -> bool {
     }
 }
 
+// The stable web-sys MouseEvent getters return i32, but PointerEvent coordinates
+// can contain fractional CSS pixels.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "PointerEvent")]
+    type FractionalPointerEvent;
+
+    #[wasm_bindgen(method, getter, structural, js_name = offsetX)]
+    fn offset_x(this: &FractionalPointerEvent) -> f64;
+
+    #[wasm_bindgen(method, getter, structural, js_name = offsetY)]
+    fn offset_y(this: &FractionalPointerEvent) -> f64;
+
+    #[wasm_bindgen(method, getter, structural, js_name = clientX)]
+    fn client_x(this: &FractionalPointerEvent) -> f64;
+
+    #[wasm_bindgen(method, getter, structural, js_name = clientY)]
+    fn client_y(this: &FractionalPointerEvent) -> f64;
+}
+
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {
-    let mouse_event: &web_sys::MouseEvent = event.as_ref();
-    mouse_position_in_element(mouse_event)
+    let event = event.unchecked_ref::<FractionalPointerEvent>();
+    point(px(event.offset_x() as f32), px(event.offset_y() as f32))
 }
 
 /// How far ahead of the raw pointer position predictions may reach.
@@ -1375,12 +1395,12 @@ fn predicted_pointer_position(
     }
     let (_, predicted) = best?;
     let lead = predicted.time_stamp() - event.time_stamp();
-    let scale = (MAX_PREDICTION_LEAD_MS / lead).min(1.) as f32;
-    let event: &web_sys::MouseEvent = event.as_ref();
-    let predicted: &web_sys::MouseEvent = predicted.as_ref();
+    let scale = (MAX_PREDICTION_LEAD_MS / lead).min(1.);
+    let event = event.unchecked_ref::<FractionalPointerEvent>();
+    let predicted = predicted.unchecked_ref::<FractionalPointerEvent>();
     Some(point(
-        position.x + px((predicted.client_x() - event.client_x()) as f32 * scale),
-        position.y + px((predicted.client_y() - event.client_y()) as f32 * scale),
+        position.x + px(((predicted.client_x() - event.client_x()) * scale) as f32),
+        position.y + px(((predicted.client_y() - event.client_y()) * scale) as f32),
     ))
 }
 
