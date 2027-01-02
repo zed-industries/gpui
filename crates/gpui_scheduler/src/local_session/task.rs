@@ -165,21 +165,17 @@ const _: () = {
     type ThreeWordReady = std::future::Ready<[usize; 2]>;
     type RemoteFactory = Factory<fn(&Rc<SessionState>) -> WordReady>;
 
-    let meta = mem::size_of::<RunnableMeta>();
+    // The other fields, which the compiler orders so that padding is only at the end.
     #[cfg(target_pointer_width = "64")]
-    {
-        assert!(mem::size_of::<TaskHeader>() == 80 + meta);
-        assert!(mem::size_of::<TaskCell<NeverStart, WordReady, usize>>() == 104 + meta);
-        assert!(mem::size_of::<TaskCell<RemoteFactory, WordReady, usize>>() == 104 + meta);
-        assert!(mem::size_of::<TaskCell<NeverStart, ThreeWordReady, usize>>() == 104 + meta);
-    }
+    let (fields, stage) = (74, 24);
     #[cfg(target_pointer_width = "32")]
-    {
-        assert!(mem::size_of::<TaskHeader>() == 56 + meta);
-        assert!(mem::size_of::<TaskCell<NeverStart, WordReady, usize>>() == 72 + meta);
-        assert!(mem::size_of::<TaskCell<RemoteFactory, WordReady, usize>>() == 72 + meta);
-        assert!(mem::size_of::<TaskCell<NeverStart, ThreeWordReady, usize>>() == 72 + meta);
-    }
+    let (fields, stage) = (50, 16);
+
+    let header = (fields + mem::size_of::<RunnableMeta>()).next_multiple_of(8);
+    assert!(mem::size_of::<TaskHeader>() == header);
+    assert!(mem::size_of::<TaskCell<NeverStart, WordReady, usize>>() == header + stage);
+    assert!(mem::size_of::<TaskCell<RemoteFactory, WordReady, usize>>() == header + stage);
+    assert!(mem::size_of::<TaskCell<NeverStart, ThreeWordReady, usize>>() == header + stage);
 };
 
 impl TaskHeader {
