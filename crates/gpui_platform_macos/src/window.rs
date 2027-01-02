@@ -12,7 +12,7 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorId, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
@@ -43,7 +43,7 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSBackingStoreType, NSBeep, NSButton, NSColor, NSCursor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
     NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardWriting,
     NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -391,7 +391,10 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
 /// This function is not thread safe. Callers must ensure this is called on the AppKit main
 /// thread because it reads the active AppKit window and updates GPUI window state associated
 /// with Objective-C objects.
-pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
+pub(crate) unsafe fn set_active_window_cursor_style(
+    style: CursorStyle,
+    image_cursor: Option<Retained<NSCursor>>,
+) {
     // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
     // window has our WINDOW_STATE_IVAR before reading it.
     unsafe {
@@ -414,10 +417,29 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
         let mut window_state = window_state.lock();
         if window_state.cursor_style != style {
             window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
+            window_state.image_cursor = image_cursor;
+            window_state.invalidate_cursor_rects();
+        }
+    }
+}
+
+pub(crate) fn remove_image_cursor(id: CursorId, main_thread: MainThreadMarker) {
+    for window in NSApplication::sharedApplication(main_thread).windows() {
+        // SAFETY: This runs on the main thread, and `is_gpui_window` ensures the window
+        // has our WINDOW_STATE_IVAR before it is read.
+        unsafe {
+            if !is_gpui_window(Retained::as_ptr(&window).cast_mut().cast()) {
+                continue;
+            }
+            let Some(window_state) = window_state_if_set(&window) else {
+                continue;
+            };
+            let mut window_state = window_state.lock();
+            if window_state.cursor_style == CursorStyle::Custom(id)
+                && window_state.image_cursor.take().is_some()
+            {
+                window_state.invalidate_cursor_rects();
+            }
         }
     }
 }
@@ -679,6 +701,7 @@ struct MacWindowState {
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
+    image_cursor: Option<Retained<NSCursor>>,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
@@ -735,6 +758,28 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    /// The cursor to show over GPUI content, or `None` while a native view sets it.
+    fn cursor(&self) -> Option<Retained<NSCursor>> {
+        if native_views::native_view_sets_cursor(self) {
+            return None;
+        }
+        self.image_cursor.clone().or_else(|| {
+            // SAFETY: Window state is only used on the main thread, and `native_cursor`
+            // returns null or a live cursor.
+            unsafe { Retained::retain(native_cursor(self.cursor_style).cast()) }
+        })
+    }
+
+    fn invalidate_cursor_rects(&self) {
+        // SAFETY: The window owns the view, and both are only used on the main thread.
+        unsafe {
+            let _: () = msg_send![
+                self.native_window,
+                invalidateCursorRectsForView: self.native_view.as_ptr()
+            ];
+        }
+    }
+
     fn move_traffic_light(&mut self) {
         if !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
@@ -1209,6 +1254,7 @@ impl MacWindow {
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     cursor_style: CursorStyle::Arrow,
+                    image_cursor: None,
                     cursor_visible,
                     frame_source,
                     renderer,
@@ -2955,7 +3001,7 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
     // SAFETY: Each selector is an `NSCursor` class method returning a cursor.
     unsafe {
         match style {
-            CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
+            CursorStyle::Arrow | CursorStyle::Custom(_) => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
@@ -3004,18 +3050,12 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = {
-            let lock = window_state.lock();
-            if native_views::native_view_sets_cursor(&lock) {
-                return;
-            }
-            lock.cursor_style
+        let Some(cursor) = window_state.lock().cursor() else {
+            return;
         };
 
-        let cursor = native_cursor(cursor_style);
-
         let bounds: NSRect = msg_send![this, bounds];
-        let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
+        let _: () = msg_send![this, addCursorRect: bounds, cursor: &*cursor];
     }
 }
 
@@ -3026,15 +3066,9 @@ extern "C" fn cursor_update(this: &AnyObject, _: Sel, event: *mut AnyObject) {
     // WINDOW_STATE_IVAR is initialized when the view is created.
     unsafe {
         let window_state = get_window_state(this);
-        let cursor_style = {
-            let lock = window_state.lock();
-            (!native_views::native_view_sets_cursor(&lock)).then_some(lock.cursor_style)
-        };
-        if let Some(style) = cursor_style {
-            let current: *mut AnyObject = msg_send![class!(NSCursor), currentCursor];
-            if current == native_cursor(style) {
-                return;
-            }
+        let cursor = window_state.lock().cursor();
+        if cursor.is_some_and(|cursor| ptr::eq(&*cursor, &*NSCursor::currentCursor())) {
+            return;
         }
         let _: () = msg_send![super(this, class!(NSView)), cursorUpdate: event];
     }

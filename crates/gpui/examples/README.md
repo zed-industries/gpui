@@ -112,6 +112,7 @@ clipboard.
 - `a11y` attaches accessibility information to elements so assistive
   technology can read and operate the UI.
 - `anchor` demonstrates anchored positioning.
+- `custom_cursor` uses an SVG as the mouse cursor and resizes it while scrolling.
 - `data_table` combines virtualized list rendering with table-style rows and a
   custom scrollbar.
 - `drag_drop` shows draggable elements and drop targets.

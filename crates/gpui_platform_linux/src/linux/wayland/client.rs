@@ -107,13 +107,14 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels,
-    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
-    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TextInputConfiguration,
-    TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
+    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorId, CursorImage, CursorStyle,
+    DevicePixels, ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor,
+    GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout,
+    PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size,
+    TextInputConfiguration, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px,
+    size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -990,12 +991,35 @@ impl WaylandClientState {
     }
 
     fn restore_cursor_after_hide(&mut self) {
-        if self.cursor_hidden_window.take().is_none() {
-            return;
+        if self.cursor_hidden_window.take().is_some() {
+            self.show_cursor();
         }
+    }
+
+    fn show_custom_cursor(&mut self, style: CursorStyle) -> bool {
+        let CursorStyle::Custom(id) = style else {
+            return false;
+        };
+        let (Some(wl_pointer), Some(window)) = (&self.wl_pointer, &self.mouse_focused_window)
+        else {
+            return false;
+        };
+        let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+        self.cursor.set_custom(
+            wl_pointer,
+            serial.as_raw(),
+            id,
+            window.primary_output_scale(),
+        )
+    }
+
+    fn show_cursor(&mut self) {
         let Some(style) = self.cursor_style else {
             return;
         };
+        if self.show_custom_cursor(style) {
+            return;
+        }
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
         if let Some(cursor_shape_device) = &self.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
@@ -1546,27 +1570,25 @@ impl WaylandConnection {
         state.cursor_style = Some(style);
 
         // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
-        if state.cursor_hidden_window.is_some() {
-            return;
+        if state.cursor_hidden_window.is_none() && state.mouse_focused_window.is_some() {
+            state.show_cursor();
         }
+    }
 
-        let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
-        } else if let Some(focused_window) = &state.mouse_focused_window {
-            // cursor-shape-v1 isn't supported, set the cursor using a surface.
-            let wl_pointer = state
-                .wl_pointer
-                .clone()
-                .expect("window is focused by pointer");
-            let scale = focused_window.primary_output_scale();
-            state.cursor.set_icon(
-                &wl_pointer,
-                serial.as_raw(),
-                cursor_style_to_icon_names(style),
-                scale,
-            );
+    pub(crate) fn register_cursor(&self, id: CursorId, image: CursorImage) {
+        self.0.borrow_mut().cursor.custom.insert(id, image);
+    }
+
+    pub(crate) fn remove_cursor(&self, id: CursorId) {
+        let mut state = self.0.borrow_mut();
+        let removed = state.cursor.custom.remove(id);
+        if state.cursor_style == Some(CursorStyle::Custom(id))
+            && state.mouse_focused_window.is_some()
+            && state.cursor_hidden_window.is_none()
+        {
+            state.show_cursor();
         }
+        drop(removed);
     }
 
     pub(crate) fn hide_cursor_until_mouse_moves(&self) {
@@ -2623,7 +2645,7 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        wl_pointer: &wl_pointer::WlPointer,
+        _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -2649,20 +2671,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
-                    state.restore_cursor_after_hide();
-                    if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
-                        } else {
-                            let scale = window.primary_output_scale();
-                            state.cursor.set_icon(
-                                wl_pointer,
-                                serial,
-                                cursor_style_to_icon_names(style),
-                                scale,
-                            );
-                        }
-                    }
+                    state.cursor_hidden_window = None;
+                    state.show_cursor();
                     let modifiers = state.modifiers;
                     drop(state);
                     window.set_hovered(true);

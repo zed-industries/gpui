@@ -1,11 +1,15 @@
-use crate::linux::Globals;
-use crate::linux::{DEFAULT_CURSOR_ICON_NAME, log_cursor_icon_warning};
+use crate::linux::{
+    DEFAULT_CURSOR_ICON_NAME, log_cursor_icon_warning, wayland::shm::create_image_buffer,
+};
+use crate::linux::{Globals, WaylandClientStatePtr};
 use anyhow::{Context as _, anyhow};
+use gpui::{CursorBitmap, CursorId, CustomCursors, DevicePixels, Point, Size};
 use gpui_util::ResultExt;
 
-use wayland_client::Connection;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::protocol::{wl_pointer::WlPointer, wl_shm::WlShm};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_pointer::WlPointer, wl_shm::WlShm, wl_surface::WlSurface,
+};
+use wayland_client::{Connection, QueueHandle};
 use wayland_cursor::{CursorImageBuffer, CursorTheme};
 
 pub(crate) struct Cursor {
@@ -15,6 +19,34 @@ pub(crate) struct Cursor {
     surface: WlSurface,
     shm: WlShm,
     connection: Connection,
+    qh: QueueHandle<WaylandClientStatePtr>,
+    pub(super) custom: CustomCursors<ImageBuffer>,
+}
+
+pub(super) struct ImageBuffer {
+    buffer: WlBuffer,
+    size: Size<DevicePixels>,
+    hotspot: Point<DevicePixels>,
+}
+
+impl Drop for ImageBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
+impl ImageBuffer {
+    fn new(
+        shm: &WlShm,
+        qh: &QueueHandle<WaylandClientStatePtr>,
+        bitmap: &CursorBitmap,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            buffer: create_image_buffer(shm, qh, &bitmap.image)?,
+            size: bitmap.image.size(),
+            hotspot: bitmap.hotspot,
+        })
+    }
 }
 
 pub(crate) struct LoadedTheme {
@@ -39,6 +71,8 @@ impl Cursor {
             surface: globals.compositor.create_surface(&globals.qh, ()),
             shm: globals.shm.clone(),
             connection: connection.clone(),
+            qh: globals.qh.clone(),
+            custom: CustomCursors::default(),
         };
         this.set_theme_internal(None);
         this
@@ -89,6 +123,32 @@ impl Cursor {
     pub(super) fn set_size(&mut self, size: u32) {
         self.size = size;
         self.set_scaled_size(size);
+    }
+
+    pub(super) fn set_custom(
+        &mut self,
+        wl_pointer: &WlPointer,
+        serial_id: u32,
+        id: CursorId,
+        scale: i32,
+    ) -> bool {
+        let Some(image) = self.custom.get_or_create(id, scale as f32, |image| {
+            ImageBuffer::new(&self.shm, &self.qh, &image.rasterize(scale as f32)?)
+        }) else {
+            return false;
+        };
+        self.surface.set_buffer_scale(scale);
+        wl_pointer.set_cursor(
+            serial_id,
+            Some(&self.surface),
+            image.hotspot.x.0 / scale,
+            image.hotspot.y.0 / scale,
+        );
+        self.surface.attach(Some(&image.buffer), 0, 0);
+        self.surface
+            .damage(0, 0, image.size.width.0, image.size.height.0);
+        self.surface.commit();
+        true
     }
 
     pub(super) fn set_icon(
