@@ -88,12 +88,13 @@ impl ForegroundSession<Coalesced> {
     /// Starts a slice, in which the event loop runs turns for about `budget`
     /// before it handles other events.
     pub fn slice(&self, budget: Duration) -> ForegroundSlice<'_> {
-        let now = crate::profiler::read_clock_before_poll();
+        let now = crate::profiler::begin_slice();
         ForegroundSlice {
             session: self,
             ends_at: now.checked_add(budget),
             now,
             out_of_time: false,
+            ended: None,
         }
     }
 
@@ -168,6 +169,8 @@ pub struct ForegroundSlice<'a> {
     /// When the slice last read the clock.
     now: Instant,
     out_of_time: bool,
+    /// How the slice ended, once it has.
+    ended: Option<SliceTurn>,
 }
 
 /// What [`ForegroundSlice::turn`] did.
@@ -199,19 +202,28 @@ impl ForegroundSlice<'_> {
     ///
     /// `around` is called again if work arrives just as the session runs out.
     pub fn turn_with(&mut self, mut around: impl FnMut(QueuedTurn<'_>)) -> SliceTurn {
+        if let Some(ended) = self.ended {
+            return ended;
+        }
         if self.out_of_time {
             log::debug!("foreground task slice budget reached");
-            return SliceTurn::Yielded;
+            return self.end(SliceTurn::Yielded);
         }
         if self.try_turn(&mut around) {
             return SliceTurn::Ran;
         }
         match self.session.rearm_wake() {
-            WakeStatus::Rearmed => SliceTurn::Empty,
+            WakeStatus::Rearmed => self.end(SliceTurn::Empty),
             WakeStatus::MoreWork if self.try_turn(&mut around) => SliceTurn::Ran,
-            WakeStatus::MoreWork => SliceTurn::Empty,
-            WakeStatus::Yielded => SliceTurn::Yielded,
+            WakeStatus::MoreWork => self.end(SliceTurn::Empty),
+            WakeStatus::Yielded => self.end(SliceTurn::Yielded),
         }
+    }
+
+    fn end(&mut self, how: SliceTurn) -> SliceTurn {
+        self.ended = Some(how);
+        crate::profiler::end_slice(self.now);
+        how
     }
 
     /// Keeps the time since the last turn out of the next task's poll. It still
@@ -241,6 +253,14 @@ impl ForegroundSlice<'_> {
         });
         around(turn);
         started.get()
+    }
+}
+
+impl Drop for ForegroundSlice<'_> {
+    fn drop(&mut self) {
+        if self.ended.is_none() {
+            crate::profiler::end_slice(self.now);
+        }
     }
 }
 
@@ -1124,5 +1144,68 @@ mod tests {
             }));
         }
         assert_eq!(recorded, [true, false, true]);
+    }
+
+    #[test]
+    #[cfg(feature = "profiler")]
+    fn a_slice_seals_an_interval_only_when_it_ends() {
+        use crate::profiler::journal::{
+            ForegroundJournalEntry, IntervalBoundary, advance_test_suspended_time,
+            install_test_foreground_journal, test_executor,
+        };
+        let (journal, _guard) = install_test_foreground_journal(32, 4, test_executor().0);
+        let mut collector = journal.collector();
+        let mut new_boundaries = || {
+            let entries = collector.collect_unseen().entries;
+            entries
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    ForegroundJournalEntry::Boundary(boundary) => Some(boundary),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (session, _) = coalesced_session();
+        let executor = session.executor();
+        // Long enough for the journal to record the poll by itself.
+        let long_poll = || async { std::thread::sleep(Duration::from_millis(1)) };
+
+        executor.spawn(long_poll()).detach();
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert!(new_boundaries().is_empty());
+        assert_eq!(slice.turn(), SliceTurn::Empty);
+        assert!(matches!(
+            new_boundaries()[..],
+            [IntervalBoundary::Idle { .. }]
+        ));
+        drop(slice);
+        assert!(new_boundaries().is_empty());
+
+        // A slice that is dropped early ends too.
+        executor.spawn(long_poll()).detach();
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        drop(slice);
+        assert!(matches!(
+            new_boundaries()[..],
+            [IntervalBoundary::Idle { .. }]
+        ));
+        session.rearm_or_wake();
+
+        // A suspend during a short poll is found once, when the slice ends.
+        executor
+            .spawn(async { advance_test_suspended_time(Duration::from_secs(2)) })
+            .detach();
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert!(new_boundaries().is_empty());
+        assert_eq!(slice.turn(), SliceTurn::Empty);
+        assert!(matches!(
+            new_boundaries()[..],
+            [IntervalBoundary::PowerTransition { .. }]
+        ));
+        assert_eq!(session.slice(Duration::MAX).turn(), SliceTurn::Empty);
+        assert!(new_boundaries().is_empty());
     }
 }

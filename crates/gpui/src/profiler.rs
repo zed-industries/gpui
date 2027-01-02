@@ -762,8 +762,25 @@ pub(crate) fn update_running_task_at(
     });
 }
 
-/// Reads the clock for a poll that starts after something other than a poll, or
-/// the wait for one.
+/// Begins a [`ForegroundSlice`](crate::ForegroundSlice) and returns the time at
+/// which its first poll can start.
+pub(crate) fn begin_slice() -> Instant {
+    #[cfg(feature = "profiler")]
+    journal::begin_foreground_turn();
+    Instant::now()
+}
+
+/// Ends the slice begun with [`begin_slice`], whose last poll ended at `ended_at`.
+#[cfg(feature = "profiler")]
+pub(crate) fn end_slice(ended_at: Instant) {
+    journal::end_slice(ended_at);
+}
+
+#[cfg(not(feature = "profiler"))]
+#[inline(always)]
+pub(crate) fn end_slice(_: Instant) {}
+
+/// Reads the clock for a poll that starts after other work in the same slice.
 pub(crate) fn read_clock_before_poll() -> Instant {
     // Checked first, so that a suspend found here doesn't count against the poll.
     #[cfg(feature = "profiler")]
@@ -772,14 +789,14 @@ pub(crate) fn read_clock_before_poll() -> Instant {
 }
 
 /// Like [`update_running_task`], for a poll that starts as the one before it
-/// ended, or at the time from [`read_clock_before_poll`].
+/// ended, or at the time from [`begin_slice`] or [`read_clock_before_poll`].
 #[cfg(feature = "profiler")]
 pub(crate) fn start_slice_poll(
     spawned: SpawnTime,
     location: &'static std::panic::Location<'_>,
     start: Instant,
 ) {
-    let start = if journal::begin_slice_turn(start) {
+    let start = if journal::slice_poll_can_start_at(start) {
         start
     } else {
         Instant::now()
@@ -796,7 +813,9 @@ pub(crate) fn start_slice_poll(_: SpawnTime, _: &'static std::panic::Location<'_
 /// Records that the poll begun with [`start_slice_poll`] yielded.
 #[cfg(feature = "profiler")]
 pub(crate) fn save_slice_poll(yielded_at: Instant) {
-    save_task_timing_at(yielded_at);
+    let timing =
+        THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(YieldTime(yielded_at)));
+    journal::record_slice_poll(timing);
 }
 
 #[cfg(not(feature = "profiler"))]

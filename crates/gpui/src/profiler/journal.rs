@@ -629,6 +629,13 @@ impl ForegroundJournalWriter {
         }
     }
 
+    /// [`Self::detect_suspend`] for work that ended at `ended_at`.
+    fn detect_suspend_during(&mut self, ended_at: Instant) {
+        if self.suspended_since_last_check() {
+            self.interrupt_measurements(ended_at);
+        }
+    }
+
     // Power notifications arrive on the foreground thread, so work that was
     // running when the system suspended finishes before its notification is
     // handled (and on Windows the notification may never arrive).
@@ -668,6 +675,17 @@ impl ForegroundJournalWriter {
             window.visibility = visibility;
             window.visibility_changed_at = Some(at);
             window.dirty_at = None;
+        }
+    }
+
+    fn record_poll(&mut self, timing: TaskTiming) {
+        if self.power_interrupted_since(timing.start) {
+            return;
+        }
+        if timing.poll_duration() >= TASK_POLL_FLOOR {
+            self.record_event(ForegroundEvent::TaskPoll(timing));
+        } else {
+            self.fold_small_poll(timing);
         }
     }
 
@@ -1097,18 +1115,36 @@ pub(crate) fn check_for_suspend() {
     with_journal(|journal| journal.detect_suspend());
 }
 
-/// Begins a turn whose poll starts at `start`, without checking for a suspend.
-/// The caller must have checked at `start`, as the end of a poll does.
-///
-/// Returns whether `start` counts as being after the last suspend. It doesn't
-/// if the poll that ended at `start` spanned one.
-pub(crate) fn begin_slice_turn(start: Instant) -> bool {
-    let mut interrupted = false;
+/// Ends a slice of task polls, which counts as one foreground turn.
+pub(crate) fn end_slice(ended_at: Instant) {
     with_journal(|journal| {
-        journal.begin_turn();
-        interrupted = journal.power_interrupted_since(start);
+        journal.detect_suspend_during(ended_at);
+        journal.end_turn(ended_at);
     });
+}
+
+/// Whether `start` counts as being after the last suspend. It doesn't if the
+/// poll that ended at `start` spanned one.
+pub(crate) fn slice_poll_can_start_at(start: Instant) -> bool {
+    let mut interrupted = false;
+    with_journal(|journal| interrupted = journal.power_interrupted_since(start));
     !interrupted
+}
+
+/// Records a poll that is part of a slice.
+///
+/// Only a poll long enough to be recorded by itself checks for a suspend. A
+/// suspend during a shorter one is found at the end of the slice, or by the next
+/// long poll, which is then dropped although it didn't span the suspend. The
+/// short poll itself is counted. Its duration is right, as it would be a long
+/// poll if the clock had counted the suspend.
+pub(crate) fn record_slice_poll(timing: TaskTiming) {
+    with_journal(|journal| {
+        if timing.poll_duration() >= TASK_POLL_FLOOR {
+            journal.detect_suspend_during(timing.end.0);
+        }
+        journal.record_poll(timing);
+    });
 }
 
 pub(crate) fn end_foreground_turn() {
@@ -1117,18 +1153,8 @@ pub(crate) fn end_foreground_turn() {
 
 pub(crate) fn record_task_poll(timing: TaskTiming) {
     with_journal(|journal| {
-        if journal.suspended_since_last_check() {
-            journal.interrupt_measurements(timing.end.0);
-        }
-        if journal.power_interrupted_since(timing.start) {
-            journal.end_turn(timing.end.0);
-            return;
-        }
-        if timing.poll_duration() >= TASK_POLL_FLOOR {
-            journal.record_event(ForegroundEvent::TaskPoll(timing));
-        } else {
-            journal.fold_small_poll(timing);
-        }
+        journal.detect_suspend_during(timing.end.0);
+        journal.record_poll(timing);
         journal.end_turn(timing.end.0);
     });
 }
