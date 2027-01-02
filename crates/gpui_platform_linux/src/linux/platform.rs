@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     env,
     path::{Path, PathBuf},
@@ -939,9 +940,14 @@ impl Platform for LinuxPlatform {
                         ashpd::desktop::file_chooser::SaveFileRequest::default()
                             .identifier(identifier.await)
                             .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
+                            .title("Save File");
+                    request_builder = match request_builder.current_folder(directory) {
+                        Ok(request_builder) => request_builder,
+                        Err(err) => {
+                            let _ = done_tx.send(Err(err.into()));
+                            return;
+                        }
+                    };
 
                     if let Some(suggested_name) = suggested_name {
                         request_builder = request_builder.current_name(suggested_name.as_str());
@@ -989,7 +995,7 @@ impl Platform for LinuxPlatform {
             .background_executor()
             .spawn(async move {
                 let mut command = new_std_command("xdg-open");
-                command.arg(path);
+                command.arg(launcher_path(&path).as_os_str());
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
@@ -1242,6 +1248,16 @@ fn portal_starting_directory(
     })
 }
 
+/// Keeps launchers from reading a path like `-notes.txt` as an option. `xdg-open` doesn't support
+/// `--`.
+fn launcher_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into()
+    } else {
+        path.into()
+    }
+}
+
 /// Opens `target` with the first of the desktop's launchers that succeeds. Returns whether one
 /// did.
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1327,7 +1343,7 @@ pub(super) fn reveal_path_internal(
                     path.parent().unwrap_or(Path::new(""))
                 };
                 run_open_commands(
-                    directory.as_os_str(),
+                    launcher_path(directory).as_os_str(),
                     activation_token.as_deref(),
                     &environment,
                 )
@@ -1872,6 +1888,19 @@ mod tests {
             Some(PathBuf::from("bad\0path")),
         ] {
             assert_eq!(portal_starting_directory(directory, &executor).await, None);
+        }
+    }
+
+    #[test]
+    fn launchers_do_not_read_paths_as_options() {
+        for (path, expected) in [
+            ("-notes.txt", "./-notes.txt"),
+            ("--help", "./--help"),
+            ("-dir/notes.txt", "./-dir/notes.txt"),
+            ("notes.txt", "notes.txt"),
+            ("/tmp/-notes.txt", "/tmp/-notes.txt"),
+        ] {
+            assert_eq!(launcher_path(Path::new(path)), Path::new(expected));
         }
     }
 
@@ -2453,6 +2482,22 @@ mod display_mode_tests {
         assert!(
             format!("{error:#}").contains(expected),
             "expected an error containing {expected:?}, got: {error:#}"
+        );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn save_dialog_reports_a_directory_with_a_nul_byte() {
+        run_scenario(
+            "save_dialog_reports_a_directory_with_a_nul_byte",
+            WindowingModes::all(),
+            |cx| {
+                Box::pin(async move {
+                    let path =
+                        cx.update(|cx| cx.prompt_for_new_path(Path::new("bad\0directory"), None));
+                    assert!(path.await.expect("the dialog responds").is_err());
+                })
+            },
         );
     }
 }
