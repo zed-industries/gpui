@@ -2684,12 +2684,7 @@ fn get_scale_factor(
 
     // TODO: Use scale factor from XSettings here
 
-    if let Some(dpi) = resource_database
-        .get_value::<f32>("Xft.dpi", "Xft.dpi")
-        .ok()
-        .flatten()
-    {
-        let scale = dpi / 96.0; // base dpi
+    if let Some(scale) = xft_scale_factor(resource_database) {
         log::info!("Using scale factor from Xft.dpi: {}", scale);
         return scale;
     }
@@ -2868,6 +2863,19 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
         );
         1.0
     }
+}
+
+fn xft_scale_factor(resource_database: &Database) -> Option<f32> {
+    let dpi = resource_database
+        .get_value::<f32>("Xft.dpi", "Xft.dpi")
+        .ok()
+        .flatten()?;
+    let scale = dpi / 96.0; // base dpi
+    if !valid_scale_factor(scale) {
+        log::warn!("Ignoring invalid Xft.dpi: {dpi}");
+        return None;
+    }
+    Some(scale)
 }
 
 #[inline]
@@ -3355,5 +3363,18 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xft_dpi_must_give_a_usable_scale_factor() {
+        let scale = |dpi: &str| {
+            let resources = format!("Xft.dpi:\t{dpi}\n");
+            xft_scale_factor(&Database::new_from_data(resources.as_bytes()))
+        };
+        assert_eq!(scale("96"), Some(1.0));
+        assert_eq!(scale("144"), Some(1.5));
+        for dpi in ["0", "-96", "nan", "inf", "large"] {
+            assert_eq!(scale(dpi), None, "{dpi}");
+        }
     }
 }
