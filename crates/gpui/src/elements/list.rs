@@ -555,8 +555,17 @@ impl ListState {
             return;
         }
 
-        let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        let mut current_offset = state.logical_scroll_top();
+        if current_offset.item_ix >= state.items.summary().count {
+            if distance > px(0.) {
+                return;
+            }
+            // Anchored to the end, the viewport top is a viewport above the end.
+            let padding = state.last_padding.unwrap_or_default();
+            let viewport_height = state.last_layout_bounds.unwrap_or_default().size.height;
+            current_offset.offset_in_item = padding.top + padding.bottom - viewport_height;
+        }
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -1799,6 +1808,55 @@ mod test {
         state.scroll_to(list_offset(16, 0.));
         draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_scroll_by_from_the_end_starts_at_the_viewport_top(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        for (padding, scroll_top, row_top) in [(0., (5, 10.), -10.), (10., (5, 30.), -20.)] {
+            let state = ListState::new(10, crate::ListAlignment::Bottom, px(500.));
+            let painted = Rc::new(RefCell::new(Vec::new()));
+            let draw = |cx: &mut VisualTestContext| {
+                painted.borrow_mut().clear();
+                let sink = painted.clone();
+                TestView {
+                    state: state.clone(),
+                    padding: [padding; 2],
+                    render_item: Rc::new(move |ix| painted_item(ix, 50., &sink)),
+                }
+                .draw(200., cx);
+            };
+
+            draw(cx);
+            assert_eq!(state.logical_scroll_top(), list_offset(10, 0.));
+            state.scroll_by(px(-40.));
+            draw(cx);
+
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(scroll_top.0, scroll_top.1)
+            );
+            assert_eq!(painted.borrow()[0], (5, px(row_top), px(row_top + 50.)));
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_by_down_from_the_end_stays_at_the_end(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(500.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |cx: &mut VisualTestContext| {
+            let painted = painted.clone();
+            painted.borrow_mut().clear();
+            draw_list(&state, 200., move |ix| painted_item(ix, 50., &painted), cx);
+        };
+
+        draw(cx);
+        state.scroll_by(px(40.));
+        draw(cx);
+
+        assert_eq!(state.logical_scroll_top(), list_offset(10, 0.));
+        assert_eq!(painted.borrow().last(), Some(&(9, px(150.), px(200.))));
     }
 
     #[gpui::test]

@@ -1,0 +1,1 @@
+gpui: `ListState::scroll_by` scrolls a list anchored at its end, such as a bottom-aligned list at the bottom, from the top of the viewport. An upward scroll shorter than the viewport no longer snaps back to the end.
