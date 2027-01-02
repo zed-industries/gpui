@@ -150,6 +150,20 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "atlas dimensions must be positive"
+        );
+        // `UpdateSubresource` reads this many bytes, past the end of a shorter slice. Check before
+        // allocating, so that a rejected upload leaves no tile behind.
+        let byte_count = (size.width.0 as usize)
+            .saturating_mul(size.height.0 as usize)
+            .saturating_mul(bytes_per_pixel(kind) as usize);
+        anyhow::ensure!(
+            bytes.len() >= byte_count,
+            "atlas upload byte length is {}, expected at least {byte_count}",
+            bytes.len()
+        );
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -238,24 +252,21 @@ impl DirectXAtlasTextures {
         } else {
             DEFAULT_ATLAS_SIZE
         };
+        let bytes_per_pixel = bytes_per_pixel(kind);
         let pixel_format;
         let bind_flag;
-        let bytes_per_pixel;
         match kind {
             AtlasTextureKind::Monochrome => {
                 pixel_format = DXGI_FORMAT_R8_UNORM;
                 bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 1;
             }
             AtlasTextureKind::Polychrome => {
                 pixel_format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 4;
             }
             AtlasTextureKind::Subpixel => {
                 pixel_format = DXGI_FORMAT_R8G8B8A8_UNORM;
                 bind_flag = D3D11_BIND_SHADER_RESOURCE;
-                bytes_per_pixel = 4;
             }
         }
         let texture_desc = D3D11_TEXTURE2D_DESC {
@@ -288,7 +299,6 @@ impl DirectXAtlasTextures {
             AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
             AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
         };
-        let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
             self.device
@@ -296,6 +306,8 @@ impl DirectXAtlasTextures {
                 .ok()?;
             [view]
         };
+        // Taken only once nothing can fail anymore, so that the slot isn't lost.
+        let index = texture_list.free_list.pop();
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
@@ -357,24 +369,7 @@ impl DirectXAtlasTexture {
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) {
-        // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
-        // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
-        // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-        // out instead. This is a first-insert path rather than a per-frame one, so the check is
-        // effectively free.
-        let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
-        if bytes.len() < expected {
-            log::error!(
-                "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
-                 requires {} bytes; skipping upload to avoid a driver over-read",
-                bytes.len(),
-                bounds.size.width.0,
-                bounds.size.height.0,
-                expected,
-            );
-            return;
-        }
+        // SAFETY: `insert` checked that `bytes` covers `bounds`, which lies inside this texture.
         unsafe {
             device_context.UpdateSubresource(
                 &self.texture,
@@ -400,6 +395,13 @@ impl DirectXAtlasTexture {
 
     fn is_unreferenced(&mut self) -> bool {
         self.live_atlas_keys == 0
+    }
+}
+
+fn bytes_per_pixel(kind: AtlasTextureKind) -> u32 {
+    match kind {
+        AtlasTextureKind::Monochrome => 1,
+        AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
     }
 }
 
