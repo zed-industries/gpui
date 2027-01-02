@@ -149,6 +149,8 @@ pub(crate) struct A11y {
     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
+    /// Whether local accessibility tree inspection is enabled for this window.
+    pub(crate) inspecting: bool,
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
@@ -163,7 +165,7 @@ pub(crate) struct A11y {
     last_focus_without_node: Option<FocusId>,
     /// Retains the last tree update (and, in debug builds, per-node provenance)
     /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
-    debug: debug::A11yDebug,
+    pub(crate) debug: debug::A11yDebug,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
@@ -196,6 +198,7 @@ impl A11y {
             force_disabled,
             active_flag,
             active_this_frame: false,
+            inspecting: false,
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
@@ -235,7 +238,11 @@ impl A11y {
     /// See the docs for [`Self::active_flag`] and [`Self::active_this_frame`]
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
-        self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+        self.active_this_frame = self.inspecting || self.platform_active();
+    }
+
+    pub(crate) fn platform_active(&self) -> bool {
+        self.is_enabled() && self.active_flag.load(Ordering::SeqCst)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -1183,5 +1190,51 @@ mod tests {
         a11y.rollback(outer);
         a11y.end_transaction();
         assert_eq!(a11y.focus_ids[&id], original);
+    }
+
+    #[test]
+    fn local_inspection_builds_without_platform_activation() {
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(false)), false, None);
+        assert!(!a11y.is_active());
+        assert!(!a11y.platform_active());
+        assert!(a11y.debug.a11y_frame().is_none());
+
+        a11y.inspecting = true;
+        a11y.sync_active_flag();
+        assert!(a11y.is_active());
+        assert!(!a11y.platform_active());
+
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        node.set_label("Run");
+        a11y.begin_frame(accesskit::Rect::ZERO);
+        assert!(a11y.push_node(NodeId(1), node, Bounds::default()));
+        a11y.nodes.pop();
+        let _update = a11y.end_frame(super::debug::FrameDebugInfo {
+            tab_stop_count: 1,
+            viewport_size: crate::size(crate::px(320.), crate::px(240.)),
+            scale_factor: 1.0,
+        });
+        let (frame, _focus, number) = a11y.debug.a11y_frame().expect("captured frame");
+        assert_eq!(number, 1);
+        assert!(frame.nodes.iter().any(|(id, _)| *id == NodeId(1)));
+
+        a11y.inspecting = false;
+        a11y.sync_active_flag();
+        assert!(!a11y.is_active());
+        assert!(!a11y.platform_active());
+    }
+
+    #[test]
+    fn local_inspection_works_when_platform_a11y_is_force_disabled() {
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let mut a11y = A11y::new(active_flag, true, None);
+        a11y.sync_active_flag();
+        assert!(!a11y.is_active());
+        assert!(!a11y.platform_active());
+
+        a11y.inspecting = true;
+        a11y.sync_active_flag();
+        assert!(a11y.is_active());
+        assert!(!a11y.platform_active());
     }
 }
