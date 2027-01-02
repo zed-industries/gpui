@@ -1,0 +1,1 @@
+gpui_renderer_d3d11: Opaque windows on Windows present without alpha, so the compositor can show them on a hardware overlay plane instead of blending them into the desktop on every frame, which made scrolling drop frames.

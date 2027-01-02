@@ -53,8 +53,9 @@ use windows::{
             },
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -113,6 +114,8 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+    /// The alpha mode of the window's swap chain, which suits the background of the last frame drawn.
+    alpha_mode: DXGI_ALPHA_MODE,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -188,6 +191,8 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    /// The swap chain the window shows.
+    content: Option<IDXGISwapChain1>,
 }
 
 impl DirectXRendererDevices {
@@ -282,8 +287,10 @@ impl D3D11Renderer {
                 .context("Creating DirectX devices")?;
         let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
-        let resources =
-            DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
+        // A window starts opaque; its first frame replaces the swap chain if its background is not.
+        let alpha_mode = DXGI_ALPHA_MODE_IGNORE;
+        let resources = DirectXResources::new(&devices, 1, 1, target, alpha_mode)
+            .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -302,6 +309,7 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            alpha_mode,
             skip_draws: false,
         })
     }
@@ -453,8 +461,9 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(&devices, self.width, self.height, target)
-            .context("Creating DirectX resources")?;
+        let resources =
+            DirectXResources::new(&devices, self.width, self.height, target, self.alpha_mode)
+                .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
@@ -491,8 +500,67 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.match_alpha_mode(background_appearance)?;
         self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        self.present()?;
+        self.show_swap_chain()
+    }
+
+    /// Replaces a composition swap chain whose alpha mode doesn't suit `background_appearance`.
+    /// The window goes on showing the old swap chain until `show_swap_chain`.
+    ///
+    /// An opaque window's swap chain ignores alpha,
+    /// so that the compositor can show it on a hardware overlay plane ("independent flip")
+    /// instead of blending it into the desktop on every frame.
+    /// That blend takes GPU time on every frame, and the window's next frame can wait behind it.
+    fn match_alpha_mode(
+        &mut self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        let alpha_mode = alpha_mode_for(background_appearance);
+        if !self.target.uses_direct_composition() || self.alpha_mode == alpha_mode {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let swap_chain = create_swap_chain_for_composition(
+            &devices.dxgi_factory,
+            &devices.device,
+            self.width,
+            self.height,
+            alpha_mode,
+        )
+        .context("Replacing the swap chain")?;
+        let (render_target, render_target_view) = create_render_target_and_its_view(
+            Some(&swap_chain),
+            &devices.device,
+            self.width,
+            self.height,
+        )?;
+        resources.render_target = Some(render_target);
+        resources.render_target_view = render_target_view;
+        resources.swap_chain = Some(swap_chain);
+        self.alpha_mode = alpha_mode;
+        Ok(())
+    }
+
+    /// Shows a replaced swap chain once it holds a frame.
+    /// A frame that fails after the replacement leaves it for the next frame to show.
+    fn show_swap_chain(&mut self) -> Result<()> {
+        let (Some(composition), Some(resources)) =
+            (self.direct_composition.as_mut(), self.resources.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(swap_chain) = resources.swap_chain.as_ref() else {
+            return Ok(());
+        };
+        if composition.content.as_ref() != Some(swap_chain) {
+            composition
+                .set_swap_chain(swap_chain)
+                .context("Showing the replaced swap chain")?;
+        }
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -1037,6 +1105,7 @@ impl DirectXResources {
         width: u32,
         height: u32,
         target: RenderTargetKind,
+        alpha_mode: DXGI_ALPHA_MODE,
     ) -> Result<Self> {
         let swap_chain = match target {
             RenderTargetKind::Window {
@@ -1057,6 +1126,7 @@ impl DirectXResources {
                 &devices.device,
                 width,
                 height,
+                alpha_mode,
             )?),
             #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => None,
@@ -1183,15 +1253,17 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            content: None,
         })
     }
 
-    fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+    fn set_swap_chain(&mut self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
             self.comp_device.Commit()?;
         }
+        self.content = Some(swap_chain.clone());
         Ok(())
     }
 }
@@ -1498,12 +1570,23 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
+    let mut composition =
         DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
     Ok(Some(composition))
+}
+
+/// How the compositor should treat the alpha channel of a window with `background_appearance`.
+fn alpha_mode_for(background_appearance: WindowBackgroundAppearance) -> DXGI_ALPHA_MODE {
+    match background_appearance {
+        WindowBackgroundAppearance::Opaque => DXGI_ALPHA_MODE_IGNORE,
+        WindowBackgroundAppearance::Transparent
+        | WindowBackgroundAppearance::Blurred
+        | WindowBackgroundAppearance::MicaBackdrop
+        | WindowBackgroundAppearance::MicaAltBackdrop => DXGI_ALPHA_MODE_PREMULTIPLIED,
+    }
 }
 
 /// The color a window's frame starts from before the scene is drawn.
@@ -1524,6 +1607,7 @@ fn create_swap_chain_for_composition(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    alpha_mode: DXGI_ALPHA_MODE,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1539,7 +1623,7 @@ fn create_swap_chain_for_composition(
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        AlphaMode: alpha_mode,
         Flags: 0,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
@@ -1984,5 +2068,172 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::headless_font_rendering_params;
+    use windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    /// A top-level window that is never shown.
+    struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        fn new() -> Result<Self> {
+            // SAFETY: the window is never shown, and `drop` destroys it on this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("swap chain test"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: the window was created on this thread.
+            unsafe { DestroyWindow(self.0) }.log_err();
+        }
+    }
+
+    fn renderer(window: &HiddenWindow, devices: &DirectXDevices) -> Result<D3D11Renderer> {
+        let mut renderer = D3D11Renderer::new(
+            window.0,
+            devices,
+            false,
+            headless_font_rendering_params(),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        renderer.try_resize(device_size(64, 64))?;
+        Ok(renderer)
+    }
+
+    fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        }
+    }
+
+    /// The swap chain the renderer draws into, which must be the one the window shows.
+    fn shown_swap_chain(renderer: &D3D11Renderer) -> IDXGISwapChain1 {
+        let swap_chain = renderer
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.swap_chain.clone())
+            .expect("window renderers have a swap chain");
+        let shown = renderer
+            .direct_composition
+            .as_ref()
+            .and_then(|composition| composition.content.clone());
+        assert_eq!(
+            shown.as_ref(),
+            Some(&swap_chain),
+            "the window shows another swap chain"
+        );
+        swap_chain
+    }
+
+    fn desc(swap_chain: &IDXGISwapChain1) -> DXGI_SWAP_CHAIN_DESC1 {
+        // SAFETY: the call only reads the swap chain's description.
+        unsafe { swap_chain.GetDesc1() }.expect("reading the swap chain's description")
+    }
+
+    #[test]
+    fn only_opaque_windows_present_without_alpha() -> Result<()> {
+        use WindowBackgroundAppearance::*;
+
+        let window = HiddenWindow::new()?;
+        let devices = DirectXDevices::new()?;
+        let mut renderer = renderer(&window, &devices)?;
+        let scene = Scene::default();
+        let mut previous = shown_swap_chain(&renderer);
+        assert_eq!(desc(&previous).AlphaMode, DXGI_ALPHA_MODE_IGNORE);
+        for (background, alpha_mode, replaced) in [
+            (Opaque, DXGI_ALPHA_MODE_IGNORE, false),
+            (Transparent, DXGI_ALPHA_MODE_PREMULTIPLIED, true),
+            (Blurred, DXGI_ALPHA_MODE_PREMULTIPLIED, false),
+            (MicaBackdrop, DXGI_ALPHA_MODE_PREMULTIPLIED, false),
+            (MicaAltBackdrop, DXGI_ALPHA_MODE_PREMULTIPLIED, false),
+            (Opaque, DXGI_ALPHA_MODE_IGNORE, true),
+        ] {
+            renderer.draw(&scene, background)?;
+            let swap_chain = shown_swap_chain(&renderer);
+            assert_eq!(desc(&swap_chain).AlphaMode, alpha_mode, "{background:?}");
+            assert_eq!(swap_chain != previous, replaced, "{background:?}");
+            previous = swap_chain;
+        }
+
+        // A replacement has the window's size, and resizes like the first swap chain.
+        renderer.try_resize(device_size(32, 48))?;
+        renderer.draw(&scene, Transparent)?;
+        let replaced = desc(&shown_swap_chain(&renderer));
+        assert_eq!((replaced.Width, replaced.Height), (32, 48));
+        renderer.try_resize(device_size(40, 24))?;
+        renderer.draw(&scene, Transparent)?;
+        let resized = desc(&shown_swap_chain(&renderer));
+        assert_eq!(
+            (resized.Width, resized.Height, resized.AlphaMode),
+            (40, 24, DXGI_ALPHA_MODE_PREMULTIPLIED)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_next_frame_shows_a_replacement_that_a_failed_frame_left() -> Result<()> {
+        let window = HiddenWindow::new()?;
+        let devices = DirectXDevices::new()?;
+        let mut renderer = renderer(&window, &devices)?;
+        let scene = Scene::default();
+        renderer.draw(&scene, WindowBackgroundAppearance::Opaque)?;
+        let shown = shown_swap_chain(&renderer);
+
+        // A frame that fails after replacing the swap chain gets no further than this.
+        renderer.match_alpha_mode(WindowBackgroundAppearance::Transparent)?;
+        let content = renderer
+            .direct_composition
+            .as_ref()
+            .and_then(|composition| composition.content.clone());
+        assert_eq!(content, Some(shown));
+
+        renderer.draw(&scene, WindowBackgroundAppearance::Transparent)?;
+        assert_eq!(
+            desc(&shown_swap_chain(&renderer)).AlphaMode,
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_recovery_keeps_the_alpha_mode() -> Result<()> {
+        let window = HiddenWindow::new()?;
+        let devices = DirectXDevices::new()?;
+        let mut renderer = renderer(&window, &devices)?;
+        renderer.draw(&Scene::default(), WindowBackgroundAppearance::Transparent)?;
+
+        renderer.handle_device_lost(&devices)?;
+        assert_eq!(
+            desc(&shown_swap_chain(&renderer)).AlphaMode,
+            DXGI_ALPHA_MODE_PREMULTIPLIED
+        );
+        Ok(())
     }
 }
