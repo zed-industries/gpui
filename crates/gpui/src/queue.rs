@@ -20,6 +20,11 @@ struct PriorityQueues<T> {
     high_priority: VecDeque<T>,
     medium_priority: VecDeque<T>,
     low_priority: VecDeque<T>,
+    /// How many receivers are inside `Condvar::wait`. This includes receivers that
+    /// were notified but haven't locked the queue again yet.
+    waiting_receivers: usize,
+    /// Whether a receiver was notified and none has returned from waiting since.
+    wake_pending: bool,
 }
 
 impl<T> PriorityQueues<T> {
@@ -27,6 +32,20 @@ impl<T> PriorityQueues<T> {
         self.high_priority.is_empty()
             && self.medium_priority.is_empty()
             && self.low_priority.is_empty()
+    }
+
+    /// Returns whether the caller must notify a receiver after unlocking the queue,
+    /// and if so, records that wake as pending.
+    ///
+    /// Notifying is a system call, so a burst of sends only wakes one receiver. That
+    /// receiver calls this again after taking an item, to wake the next one if there
+    /// is more to do. So whenever the queue is unlocked with items in it, either no
+    /// receiver is waiting or a wake is pending.
+    #[must_use]
+    fn claim_wake(&mut self) -> bool {
+        let wake = !self.is_empty() && self.waiting_receivers > 0 && !self.wake_pending;
+        self.wake_pending |= wake;
+        wake
     }
 }
 
@@ -51,7 +70,7 @@ impl<T> PriorityQueueState<T> {
 
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         Self::push(&mut queues, priority, item);
-        self.condvar.notify_one();
+        self.unlock_and_wake(queues);
         Ok(())
     }
 
@@ -73,8 +92,18 @@ impl<T> PriorityQueueState<T> {
             }
         };
         Self::push(&mut queues, priority, item);
-        self.condvar.notify_one();
+        self.unlock_and_wake(queues);
         Ok(())
+    }
+
+    /// Unlocks the queue, then wakes a receiver if one is needed for the items left in it.
+    fn unlock_and_wake(&self, mut queues: MutexGuard<'_, PriorityQueues<T>>) {
+        let wake = queues.claim_wake();
+        // The woken receiver needs the lock, so release it first.
+        drop(queues);
+        if wake {
+            self.condvar.notify_one();
+        }
     }
 
     fn push(queues: &mut PriorityQueues<T>, priority: Priority, item: T) {
@@ -98,10 +127,15 @@ impl<T> PriorityQueueState<T> {
             if self.sender_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
                 return Err(crate::queue::RecvError);
             }
+            queues.waiting_receivers += 1;
             queues = self
                 .condvar
                 .wait(queues)
                 .unwrap_or_else(PoisonError::into_inner);
+            queues.waiting_receivers -= 1;
+            // This may be a spurious wake while another receiver's is still pending.
+            // Clearing the flag then costs at most an extra notification.
+            queues.wake_pending = false;
         }
 
         Ok(queues)
@@ -242,6 +276,8 @@ impl<T> PriorityQueueReceiver<T> {
                 high_priority: VecDeque::new(),
                 medium_priority: VecDeque::new(),
                 low_priority: VecDeque::new(),
+                waiting_receivers: 0,
+                wake_pending: false,
             }),
             condvar: Condvar::new(),
             receiver_count: AtomicUsize::new(1),
@@ -285,7 +321,9 @@ impl<T> PriorityQueueReceiver<T> {
     /// If the sender was dropped
     pub fn pop(&mut self) -> Result<T, RecvError> {
         let mut queues = self.state.recv()?;
-        Ok(Self::pop_from(&mut self.rand, &mut queues).unwrap())
+        let item = Self::pop_from(&mut self.rand, &mut queues).unwrap();
+        self.state.unlock_and_wake(queues);
+        Ok(item)
     }
 
     /// Returns an iterator over the elements of the queue
@@ -402,6 +440,86 @@ mod tests {
         assert_eq!(received, [7, 8]);
         for worker in workers {
             worker.join().expect("worker should exit cleanly");
+        }
+    }
+
+    #[test]
+    fn a_burst_of_sends_notifies_one_waiting_receiver() {
+        let (sender, receiver) = PriorityQueueReceiver::<u32>::new();
+        let state = sender.state.clone();
+        let push = |queues: &mut PriorityQueues<u32>| {
+            PriorityQueueState::push(queues, Priority::Medium, 1);
+            queues.claim_wake()
+        };
+
+        assert!(
+            !push(&mut state.queues.lock().unwrap()),
+            "no receiver is waiting"
+        );
+
+        let workers = (0..2)
+            .map(|_| {
+                let receiver = receiver.clone();
+                std::thread::spawn(move || receiver.iter().count())
+            })
+            .collect::<Vec<_>>();
+        drop(receiver);
+
+        // Hold the lock once both receivers wait, so that neither can run in between.
+        let mut queues = loop {
+            let queues = state.queues.lock().unwrap();
+            if queues.waiting_receivers == 2 && queues.is_empty() {
+                break queues;
+            }
+            drop(queues);
+            std::thread::yield_now();
+        };
+        assert!(push(&mut queues), "the first item wakes a receiver");
+        assert!(!push(&mut queues), "a wake is already pending");
+        drop(queues);
+        state.condvar.notify_one();
+
+        drop(sender);
+        let received: usize = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum();
+        assert_eq!(received, 3);
+    }
+
+    #[test]
+    fn a_burst_of_sends_reaches_every_waiting_receiver() {
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 500;
+
+        let (sender, receiver) = PriorityQueueReceiver::<()>::new();
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let round_done = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+        for _ in 0..WORKERS {
+            let receiver = receiver.clone();
+            let started_sender = started_sender.clone();
+            let round_done = round_done.clone();
+            // Not joined: if a wake gets lost, these threads never end.
+            std::thread::spawn(move || {
+                for () in receiver.iter() {
+                    started_sender.send(()).ok();
+                    round_done.wait();
+                }
+            });
+        }
+
+        for _ in 0..ROUNDS {
+            for _ in 0..WORKERS {
+                sender.send(Priority::Medium, ()).unwrap();
+            }
+            // No receiver finishes its item before all of them have one, so each
+            // item needs its own receiver to wake up.
+            for _ in 0..WORKERS {
+                started_receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("every queued item should reach a waiting receiver");
+            }
+            round_done.wait();
         }
     }
 
