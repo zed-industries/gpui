@@ -727,8 +727,15 @@ impl Inner {
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
+            // UTF-8 text is stored once, under `UTF8_STRING`, for all the targets that name it.
+            let format = if [self.atoms.UTF8_MIME_0, self.atoms.UTF8_MIME_1].contains(&event.target)
+            {
+                self.atoms.UTF8_STRING
+            } else {
+                event.target
+            };
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                success = match data_list.iter().find(|d| d.format == format) {
                     Some(data) => {
                         self.server
                             .conn
