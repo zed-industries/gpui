@@ -14,7 +14,11 @@ use objc2::{
 };
 use objc2_foundation::{NSAttributedString, NSRange};
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Edit {
@@ -32,9 +36,15 @@ struct Client {
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
     adjusted_text: Option<(Range<usize>, String)>,
+    /// Makes a held key repeat instead of offering its accented variants.
+    repeats_held_keys: Rc<Cell<bool>>,
 }
 
 impl InputHandler for Client {
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        !self.repeats_held_keys.get()
+    }
+
     fn selected_text_range(
         &mut self,
         _: bool,
@@ -171,6 +181,7 @@ async fn field_with_adjusted_text(
             edits,
             marked: Rc::default(),
             adjusted_text,
+            repeats_held_keys: Rc::default(),
         },
         last_keystroke: Rc::default(),
         handled_keystroke: Rc::default(),
@@ -305,4 +316,38 @@ async fn control_option_character_reaches_the_focused_text_client(cx: &mut Async
         edits.try_recv().is_err(),
         "the application handled {shortcut:?}"
     );
+}
+
+/// GPUI inserts the repeats of a held key itself when the client turns off the
+/// press-and-hold menu. They must match the character AppKit inserts first.
+#[test]
+async fn caps_lock_applies_to_the_repeats_of_a_held_key(cx: &mut AsyncApp) {
+    use objc2_app_kit::NSEventModifierFlags;
+    // The key labelled `A` on a US keyboard, which types a letter on most layouts.
+    const A_KEY: u16 = 0;
+    let (handle, mut edits) = field(cx).await;
+    let typed = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |field, _, _| field.last_keystroke.borrow().clone())
+            .unwrap()
+            .and_then(|keystroke| keystroke.key_char)
+            .expect("the key types a character")
+    };
+
+    let none = NSEventModifierFlags::empty();
+    driver::press_key(handle, A_KEY, "a", "a", none, cx).await;
+    let letter = typed(cx);
+    let capital = letter.to_uppercase();
+    assert_ne!(letter, capital, "the active layout types a letter");
+
+    let caps_lock = NSEventModifierFlags::CapsLock;
+    driver::press_key(handle, A_KEY, "A", "a", caps_lock, cx).await;
+    assert_eq!(typed(cx), capital);
+
+    handle
+        .update(cx, |field, _, _| field.client.repeats_held_keys.set(true))
+        .unwrap();
+    while edits.try_recv().is_ok() {}
+    driver::repeat_key(handle, A_KEY, "A", "a", caps_lock, cx).await;
+    assert_eq!(edits.try_recv().ok(), Some(Edit::Commit(None, capital)));
 }
