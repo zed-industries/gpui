@@ -30,21 +30,66 @@ pub struct AnyDrag {
 pub type ExternalDragPayloadSource =
     Box<dyn FnOnce(&mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragSessionId(u64);
+
+#[derive(Clone, Copy)]
+enum DragPayloadKind {
+    Local,
+    ExternalPaths,
+}
+
+struct ActiveDrag {
+    session: DragSessionId,
+    window: WindowId,
+    kind: DragPayloadKind,
+    // The callback temporarily owns the payload while its session remains cancellable.
+    payload: Option<AnyDrag>,
+}
+
 #[derive(Default)]
 pub(super) struct DragState {
-    active: Option<AnyDrag>,
+    active: Option<ActiveDrag>,
     platform: Option<PlatformDrag>,
+    next_session: u64,
+}
+
+impl DragState {
+    fn new_session(&mut self) -> DragSessionId {
+        self.next_session += 1;
+        DragSessionId(self.next_session)
+    }
+
+    fn active_payload(&self) -> Option<&AnyDrag> {
+        self.active.as_ref()?.payload.as_ref()
+    }
+
+    fn active_payload_mut(&mut self) -> Option<&mut AnyDrag> {
+        self.active.as_mut()?.payload.as_mut()
+    }
+
+    fn consume_active(&mut self) -> Option<ActiveDrag> {
+        let active = self.active.take()?;
+        if let Some(platform) = self.platform.as_mut()
+            && platform.session == active.session
+        {
+            platform.state = PlatformDragState::Consumed;
+        }
+        Some(active)
+    }
 }
 
 struct PlatformDrag {
+    session: DragSessionId,
     source_window: WindowId,
     state: PlatformDragState,
 }
 
 enum PlatformDragState {
     Suspended(AnyDrag),
-    /// A drop can consume the active drag before the platform ends the session.
     RestoredInSourceWindow,
+    // The payload was consumed, but the native session has not reported Ended yet.
+    Consumed,
 }
 
 impl Render for ExternalPaths {
@@ -57,23 +102,28 @@ impl Render for ExternalPaths {
 impl App {
     /// Is there currently something being dragged?
     pub fn has_active_drag(&self) -> bool {
-        self.drag.active.is_some()
+        self.drag.active_payload().is_some()
     }
 
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.drag.active.as_ref().and_then(|drag| drag.cursor_style)
+        self.drag
+            .active_payload()
+            .and_then(|drag| drag.cursor_style)
     }
 
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if !self.has_active_drag() {
+        let Some(active) = self.drag.active.as_ref() else {
+            return false;
+        };
+        if active.payload.is_none() {
             return false;
         }
-        self.drag.active = None;
+        let session = active.session;
+        drop(self.drag.consume_active());
         if self.drag.platform.as_ref().is_some_and(|drag| {
-            drag.source_window == window.window_handle().window_id()
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
+            drag.session == session && drag.source_window == window.window_handle().window_id()
         }) {
             self.drag.platform = None;
         }
@@ -87,7 +137,7 @@ impl App {
         cursor_style: CursorStyle,
         window: &mut Window,
     ) -> bool {
-        let Some(drag) = &mut self.drag.active else {
+        let Some(drag) = self.drag.active_payload_mut() else {
             return false;
         };
         drag.cursor_style = Some(cursor_style);
@@ -96,11 +146,18 @@ impl App {
     }
 
     pub(crate) fn active_drag_value(&self) -> Option<&Arc<dyn Any>> {
-        self.drag.active.as_ref().map(|drag| &drag.value)
+        self.drag.active_payload().map(|drag| &drag.value)
     }
 
-    pub(crate) fn start_local_drag(&mut self, drag: AnyDrag) {
-        self.drag.active = Some(drag);
+    pub(crate) fn start_local_drag(&mut self, window: WindowId, drag: AnyDrag) {
+        drop(self.drag.consume_active());
+        let session = self.drag.new_session();
+        self.drag.active = Some(ActiveDrag {
+            session,
+            window,
+            kind: DragPayloadKind::Local,
+            payload: Some(drag),
+        });
     }
 
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
@@ -127,9 +184,16 @@ impl App {
         &mut self,
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
-        let drag = self.drag.active.take()?;
-        let result = callback(&drag, self);
-        self.drag.active = Some(drag);
+        let active = self.drag.active.as_mut()?;
+        let session = active.session;
+        let payload = active.payload.take()?;
+        let result = callback(&payload, self);
+        if let Some(active) = self.drag.active.as_mut()
+            && active.session == session
+            && active.payload.is_none()
+        {
+            active.payload = Some(payload);
+        }
         Some(result)
     }
 
@@ -139,14 +203,14 @@ impl App {
         &mut self,
         dispatch: impl FnOnce(&dyn Any, &mut Self),
     ) -> Option<()> {
-        let drag = self.drag.active.take()?;
+        let drag = self.drag.consume_active()?.payload?;
         dispatch(drag.value.as_ref(), self);
         Some(())
     }
 
     pub(crate) fn finish_mouse_drag(&mut self, window: &mut Window) {
         if self.has_active_drag() {
-            self.drag.active = None;
+            drop(self.drag.consume_active());
             window.refresh();
         }
     }
@@ -156,9 +220,12 @@ impl App {
         window: &mut Window,
         start_platform_drag: impl FnOnce(&mut Window, &ExternalDragPayload) -> bool,
     ) {
-        let Some(payload_source) = self
-            .drag
-            .active
+        let Some(active) = self.drag.active.as_mut() else {
+            return;
+        };
+        let session = active.session;
+        let Some(payload_source) = active
+            .payload
             .as_mut()
             .and_then(|drag| drag.external_payload_source.take())
         else {
@@ -167,13 +234,25 @@ impl App {
         let Some(payload) = payload_source(window, self) else {
             return;
         };
-        if !start_platform_drag(window, &payload) {
+        if !self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session == session && active.payload.is_some())
+            || !start_platform_drag(window, &payload)
+        {
             return;
         }
-        let Some(drag) = self.drag.active.take() else {
-            return;
-        };
+        let active = self
+            .drag
+            .active
+            .take()
+            .expect("the promoted drag was checked before platform handoff");
+        let drag = active
+            .payload
+            .expect("the promoted payload was checked before platform handoff");
         self.drag.platform = Some(PlatformDrag {
+            session,
             source_window: window.window_handle().window_id(),
             state: PlatformDragState::Suspended(drag),
         });
@@ -186,43 +265,120 @@ impl App {
         position: Point<Pixels>,
         paths: ExternalPaths,
     ) {
-        if let Some(drag) = self.restore_platform_drag(window_id) {
-            self.drag.active = Some(drag);
+        let source_to_exit = self.drag.platform.as_ref().and_then(|platform| {
+            let restored = match &platform.state {
+                PlatformDragState::RestoredInSourceWindow => true,
+                PlatformDragState::Suspended(_) | PlatformDragState::Consumed => false,
+            };
+            if restored
+                && platform.source_window != window_id
+                && self.drag.active.as_ref().is_some_and(|active| {
+                    active.session == platform.session && active.window == platform.source_window
+                })
+            {
+                Some(platform.source_window)
+            } else {
+                None
+            }
+        });
+        if let Some(source) = source_to_exit {
+            self.exit_platform_file_drag(source);
+        }
+
+        if let Some(active) = self.restore_platform_drag(window_id) {
+            self.drag.active = Some(active);
         } else if !self.has_active_drag() {
-            self.drag.active = Some(AnyDrag {
-                value: Arc::new(paths.clone()),
-                view: self.new(|_| paths).into(),
-                cursor_offset: position,
-                cursor_style: None,
-                external_payload_source: None,
+            drop(self.drag.consume_active());
+            let session = self
+                .drag
+                .platform
+                .as_ref()
+                .and_then(|platform| match &platform.state {
+                    PlatformDragState::Suspended(_) => Some(platform.session),
+                    PlatformDragState::RestoredInSourceWindow | PlatformDragState::Consumed => None,
+                })
+                .unwrap_or_else(|| self.drag.new_session());
+            self.drag.active = Some(ActiveDrag {
+                session,
+                window: window_id,
+                kind: DragPayloadKind::ExternalPaths,
+                payload: Some(AnyDrag {
+                    value: Arc::new(paths.clone()),
+                    view: self.new(|_| paths).into(),
+                    cursor_offset: position,
+                    cursor_style: None,
+                    external_payload_source: None,
+                }),
             });
+        } else if let Some(active) = self.drag.active.as_mut() {
+            match active.kind {
+                DragPayloadKind::ExternalPaths => active.window = window_id,
+                DragPayloadKind::Local => {}
+            }
         }
     }
 
-    fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<AnyDrag> {
+    fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<ActiveDrag> {
         let platform_drag = self
             .drag
             .platform
             .as_mut()
             .filter(|drag| drag.source_window == window_id)?;
-        match mem::replace(
-            &mut platform_drag.state,
-            PlatformDragState::RestoredInSourceWindow,
-        ) {
-            PlatformDragState::Suspended(drag) => Some(drag),
-            PlatformDragState::RestoredInSourceWindow => None,
+        if self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session != platform_drag.session)
+        {
+            return None;
+        }
+        match mem::replace(&mut platform_drag.state, PlatformDragState::Consumed) {
+            PlatformDragState::Suspended(drag) => {
+                platform_drag.state = PlatformDragState::RestoredInSourceWindow;
+                Some(ActiveDrag {
+                    session: platform_drag.session,
+                    window: window_id,
+                    kind: DragPayloadKind::Local,
+                    payload: Some(drag),
+                })
+            }
+            PlatformDragState::RestoredInSourceWindow => {
+                platform_drag.state = PlatformDragState::RestoredInSourceWindow;
+                None
+            }
+            PlatformDragState::Consumed => None,
         }
     }
 
     pub(crate) fn exit_platform_file_drag(&mut self, window_id: WindowId) {
-        let Some(drag) = self.drag.active.take() else {
+        if self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.window != window_id)
+        {
+            return;
+        }
+        let Some(active) = self.drag.active.take() else {
             return;
         };
-        if let Some(platform_drag) = self.drag.platform.as_mut().filter(|drag| {
-            drag.source_window == window_id
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
+        let Some(drag) = active.payload else {
+            if let Some(platform) = self.drag.platform.as_mut()
+                && platform.session == active.session
+            {
+                platform.state = PlatformDragState::Consumed;
+            }
+            return;
+        };
+        if let Some(platform_drag) = self.drag.platform.as_mut().filter(|platform| {
+            platform.session == active.session && platform.source_window == window_id
         }) {
-            platform_drag.state = PlatformDragState::Suspended(drag);
+            match &platform_drag.state {
+                PlatformDragState::RestoredInSourceWindow => {
+                    platform_drag.state = PlatformDragState::Suspended(drag);
+                }
+                PlatformDragState::Suspended(_) | PlatformDragState::Consumed => {}
+            }
         }
     }
 
@@ -235,8 +391,30 @@ impl App {
         {
             return false;
         }
-        self.drag.platform = None;
-        self.drag.active = None;
+        let platform = self.drag.platform.take().unwrap();
+        if self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session == platform.session)
+        {
+            self.drag.active = None;
+        }
         true
+    }
+
+    pub(super) fn remove_window_drag(&mut self, window_id: WindowId) -> bool {
+        let ended_platform = self.end_platform_drag(window_id);
+        if self
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|active| active.window == window_id)
+        {
+            self.drag.active = None;
+            true
+        } else {
+            ended_platform
+        }
     }
 }
