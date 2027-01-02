@@ -2516,7 +2516,7 @@ impl Window {
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
-            default_prevented: true,
+            default_prevented: false,
             pointer,
             mouse_hit_test: HitTest::default(),
             hover_round: HoverRound::default(),
@@ -2910,7 +2910,9 @@ impl Window {
             window
                 .update(cx, |_, window, cx| {
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
-                    window.dispatch_action_on_node(node_id, action.as_ref(), cx);
+                    window.with_own_event_state(cx, |window, cx| {
+                        window.dispatch_action_on_node(node_id, action.as_ref(), cx)
+                    });
                 })
                 .with_context(|| format!("dispatching action for window {:?}", window.window_id()))
                 .log_err();
@@ -3838,6 +3840,19 @@ impl Window {
         ContentMask {
             bounds: self.cover_bounds(self.content_mask().bounds),
         }
+    }
+
+    /// Runs a dispatch with its own propagation and default prevention, then restores those of the
+    /// event whose listener started it, if any.
+    fn with_own_event_state<R>(
+        &mut self,
+        cx: &mut App,
+        dispatch: impl FnOnce(&mut Self, &mut App) -> R,
+    ) -> R {
+        let outer_default_prevented = mem::replace(&mut self.default_prevented, false);
+        let result = cx.with_own_propagation(|cx| dispatch(self, cx));
+        self.default_prevented = outer_default_prevented;
+        result
     }
 
     /// Call to prevent the default action of an event. Currently only used to prevent
@@ -6723,8 +6738,15 @@ impl Window {
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
+    ///
+    /// The result says what the event's listeners decided. If another event is being dispatched
+    /// when this is called, their decisions don't affect it.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        self.with_own_event_state(cx, |window, cx| window.dispatch_event_inner(event, cx))
+    }
+
+    fn dispatch_event_inner(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6765,10 +6787,6 @@ impl Window {
             self.update_hover_styles(cx);
             self.refresh();
         }
-
-        cx.propagate();
-        // Handlers may set this to true by calling `prevent_default`.
-        self.default_prevented = false;
 
         let mut pointer_left = false;
         let event = match event {
@@ -7084,7 +7102,9 @@ impl Window {
             cx.update(move |window, cx| {
                 window.long_press_timer.take();
                 if let Some(gesture) = window.touch_gestures.offer_long_press(touch_id) {
-                    window.dispatch_recognized_touch_gesture(gesture, cx);
+                    window.with_own_event_state(cx, |window, cx| {
+                        window.dispatch_recognized_touch_gesture(gesture, cx)
+                    });
                 }
             })
             .with_context(|| {
@@ -7100,7 +7120,9 @@ impl Window {
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             if let Some(gesture) = window.touch_gestures.tick_momentum() {
-                window.dispatch_recognized_touch_gesture(gesture, cx);
+                window.with_own_event_state(cx, |window, cx| {
+                    window.dispatch_recognized_touch_gesture(gesture, cx)
+                });
             }
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
@@ -7481,7 +7503,7 @@ impl Window {
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, cx)
+        self.with_own_event_state(cx, |window, cx| window.replay_pending_input(to_replay, cx));
     }
 
     fn finish_dispatch_key_event(
@@ -12705,6 +12727,199 @@ mod tests {
         let window = cx.add_window(|_, _| EmptyView);
         cx.dispatch_action(window.into(), TraceGlobalAction);
         assert_eq!(calls.take(), [3, 2]);
+    }
+
+    /// A listener that dispatches something else must not change what happens to its own event.
+    #[gpui::test]
+    fn nested_dispatch_keeps_outer_event_state(cx: &mut TestAppContext) {
+        actions!(window_test, [OuterAction, HandledAction, UnhandledAction]);
+
+        #[derive(Clone, Copy, Debug)]
+        enum Nested {
+            HandledAction,
+            UnhandledAction,
+            HandledGlobalAction,
+            UnhandledGlobalAction,
+            HandledKeystroke,
+            UnhandledKeystroke,
+            MouseMove,
+        }
+
+        struct NestedDispatch {
+            focus_handle: FocusHandle,
+            nested: Nested,
+            propagate: bool,
+            prevent_default: bool,
+            nested_handled: Rc<Cell<usize>>,
+            outer_mouse_downs: Rc<Cell<usize>>,
+            outer_actions: Rc<Cell<usize>>,
+        }
+
+        impl Render for NestedDispatch {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let Self {
+                    focus_handle,
+                    nested,
+                    propagate,
+                    prevent_default,
+                    nested_handled,
+                    outer_mouse_downs,
+                    outer_actions,
+                } = self;
+                let (nested, propagate, prevent_default) = (*nested, *propagate, *prevent_default);
+                let count = |counter: &Rc<Cell<usize>>| {
+                    let counter = counter.clone();
+                    move || counter.set(counter.get() + 1)
+                };
+                let (outer_mouse_down, outer_action) =
+                    (count(outer_mouse_downs), count(outer_actions));
+                let handled_action = count(nested_handled);
+                let handled_key = count(nested_handled);
+                let dispatch = {
+                    let focus_handle = focus_handle.clone();
+                    move |window: &mut Window, cx: &mut crate::App| {
+                        if propagate {
+                            cx.propagate();
+                        } else {
+                            cx.stop_propagation();
+                        }
+                        if prevent_default {
+                            window.prevent_default();
+                        }
+                        match nested {
+                            Nested::HandledAction => {
+                                focus_handle.dispatch_action(&HandledAction, window, cx)
+                            }
+                            Nested::UnhandledAction => {
+                                focus_handle.dispatch_action(&UnhandledAction, window, cx)
+                            }
+                            Nested::HandledGlobalAction => cx.dispatch_action(&HandledAction),
+                            Nested::UnhandledGlobalAction => cx.dispatch_action(&UnhandledAction),
+                            Nested::HandledKeystroke => {
+                                window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx);
+                            }
+                            Nested::UnhandledKeystroke => {
+                                window.dispatch_keystroke(Keystroke::parse("y").unwrap(), cx);
+                            }
+                            Nested::MouseMove => {
+                                window.dispatch_event(
+                                    PlatformInput::MouseMove(MouseMoveEvent::default()),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                };
+                let dispatch_from_action = dispatch.clone();
+                div()
+                    .size_full()
+                    .on_action(move |_: &OuterAction, _, _| outer_action())
+                    .on_action(move |_: &HandledAction, _, _| handled_action())
+                    .on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "x" {
+                            handled_key();
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                    // Listens on the window, because nothing is hovered after a nested keystroke.
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                                if phase.bubble() {
+                                    outer_mouse_down();
+                                }
+                            });
+                        },
+                    ))
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                dispatch(window, cx)
+                            })
+                            .on_action(move |_: &OuterAction, window, cx| {
+                                dispatch_from_action(window, cx)
+                            })
+                            // Empty, so that clicking doesn't move focus and prevent the default.
+                            .child(div().track_focus(focus_handle)),
+                    )
+            }
+        }
+
+        let global_handled = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let global_handled = global_handled.clone();
+            cx.on_action(move |_: &HandledAction, cx| {
+                global_handled.set(global_handled.get() + 1);
+                cx.stop_propagation();
+            });
+        });
+        for nested in [
+            Nested::HandledAction,
+            Nested::UnhandledAction,
+            Nested::HandledGlobalAction,
+            Nested::UnhandledGlobalAction,
+            Nested::HandledKeystroke,
+            Nested::UnhandledKeystroke,
+            Nested::MouseMove,
+        ] {
+            for (propagate, prevent_default) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let case = format!(
+                    "{nested:?}, propagate: {propagate}, prevent_default: {prevent_default}"
+                );
+                let nested_handled = Rc::new(Cell::new(0));
+                let outer_mouse_downs = Rc::new(Cell::new(0));
+                let outer_actions = Rc::new(Cell::new(0));
+                global_handled.set(0);
+                let window = cx.add_window(|window, cx| {
+                    let focus_handle = cx.focus_handle();
+                    window.focus(&focus_handle, cx);
+                    NestedDispatch {
+                        focus_handle,
+                        nested,
+                        propagate,
+                        prevent_default,
+                        nested_handled: nested_handled.clone(),
+                        outer_mouse_downs: outer_mouse_downs.clone(),
+                        outer_actions: outer_actions.clone(),
+                    }
+                });
+                while cx.run_frame() {}
+
+                let result = cx
+                    .update_window(window.into(), |_, window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                position: point(px(5.), px(5.)),
+                                ..Default::default()
+                            }),
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(result.propagate, propagate, "{case}");
+                assert_eq!(result.default_prevented, prevent_default, "{case}");
+                assert_eq!(outer_mouse_downs.get(), usize::from(propagate), "{case}");
+
+                cx.dispatch_action(window.into(), OuterAction);
+                assert_eq!(outer_actions.get(), usize::from(propagate), "{case}");
+
+                let (in_window, global) = match nested {
+                    Nested::HandledAction | Nested::HandledKeystroke => (2, 0),
+                    Nested::HandledGlobalAction => (0, 2),
+                    Nested::UnhandledAction
+                    | Nested::UnhandledGlobalAction
+                    | Nested::UnhandledKeystroke
+                    | Nested::MouseMove => (0, 0),
+                };
+                assert_eq!(nested_handled.get(), in_window, "{case}");
+                assert_eq!(global_handled.get(), global, "{case}");
+            }
+        }
     }
 
     #[gpui::test]

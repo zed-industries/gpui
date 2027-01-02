@@ -3132,6 +3132,15 @@ impl App {
         self.propagate_event
     }
 
+    /// Runs a dispatch that starts out propagating, then restores the propagation state of the
+    /// event whose listener started it, if any.
+    pub(crate) fn with_own_propagation<R>(&mut self, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        let outer_propagate = std::mem::replace(&mut self.propagate_event, true);
+        let result = dispatch(self);
+        self.propagate_event = outer_propagate;
+        result
+    }
+
     /// Event handlers propagate events by default. Call this method to stop dispatching to
     /// event handlers with a lower z-index (mouse) or higher in the tree (keyboard). This is
     /// the opposite of [`Self::propagate`]. It's also possible to cancel a call to [`Self::propagate`] by
