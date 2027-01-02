@@ -618,7 +618,8 @@ fn is_polled_by_caller(raw: NonNull<TaskHeader>) -> bool {
 /// The bits that queue a task when the calling thread wakes it.
 #[inline]
 fn queued_by_caller(raw: NonNull<TaskHeader>, inbox: &Inbox) -> u64 {
-    if inbox.yields_to_event_loop() && is_polled_by_caller(raw) {
+    // Threads contend for the inbox, so a wake from outside the task's poll must not read it here.
+    if is_polled_by_caller(raw) && inbox.yields_to_event_loop() {
         QUEUED | YIELDED
     } else {
         QUEUED
