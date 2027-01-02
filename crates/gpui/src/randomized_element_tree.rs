@@ -1133,6 +1133,12 @@ impl RandomizedElementTree {
     /// element's state is lost but its layout and paint are as before.
     pub fn churn_element_ids(&mut self, cx: &mut Context<Self>) {
         self.snapshot.borrow_mut().render_options.id_generation += 1;
+        // A root redraw alone can reuse cached children with the previous generation's IDs.
+        if self.snapshot.borrow().render_options.cached_views {
+            for entity in self.entities.borrow().values() {
+                App::notify(cx, entity.entity_id());
+            }
+        }
         cx.notify();
     }
 
@@ -3787,6 +3793,41 @@ mod tests {
             remaining_ids.len()
         );
         assert!(remaining_ids.iter().all(|id| inserted_id_set.contains(id)));
+    }
+
+    #[gpui::test]
+    fn churning_element_ids_rerenders_cached_entities(cx: &mut TestAppContext) {
+        let config = RandomizedElementTreeConfig::new(0, 16)
+            .with_entity_density(1.0)
+            .with_cached_views(true);
+        let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
+            RandomizedElementTree::new_with_config(config, cx)
+        });
+        let root = window.root(cx).unwrap();
+        let window = AnyWindowHandle::from(window);
+        draw_window(window, cx);
+
+        let expected = root.update(cx, |tree, cx| {
+            tree.reset_work_counters();
+            tree.churn_element_ids(cx);
+            tree.entities
+                .borrow()
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        });
+        draw_window(window, cx);
+        let counters = root.read_with(cx, |tree, _| tree.work_counters());
+        let rendered = counters
+            .rendered_entity_ids()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(expected.len(), 16);
+        assert_eq!(rendered, expected);
+
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
     }
 
     #[gpui::test]
