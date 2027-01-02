@@ -4345,7 +4345,7 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
-        if let Some(prompt) = self.prompt.take() {
+        if let Some(prompt) = &self.prompt {
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
@@ -4354,7 +4354,6 @@ impl Window {
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
-            self.prompt = Some(prompt);
         } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
         } else {
@@ -7805,6 +7804,8 @@ impl Window {
     /// Present a platform dialog.
     /// The provided message will be presented, along with buttons for each answer.
     /// When a button is clicked, the returned Receiver will receive the index of the clicked button.
+    ///
+    /// A prompt rendered by GPUI replaces the window's active one, whose receiver is canceled.
     pub fn prompt<T>(
         &mut self,
         level: PromptLevel,
