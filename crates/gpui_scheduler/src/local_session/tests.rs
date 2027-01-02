@@ -3790,8 +3790,9 @@ fn a_panicking_nested_turn_leaves_the_time_of_the_poll_around_it() {
         async move {
             executor.yield_if_needed(POLL_BUDGET).await;
             clock.advance(POLL_BUDGET);
-            let session = session.upgrade().unwrap();
-            panic::catch_unwind(AssertUnwindSafe(|| session.turn())).unwrap_err();
+            // Holding on to the session across an `await` would leak it with this task.
+            panic::catch_unwind(AssertUnwindSafe(|| session.upgrade().unwrap().turn()))
+                .unwrap_err();
             executor.yield_if_needed(POLL_BUDGET).await;
         }
     });
