@@ -3329,6 +3329,11 @@ impl App {
 
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
     /// prompts with this custom implementation.
+    ///
+    /// The prompt hides the rest of its window from assistive technology. Give its message
+    /// and buttons roles and labels, as [`fallback_prompt_renderer`] does.
+    ///
+    /// [`fallback_prompt_renderer`]: crate::fallback_prompt_renderer
     pub fn set_prompt_builder(
         &mut self,
         renderer: impl Fn(
