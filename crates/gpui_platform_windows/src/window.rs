@@ -3,6 +3,7 @@
 mod direct_manipulation;
 mod events;
 mod registry;
+mod touch;
 
 use std::{
     cell::{Cell, RefCell},
@@ -177,6 +178,8 @@ struct WindowsWindowState {
     mouse_tracking: Cell<Option<MouseArea>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
+    touch_tracker: RefCell<touch::TouchTracker>,
+    touch_dispatch: RefCell<touch::TouchDispatchQueue>,
 
     renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
@@ -288,6 +291,8 @@ impl WindowsWindowState {
             pending_show: Cell::new(None),
             hwnd,
             direct_manipulation,
+            touch_tracker: RefCell::default(),
+            touch_dispatch: RefCell::default(),
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),

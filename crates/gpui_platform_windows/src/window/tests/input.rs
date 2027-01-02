@@ -3,8 +3,8 @@ use crate::{WindowsPlatform, system_settings::WheelScrollAmount};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    PlatformInputHandler, Point, ScrollDelta, ScrollSource, TouchEvent, TouchPhase, UTF16Selection,
+    Window, WindowBounds, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -134,6 +134,101 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(other, 0.);
         assert_eq!(axis.signum(), sign);
     }
+    Ok(())
+}
+
+#[test]
+fn queued_touches_are_delivered_before_later_keyboard_and_mouse_input() -> anyhow::Result<()> {
+    let events = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                events.borrow_mut().push(match event {
+                    PlatformInput::Touch(_) => "touch",
+                    PlatformInput::KeyDown(_) => "key down",
+                    PlatformInput::KeyUp(_) => "key up",
+                    PlatformInput::MouseDown(_) => "mouse down",
+                    PlatformInput::MouseUp(_) => "mouse up",
+                    _ => return DispatchEventResult::default(),
+                });
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        // This runs on the foreground thread, so the queue's own task cannot run
+        // in between, as when the executor yields to native input.
+        let key = WPARAM(VK_F8.0.into());
+        let down = 1 | (0x42 << 16);
+        inner.enqueue_touch_events([TouchEvent::default()]);
+        inner.handle_keydown_msg(key, LPARAM(down));
+        for (message, wparam, lparam) in [
+            (WM_KEYUP, key, LPARAM(down | (3 << 30))),
+            (WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)),
+            (WM_LBUTTONUP, WPARAM(0), LPARAM(0)),
+        ] {
+            inner.enqueue_touch_events([TouchEvent::default()]);
+            // SAFETY: The messages carry no pointers and target this live HWND.
+            unsafe { SendMessageW(hwnd, message, Some(wparam), Some(lparam)) };
+        }
+        events.take()
+    })?;
+    assert_eq!(
+        events,
+        [
+            "touch",
+            "key down",
+            "touch",
+            "key up",
+            "touch",
+            "mouse down",
+            "touch",
+            "mouse up"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn touches_queued_during_delivery_are_kept_in_order() -> anyhow::Result<()> {
+    let phases = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let phases = phases.clone();
+            let inner = Rc::downgrade(&inner);
+            move |event| {
+                if let PlatformInput::Touch(event) = event {
+                    phases.borrow_mut().push(event.phase);
+                    if event.phase == TouchPhase::Started {
+                        inner.upgrade().unwrap().enqueue_touch_events([TouchEvent {
+                            phase: TouchPhase::Ended,
+                            ..Default::default()
+                        }]);
+                        // A nested message must not take or drop the queued touches.
+                        // SAFETY: The message carries no pointers and targets a live HWND.
+                        unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, None, None) };
+                    }
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        inner.enqueue_touch_events([TouchPhase::Started, TouchPhase::Moved].map(|phase| {
+            TouchEvent {
+                phase,
+                ..Default::default()
+            }
+        }));
+        inner.drain_touch_events();
+        phases.take()
+    })?;
+    assert_eq!(
+        phases,
+        [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended]
+    );
     Ok(())
 }
 

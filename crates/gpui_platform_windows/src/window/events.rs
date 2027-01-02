@@ -80,6 +80,18 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // `WM_MOUSELEAVE` is not listed: hiding a window can send it while `App`
+        // is borrowed. Key downs drain in `handle_keydown_msg`.
+        if matches!(
+            msg,
+            WM_KEYUP
+                | WM_SYSKEYUP
+                | WM_CHAR
+                | WM_MOUSEFIRST..=WM_MOUSELAST
+                | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
+        ) {
+            self.drain_touch_events();
+        }
         match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -111,6 +123,12 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_POINTERDOWN
+            | WM_POINTERUPDATE
+            | WM_POINTERUP
+            | WM_POINTERCAPTURECHANGED
+            | WM_POINTERENTER
+            | WM_POINTERLEAVE => self.handle_pointer_msg(handle, msg, wparam, lparam),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE => self.handle_mouse_leave_msg(handle, MouseArea::Client),
             WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, MouseArea::NonClient),
@@ -446,6 +464,7 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        self.drain_touch_events();
         let Some(input) = handle_key_event(
             wparam,
             lparam,
