@@ -21,7 +21,8 @@ cfg_select! {
 const MAX_BUFFERED_BYTES: usize = 20 * 1024 * 1024;
 const MAX_BUFFERED_FRAMES: usize = 4;
 
-/// How long an animation can go without being painted before its decoder is freed.
+/// How long an animation can go without being painted before its decoder is freed. This starts
+/// after the frame on screen ends, because nothing paints it again until then.
 const RELEASE_DELAY: Duration = Duration::from_secs(10);
 
 type FrameIterator = Box<dyn Iterator<Item = Result<ImageFrame>> + Send>;
@@ -107,7 +108,7 @@ impl AnimationStream {
 
         let shown = shown.get_or_insert(ShownFrame {
             frame: None,
-            since: now,
+            end: now.checked_add(self.first_delay),
         });
         let active = active.get_or_insert_with(|| {
             executor
@@ -148,13 +149,7 @@ impl AnimationStream {
         }
         let frame_end = match active.decoder {
             Decoder::Finished if active.upcoming.is_empty() => None,
-            Decoder::Ready(_) | Decoder::Running | Decoder::Finished => {
-                let delay = shown
-                    .frame
-                    .as_ref()
-                    .map_or(self.first_delay, |shown| shown.frame.delay);
-                shown.since.checked_add(delay)
-            }
+            Decoder::Ready(_) | Decoder::Running | Decoder::Finished => shown.end,
         };
         PlaybackPosition {
             frame: shown.frame.clone(),
@@ -186,7 +181,8 @@ struct Playback {
 struct ShownFrame {
     /// `None` while that is the image's first frame, before it has been decoded again.
     frame: Option<StreamedFrame>,
-    since: Instant,
+    /// `None` if the frame's delay is too long to ever end.
+    end: Option<Instant>,
 }
 
 struct ActivePlayback {
@@ -207,24 +203,16 @@ impl ShownFrame {
         if self.frame.is_none() {
             self.frame = upcoming.pop_front();
         }
-        let Some(shown) = &self.frame else {
-            return;
-        };
-        let Some(late) = now
-            .saturating_duration_since(self.since)
-            .checked_sub(shown.frame.delay)
-        else {
+        let Some(end) = self.end.filter(|end| *end <= now) else {
             return;
         };
         let Some(next) = upcoming.pop_front() else {
             return;
         };
         // Resume from here after a long pause instead of rushing through the missed frames.
-        self.since = if late < next.frame.delay {
-            now - late
-        } else {
-            now
-        };
+        let late = now.saturating_duration_since(end);
+        let start = if late < next.frame.delay { end } else { now };
+        self.end = start.checked_add(next.frame.delay);
         self.frame = Some(next);
     }
 }
@@ -341,8 +329,16 @@ async fn release_when_unused(playback: Weak<Mutex<Playback>>, executor: Backgrou
         let Some(active) = &playback.active else {
             return;
         };
-        let unused = executor.now().saturating_duration_since(active.last_used);
-        let remaining = RELEASE_DELAY.saturating_sub(unused);
+        let now = executor.now();
+        let used_until = playback
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.end)
+            .map_or(active.last_used, |end| end.max(active.last_used));
+        let remaining = used_until
+            .saturating_duration_since(now)
+            .saturating_add(RELEASE_DELAY)
+            .saturating_sub(now.saturating_duration_since(used_until));
         wait = match &active.decoder {
             Decoder::Ready(_) | Decoder::Finished if remaining.is_zero() => {
                 let released = playback.active.take();
@@ -521,8 +517,7 @@ mod tests {
 
         impl Drop for DropProbe {
             fn drop(&mut self) {
-                if let Some(playback) = self.playback.get() {
-                    let playback = playback.upgrade().unwrap();
+                if let Some(playback) = self.playback.get().and_then(Weak::upgrade) {
                     let unlocked = playback.try_lock().is_some();
                     self.dropped_unlocked.set(unlocked).unwrap();
                 }
@@ -550,7 +545,7 @@ mod tests {
             .unwrap();
         advance(&image, cx, PlaybackMode::Playing);
         assert_eq!(dropped_unlocked.get(), None);
-        cx.advance_clock(RELEASE_DELAY);
+        cx.advance_clock(DELAY + RELEASE_DELAY);
         cx.run_until_parked();
         assert_eq!(dropped_unlocked.get(), Some(&true));
     }
@@ -583,7 +578,7 @@ mod tests {
             let mut upcoming = VecDeque::new();
             let mut shown = ShownFrame {
                 frame: None,
-                since: start,
+                end: Some(start + DELAY),
             };
             let mut shown_at = |now: Instant, arrived: &[usize]| {
                 upcoming.extend(arrived.iter().copied().map(decoded));
@@ -845,20 +840,29 @@ mod tests {
     }
 
     #[crate::test]
-    fn frames_that_outlast_their_decoder_still_end(cx: &mut TestAppContext) {
+    fn long_frames_end_without_decoding_again(cx: &mut TestAppContext) {
         let delay = RELEASE_DELAY * 3;
-        let (image, _) = animation_with_delay(3, delay);
-        let (_, mut cx) = open_copies(&image, Placement::Visible, cx);
+        let (image, decoded) = animation_with_delay(3, delay);
+        let (view, mut cx) = open_copies(&image, Placement::Visible, cx);
         let cx = &mut cx;
         settle(cx);
         for index in [1, 2, 0, 1] {
             cx.advance_clock(delay - Duration::from_millis(1));
             assert!(!vsync(cx));
-            assert_eq!(upcoming(&image), None);
+            assert_eq!(upcoming(&image), Some(MAX_BUFFERED_FRAMES));
+            let decoded_before = decoded.load(SeqCst);
             cx.advance_clock(Duration::from_millis(1));
             settle(cx);
             assert_eq!(resident(&image, cx), [index]);
+            // The first redraw also takes the image's first frame from the buffer.
+            assert!(decoded.load(SeqCst) <= decoded_before + 2);
         }
+
+        view.update(cx, |copies, _| copies.image = None);
+        draw(cx);
+        cx.advance_clock(delay + RELEASE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(upcoming(&image), None);
     }
 
     #[crate::test]

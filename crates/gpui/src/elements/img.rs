@@ -172,11 +172,16 @@ fn wake_at_frame_end(state: &mut ImgState, frame_end: Instant, window: &Window, 
     {
         return;
     }
-    let view = window.current_view();
-    let wait = frame_end.saturating_duration_since(cx.background_executor().now());
+    let view = window.rendered_view();
+    let executor = cx.background_executor();
+    let timer = executor.timer(frame_end.saturating_duration_since(executor.now()));
     let wake = window.spawn(cx, async move |cx| {
-        cx.background_executor().timer(wait).await;
-        cx.update(move |_, cx| cx.notify(view)).ok();
+        timer.await;
+        cx.update(move |window, cx| match view {
+            Some(view) => cx.notify(view),
+            None => window.refresh(),
+        })
+        .ok();
     });
     state.frame_wake = Some((frame_end, wake));
 }
@@ -310,8 +315,7 @@ impl Element for Img {
                                 };
                             }
 
-                            // The frame on screen changes when its time is up. Redraw then, instead
-                            // of asking for a frame at every vsync (`request_animation_frame`).
+                            // Redraw when the frame on screen ends.
                             if let Some(state) = &mut state
                                 && let Some(last_frame_time) = state.last_frame_time
                                 && let Some(frame_end) = last_frame_time
@@ -1281,5 +1285,29 @@ mod tests {
         platform_window.simulate_active_status_change(true);
         window.update(cx, |_, window, _| window.refresh()).unwrap();
         assert!(platform_window.simulate_frame_request(RequestFrameOptions::default()));
+    }
+
+    #[gpui::test]
+    fn animated_images_can_be_drawn_without_a_view(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::from_millis(100));
+        let retained = RenderImage::from_frames([frame().unwrap(), frame().unwrap()]);
+        let streamed =
+            RenderImage::from_animation(0, move || Ok([frame(), frame()].into_iter())).unwrap();
+        for image in [retained, streamed].map(Arc::new) {
+            let mut cx = cx.add_empty_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            let bounds = size(px(10.), px(10.));
+            cx.draw(point(px(0.), px(0.)), bounds, |_, _| {
+                img(ImageSource::Render(image)).id(TEST_IMG_ID).size_full()
+            });
+            cx.run_until_parked();
+
+            let draw_count = cx.platform_window().draw_count();
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert!(cx.platform_window().draw_count() > draw_count);
+        }
     }
 }

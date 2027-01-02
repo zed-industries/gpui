@@ -2982,7 +2982,7 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        match self.rendered_entity_stack.last().copied() {
+        match self.rendered_view() {
             Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
             None => self.on_next_frame(|window, _| window.refresh()),
         }
@@ -6287,7 +6287,12 @@ impl Window {
     /// Get the entity ID for the currently rendering view
     pub fn current_view(&self) -> EntityId {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.rendered_entity_stack.last().copied().unwrap()
+        self.rendered_view().unwrap()
+    }
+
+    /// The view being drawn, or `None` for an element drawn outside of any view.
+    pub(crate) fn rendered_view(&self) -> Option<EntityId> {
+        self.rendered_entity_stack.last().copied()
     }
 
     #[inline]
