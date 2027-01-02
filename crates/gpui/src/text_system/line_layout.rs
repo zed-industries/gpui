@@ -642,6 +642,34 @@ impl<'a> VisualRow<'a> {
             .map_or(self.layout.width, |at| self.layout.glyph(at).position.x);
         (end.min(self.layout.width) - self.start_x()).max(Pixels::ZERO)
     }
+
+    fn alignment_width(self, text: Option<&str>) -> Pixels {
+        let mut width = self.width();
+        let (Some(text), Some(_)) = (text, self.end) else {
+            return width;
+        };
+        let start_x = self.start_x();
+        let mut end_index = self.end_index();
+        // Keep the spaces in the row so caret positions and decoration widths
+        // use their full advance.
+        for glyph in self
+            .runs()
+            .rev()
+            .flat_map(|(_, glyphs)| glyphs.iter().rev())
+        {
+            if glyph.position.x <= start_x
+                || !text
+                    .as_bytes()
+                    .get(glyph.index..end_index)
+                    .is_some_and(|cluster| cluster.iter().all(|&byte| byte == b' '))
+            {
+                break;
+            }
+            width = width.min(glyph.position.x - start_x);
+            end_index = glyph.index;
+        }
+        width
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -865,6 +893,7 @@ impl WrappedLineLayout {
 pub struct PlacedLine<'a> {
     pub(super) layout: &'a LineLayout,
     boundaries: &'a [WrapBoundary],
+    text: Option<&'a str>,
     pub(super) origin: Point<Pixels>,
     pub(super) line_height: Pixels,
     align: TextAlign,
@@ -882,6 +911,7 @@ impl<'a> PlacedLine<'a> {
         Self {
             layout,
             boundaries,
+            text: None,
             origin: Point::default(),
             line_height,
             align,
@@ -894,6 +924,11 @@ impl<'a> PlacedLine<'a> {
         self
     }
 
+    pub(super) fn with_text(mut self, text: &'a str) -> Self {
+        self.text = Some(text);
+        self
+    }
+
     fn row_y(self, ix: usize) -> Pixels {
         self.origin.y + self.line_height * ix
     }
@@ -902,10 +937,11 @@ impl<'a> PlacedLine<'a> {
         VisualRow::rows(self.layout, self.boundaries)
             .enumerate()
             .map(move |(ix, row)| {
+                let remaining_width = || self.available_width - row.alignment_width(self.text);
                 let x = match self.align {
                     TextAlign::Left => self.origin.x,
-                    TextAlign::Center => self.origin.x + (self.available_width - row.width()) / 2.,
-                    TextAlign::Right => self.origin.x + (self.available_width - row.width()),
+                    TextAlign::Center => self.origin.x + remaining_width() / 2.,
+                    TextAlign::Right => self.origin.x + remaining_width(),
                 };
                 PlacedRow {
                     row,

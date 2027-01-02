@@ -4,8 +4,8 @@
 mod example_support;
 
 use gpui::{
-    App, Bounds, Context, FontStyle, FontWeight, StyledText, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    App, Bounds, Context, FontStyle, FontWeight, StyledText, TextAlign, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -82,6 +82,17 @@ impl Render for HelloWorld {
                     (0..1, FontWeight::EXTRA_BOLD.into()),
                     (2..3, FontStyle::Italic.into()),
                 ]),
+            ))
+            .child(div().flex().gap_2().children(
+                [TextAlign::Left, TextAlign::Center, TextAlign::Right].map(|align| {
+                    div()
+                        .w(px(104.))
+                        .border_1()
+                        .border_color(gpui::blue())
+                        .text_size(px(24.))
+                        .text_align(align)
+                        .child("wrap wrap wrap")
+                }),
             ))
     }
 }
