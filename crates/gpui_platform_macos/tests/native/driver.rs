@@ -71,6 +71,27 @@ pub(super) async fn press_key<V: gpui::Render + 'static>(
     }
 }
 
+/// Delivers one repeat of a key that the user is holding down.
+pub(super) async fn repeat_key<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    key_code: u16,
+    characters: &str,
+    characters_ignoring_modifiers: &str,
+    modifiers: NSEventModifierFlags,
+    cx: &mut AsyncApp,
+) {
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let window = view.window().unwrap();
+    let characters = NSString::from_str(characters);
+    let ignoring = NSString::from_str(characters_ignoring_modifiers);
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::default(), modifiers, 0., window.windowNumber(), None, &characters, &ignoring, true, key_code,
+    ).unwrap();
+    window.sendEvent(&event);
+}
+
 pub(super) async fn drag<V: gpui::Render + 'static>(
     handle: WindowHandle<V>,
     start: Point<Pixels>,
