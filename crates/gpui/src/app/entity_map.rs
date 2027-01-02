@@ -178,6 +178,11 @@ impl EntityMap {
 
     #[inline(always)]
     pub(super) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
+        self.read_erased(entity)
+    }
+
+    #[inline(always)]
+    fn read_erased<T: 'static>(&self, entity: &AnyEntity) -> &T {
         self.assert_valid_context(entity);
         self.read_inner(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
@@ -384,6 +389,10 @@ impl AnyEntity {
     #[inline]
     pub fn entity_type(&self) -> TypeId {
         self.entity_type
+    }
+
+    pub(crate) fn read_as<'a, T: 'static>(&self, cx: &'a App) -> Option<&'a T> {
+        (self.entity_type == TypeId::of::<T>()).then(|| cx.entities.read_erased(self))
     }
 
     /// Converts this entity handle into a weak variant, which does not prevent it from being released.

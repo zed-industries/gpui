@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use super::image_cache::ImageCacheScope;
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
@@ -51,7 +52,7 @@ pub struct Div {
     interactivity: ElementBox<Interactivity>,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
     prepaint_listener: Option<ElementBox<PrepaintListener>>,
-    image_cache: Option<ElementBox<dyn ImageCacheProvider>>,
+    image_cache: Option<ElementBox<ImageCacheScope<dyn ImageCacheProvider>>>,
     prepaint_order_fn: Option<ElementBox<PrepaintOrder>>,
 }
 
@@ -68,7 +69,10 @@ impl Div {
 
     /// Add an image cache at the location of this div in the element tree.
     pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
+        self.image_cache = Some(element_box!(
+            ImageCacheScope::new(cache),
+            ImageCacheScope<dyn ImageCacheProvider>
+        ));
         self
     }
 
@@ -169,7 +173,7 @@ impl Element for Div {
         let image_cache = self
             .image_cache
             .as_mut()
-            .map(|provider| provider.provide(window, cx));
+            .map(|scope| scope.resolve(window, cx));
 
         let layout_id = window.with_image_cache(image_cache, |window| {
             self.interactivity.request_layout(
@@ -211,8 +215,8 @@ impl Element for Div {
     ) -> Option<Hitbox> {
         let image_cache = self
             .image_cache
-            .as_mut()
-            .map(|provider| provider.provide(window, cx));
+            .as_ref()
+            .and_then(|scope| scope.cache.clone());
 
         let has_prepaint_listener = self.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
@@ -312,7 +316,7 @@ impl Element for Div {
         let image_cache = self
             .image_cache
             .as_mut()
-            .map(|provider| provider.provide(window, cx));
+            .and_then(|scope| scope.cache.take());
 
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint(

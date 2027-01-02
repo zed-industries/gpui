@@ -103,6 +103,7 @@ struct ViewRecording {
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    image_cache: Option<EntityId>,
     text_style: TextStyle,
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
@@ -133,6 +134,7 @@ impl Window {
                 let cache_key = ViewCacheKey {
                     bounds,
                     content_mask: window.content_mask(),
+                    image_cache: window.current_image_cache().map(|cache| cache.entity_id()),
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
