@@ -279,7 +279,7 @@ pub use platform::{GpuStats, GpuStatsUnsupported};
 pub use platform::{OsMenu, OwnedMenu, OwnedMenuItem, OwnedOsMenu, SystemMenuType};
 #[cfg(any(test, feature = "test-support"))]
 pub use platform::{TestPlatform, TestWindow};
-pub use platform_scheduler::ForegroundSession;
+pub use platform_scheduler::{ForegroundSession, ForegroundSlice, QueuedTurn, SliceTurn};
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

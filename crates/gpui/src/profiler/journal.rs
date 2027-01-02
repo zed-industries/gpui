@@ -1093,6 +1093,24 @@ pub(crate) fn begin_foreground_turn() {
     });
 }
 
+pub(crate) fn check_for_suspend() {
+    with_journal(|journal| journal.detect_suspend());
+}
+
+/// Begins a turn whose poll starts at `start`, without checking for a suspend.
+/// The caller must have checked at `start`, as the end of a poll does.
+///
+/// Returns whether `start` counts as being after the last suspend. It doesn't
+/// if the poll that ended at `start` spanned one.
+pub(crate) fn begin_slice_turn(start: Instant) -> bool {
+    let mut interrupted = false;
+    with_journal(|journal| {
+        journal.begin_turn();
+        interrupted = journal.power_interrupted_since(start);
+    });
+    !interrupted
+}
+
 pub(crate) fn end_foreground_turn() {
     with_journal(|journal| journal.end_turn(journal.clock.now()));
 }

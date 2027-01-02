@@ -762,6 +762,47 @@ pub(crate) fn update_running_task_at(
     });
 }
 
+/// Reads the clock for a poll that starts after something other than a poll, or
+/// the wait for one.
+pub(crate) fn read_clock_before_poll() -> Instant {
+    // Checked first, so that a suspend found here doesn't count against the poll.
+    #[cfg(feature = "profiler")]
+    journal::check_for_suspend();
+    Instant::now()
+}
+
+/// Like [`update_running_task`], for a poll that starts as the one before it
+/// ended, or at the time from [`read_clock_before_poll`].
+#[cfg(feature = "profiler")]
+pub(crate) fn start_slice_poll(
+    spawned: SpawnTime,
+    location: &'static std::panic::Location<'_>,
+    start: Instant,
+) {
+    let start = if journal::begin_slice_turn(start) {
+        start
+    } else {
+        Instant::now()
+    };
+    THREAD_TIMINGS.with(|timings| {
+        timings.lock().update_running_task(spawned, location, start);
+    });
+}
+
+#[cfg(not(feature = "profiler"))]
+#[inline(always)]
+pub(crate) fn start_slice_poll(_: SpawnTime, _: &'static std::panic::Location<'_>, _: Instant) {}
+
+/// Records that the poll begun with [`start_slice_poll`] yielded.
+#[cfg(feature = "profiler")]
+pub(crate) fn save_slice_poll(yielded_at: Instant) {
+    save_task_timing_at(yielded_at);
+}
+
+#[cfg(not(feature = "profiler"))]
+#[inline(always)]
+pub(crate) fn save_slice_poll(_: Instant) {}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
     THREAD_TIMINGS.with(|timings| {
@@ -1810,7 +1851,7 @@ impl FrameTimingCollector {
     }
 }
 
-#[cfg(all(test, feature = "bench-support"))]
+#[cfg(all(test, feature = "profiler"))]
 pub(crate) use tests::TraceTestGuard;
 
 #[cfg(all(test, feature = "profiler"))]

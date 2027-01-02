@@ -28,7 +28,7 @@ use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
     Coalesced, ForegroundExecutor, ForegroundSession, PlatformDispatcher, Priority,
-    RunnableVariant, ThreadPriority, WakeStatus, scheduler::ParkGuard,
+    RunnableVariant, SliceTurn, ThreadPriority, scheduler::ParkGuard,
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
@@ -116,40 +116,26 @@ impl ForegroundQueue {
         pump_events: impl FnOnce(),
         after_empty_pop: impl FnOnce(),
     ) {
-        let start = Instant::now();
         let mut after_empty_pop = Some(after_empty_pop);
+        let mut slice = self.session.slice(budget);
         loop {
-            if start.elapsed() >= budget {
-                log::debug!("foreground task timeout reached");
-                break;
-            }
-            match self.run_next_turn(&mut after_empty_pop) {
-                NextTurn::Ran => {}
-                NextTurn::Yielded => break,
-                NextTurn::Empty => return,
+            let turn = slice.turn_with(|turn| {
+                if !turn.run()
+                    && let Some(after_empty_pop) = after_empty_pop.take()
+                {
+                    after_empty_pop();
+                }
+            });
+            match turn {
+                SliceTurn::Ran => {}
+                SliceTurn::Yielded => break,
+                SliceTurn::Empty => return,
             }
         }
 
         pump_events();
         if !self.quit_posted.get() {
             self.session.rearm_or_wake();
-        }
-    }
-
-    fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> NextTurn {
-        if self.session.turn() {
-            return NextTurn::Ran;
-        }
-
-        if let Some(enqueue) = after_empty_pop.take() {
-            enqueue();
-        }
-
-        match self.session.rearm_wake() {
-            WakeStatus::Rearmed => NextTurn::Empty,
-            WakeStatus::MoreWork if self.session.turn() => NextTurn::Ran,
-            WakeStatus::MoreWork => NextTurn::Empty,
-            WakeStatus::Yielded => NextTurn::Yielded,
         }
     }
 
@@ -161,14 +147,6 @@ impl ForegroundQueue {
         self.session.resume_yielded();
         while start.elapsed() < budget && self.session.turn() {}
     }
-}
-
-enum NextTurn {
-    Ran,
-    /// Only tasks that yielded to the message loop are left.
-    Yielded,
-    /// The next wake is armed.
-    Empty,
 }
 
 struct WindowsDispatcher {

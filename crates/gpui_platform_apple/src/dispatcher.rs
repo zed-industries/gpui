@@ -11,7 +11,7 @@ use core_foundation_sys::{
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use gpui::{
     ActivityGuard, BackgroundExecutor, Coalesced, ForegroundExecutor, ForegroundSession,
-    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, WakeStatus,
+    PlatformDispatcher, Priority, RunnableVariant, SliceTurn, ThreadPriority,
 };
 use gpui_util::ResultExt;
 use mach2::{
@@ -36,7 +36,7 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Half of a 120 Hz ProMotion frame, leaving headroom for `CADisplayLink` frame
@@ -450,32 +450,6 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_turn(session: &ForegroundSession<Coalesced>) -> bool {
-    // Drain each turn's temporary Objective-C objects before the next turn in a
-    // coalesced burst runs, matching per-task GCD main-queue dispatch.
-    autoreleasepool(|_| session.turn())
-}
-
-enum NextTurn {
-    Ran,
-    /// Only tasks that yielded to the run loop are left.
-    Yielded,
-    /// The next wake is armed.
-    Empty,
-}
-
-fn run_next_turn(session: &ForegroundSession<Coalesced>) -> NextTurn {
-    if run_turn(session) {
-        return NextTurn::Ran;
-    }
-    match session.rearm_wake() {
-        WakeStatus::Rearmed => NextTurn::Empty,
-        WakeStatus::MoreWork if run_turn(session) => NextTurn::Ran,
-        WakeStatus::MoreWork => NextTurn::Empty,
-        WakeStatus::Yielded => NextTurn::Yielded,
-    }
-}
-
 extern "C" fn perform_foreground_turns(info: *const c_void) {
     debug_assert!(NSThread::isMainThread_class());
     // SAFETY: `CFRunLoop` only invokes `perform` while this source is valid, and
@@ -494,16 +468,17 @@ extern "C" fn perform_foreground_turns(info: *const c_void) {
         }
     });
 
-    let start = Instant::now();
+    let mut slice = session.slice(entry.slice_budget);
     loop {
-        match run_next_turn(&session) {
-            NextTurn::Ran => {}
-            NextTurn::Yielded => break,
-            NextTurn::Empty => return,
-        }
-        if start.elapsed() >= entry.slice_budget {
-            log::debug!("foreground task slice budget reached");
-            break;
+        // Drain each turn's temporary Objective-C objects before the next turn in a
+        // coalesced burst runs, matching per-task GCD main-queue dispatch.
+        let turn = slice.turn_with(|turn| {
+            autoreleasepool(|_| turn.run());
+        });
+        match turn {
+            SliceTurn::Ran => {}
+            SliceTurn::Yielded => break,
+            SliceTurn::Empty => return,
         }
     }
     session.rearm_or_wake();

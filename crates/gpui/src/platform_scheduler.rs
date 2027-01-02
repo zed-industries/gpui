@@ -4,7 +4,7 @@ use gpui_scheduler::{
     NextIdleTurn, NotifyMode, ParkGuard, PerTurn, Priority, Runnable, Scheduler, SystemTime, Timer,
     TurnKind, WakeStatus,
 };
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 /// Owns the main thread's local futures and runs turns with GPUI task profiling.
 ///
@@ -64,8 +64,9 @@ impl ForegroundSession<Coalesced> {
     /// notifications until [`Self::rearm_wake`] re-arms them.
     ///
     /// `wake` is called from whichever thread queues work while no wake is in
-    /// flight. The platform's event loop answers it by calling [`Self::turn`]
-    /// on this thread until it returns `false`, then [`Self::rearm_wake`], or
+    /// flight. The platform's event loop answers it with a [`Self::slice`] on
+    /// this thread. An event loop that takes single turns instead calls
+    /// [`Self::turn`] until it returns `false`, then [`Self::rearm_wake`], or
     /// [`Self::rearm_or_wake`] to yield with turns still queued.
     ///
     /// A task that wakes itself while it is being polled yields to the event
@@ -82,6 +83,18 @@ impl ForegroundSession<Coalesced> {
     ) -> Self {
         let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher));
         Self::from_session(LocalSession::with_wake(scheduler, wake))
+    }
+
+    /// Starts a slice, in which the event loop runs turns for about `budget`
+    /// before it handles other events.
+    pub fn slice(&self, budget: Duration) -> ForegroundSlice<'_> {
+        let now = crate::profiler::read_clock_before_poll();
+        ForegroundSlice {
+            session: self,
+            ends_at: now.checked_add(budget),
+            now,
+            out_of_time: false,
+        }
     }
 
     /// Lets turns take the tasks that yielded, for an event loop that has had a
@@ -140,6 +153,115 @@ impl<M: NotifyMode> ForegroundSession<M> {
     /// sessions. [`Task::fallible`](crate::Task::fallible) resolves to `None`.
     pub fn close(&self) {
         self.session.close_at_exit();
+    }
+}
+
+/// Consecutive turns of a [`ForegroundSession`] in one pass of the event loop.
+///
+/// Each turn is taken to start when the previous one ended, so that a turn
+/// reads the clock only once. Call [`Self::did_other_work`] after doing anything
+/// else between two turns.
+pub struct ForegroundSlice<'a> {
+    session: &'a ForegroundSession<Coalesced>,
+    /// `None` if the budget is too long to ever run out.
+    ends_at: Option<Instant>,
+    /// When the slice last read the clock.
+    now: Instant,
+    out_of_time: bool,
+}
+
+/// What [`ForegroundSlice::turn`] did.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceTurn {
+    /// A turn ran, and the slice may have another.
+    Ran,
+    /// The slice is over, with no wake armed. Its budget is used up or only
+    /// tasks that yielded to the event loop are left. Call
+    /// [`ForegroundSession::rearm_or_wake`] to continue after the next pass of
+    /// the event loop.
+    Yielded,
+    /// The slice is over, as no work is left. The next wake is armed.
+    Empty,
+}
+
+impl ForegroundSlice<'_> {
+    /// Runs the next turn, if the slice has one. The first turn runs however
+    /// small the budget is.
+    pub fn turn(&mut self) -> SliceTurn {
+        self.turn_with(|turn| {
+            turn.run();
+        })
+    }
+
+    /// Like [`Self::turn`], with `around` called to run the turn. The time
+    /// `around` takes counts as part of the task's poll.
+    ///
+    /// `around` is called again if work arrives just as the session runs out.
+    pub fn turn_with(&mut self, mut around: impl FnMut(QueuedTurn<'_>)) -> SliceTurn {
+        if self.out_of_time {
+            log::debug!("foreground task slice budget reached");
+            return SliceTurn::Yielded;
+        }
+        if self.try_turn(&mut around) {
+            return SliceTurn::Ran;
+        }
+        match self.session.rearm_wake() {
+            WakeStatus::Rearmed => SliceTurn::Empty,
+            WakeStatus::MoreWork if self.try_turn(&mut around) => SliceTurn::Ran,
+            WakeStatus::MoreWork => SliceTurn::Empty,
+            WakeStatus::Yielded => SliceTurn::Yielded,
+        }
+    }
+
+    /// Keeps the time since the last turn out of the next task's poll. It still
+    /// counts towards the budget.
+    pub fn did_other_work(&mut self) {
+        self.set_now(crate::profiler::read_clock_before_poll());
+    }
+
+    fn set_now(&mut self, now: Instant) {
+        self.now = now;
+        self.out_of_time = self.ends_at.is_some_and(|ends_at| now >= ends_at);
+    }
+
+    fn try_turn(&mut self, around: &mut impl FnMut(QueuedTurn<'_>)) -> bool {
+        let started = Cell::new(false);
+        let turn = QueuedTurn {
+            session: self.session,
+            starts_at: self.now,
+            started: &started,
+        };
+        // Also runs if the poll or `around` unwinds.
+        let _end_poll = gpui_util::defer(|| {
+            if started.get() {
+                self.set_now(Instant::now());
+                crate::profiler::save_slice_poll(self.now);
+            }
+        });
+        around(turn);
+        started.get()
+    }
+}
+
+/// A turn that [`ForegroundSlice::turn_with`] hands out to be run.
+pub struct QueuedTurn<'a> {
+    session: &'a ForegroundSession<Coalesced>,
+    starts_at: Instant,
+    started: &'a Cell<bool>,
+}
+
+impl QueuedTurn<'_> {
+    /// Runs the turn, returning `false` if no task was ready for it.
+    pub fn run(self) -> bool {
+        self.session.session.turn_with(|metadata| {
+            crate::profiler::start_slice_poll(
+                metadata.spawned(),
+                metadata.location(),
+                self.starts_at,
+            );
+            self.started.set(true);
+        })
     }
 }
 
@@ -858,5 +980,149 @@ mod tests {
             )),
             "expected an Idle boundary once the active session's inbox is empty, got {after_second:?}"
         );
+    }
+
+    fn coalesced_session() -> (ForegroundSession<Coalesced>, Rc<dyn Fn() -> usize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let session = ForegroundSession::with_wake(Arc::new(SmokeDispatcher::default()), {
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, SeqCst);
+            }
+        });
+        (session, Rc::new(move || wakes.swap(0, SeqCst)))
+    }
+
+    #[test]
+    fn a_slice_ends_when_it_runs_out_of_work_or_time() {
+        let (session, take_wakes) = coalesced_session();
+        let executor = session.executor();
+        let spawn = || executor.spawn(async {}).detach();
+
+        spawn();
+        spawn();
+        assert_eq!(take_wakes(), 1);
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Empty);
+        assert_eq!(take_wakes(), 0);
+
+        // The empty slice armed the next wake. Without a budget, one turn runs.
+        spawn();
+        spawn();
+        assert_eq!(take_wakes(), 1);
+        let mut slice = session.slice(Duration::ZERO);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Yielded);
+        assert_eq!(session.pending_turns(), 1);
+        assert_eq!(take_wakes(), 0);
+        session.rearm_or_wake();
+        assert_eq!(take_wakes(), 1);
+
+        // Work that arrives just as the session runs out still gets a turn.
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        let mut ran = Vec::new();
+        let turn = slice.turn_with(|turn| {
+            let first = ran.is_empty();
+            ran.push(turn.run());
+            if first {
+                spawn();
+            }
+        });
+        assert_eq!(turn, SliceTurn::Ran);
+        assert_eq!(ran, [false, true]);
+        assert_eq!(slice.turn(), SliceTurn::Empty);
+
+        // A task that yields waits for the event loop, whatever the budget.
+        executor.spawn(crate::yield_now()).detach();
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Yielded);
+        session.rearm_or_wake();
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Empty);
+    }
+
+    #[test]
+    #[cfg(feature = "profiler")]
+    fn polls_in_a_slice_are_timed_back_to_back() {
+        use crate::{TasksIncluded, profiler};
+        const WORK: Duration = Duration::from_millis(2);
+
+        let _guard = profiler::TraceTestGuard::new();
+        let _trace = profiler::trace_scope();
+        let (session, _) = coalesced_session();
+        let executor = session.executor();
+        for _ in 0..4 {
+            executor.spawn(async {}).detach();
+        }
+
+        let mut slice = session.slice(Duration::MAX);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        // What is done around a turn is part of it, like draining the objects
+        // that the task left in an autorelease pool.
+        let turn = slice.turn_with(|turn| {
+            assert!(turn.run());
+            std::thread::sleep(WORK);
+        });
+        assert_eq!(turn, SliceTurn::Ran);
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+        std::thread::sleep(WORK);
+        slice.did_other_work();
+        assert_eq!(slice.turn(), SliceTurn::Ran);
+
+        let timings = profiler::get_current_thread_task_timings(TasksIncluded::OnlyCompleted);
+        let [first, second, third, fourth] = timings.timings[..] else {
+            panic!("expected four polls, got {timings:?}");
+        };
+        assert_eq!(second.start, first.end.0);
+        assert!(second.poll_duration() >= WORK);
+        assert_eq!(third.start, second.end.0);
+        assert!(fourth.start - third.end.0 >= WORK);
+    }
+
+    #[test]
+    #[cfg(feature = "profiler")]
+    fn a_suspend_drops_only_the_poll_it_happened_in() {
+        use crate::profiler::journal::{
+            ForegroundEvent, ForegroundJournalEntry, advance_test_suspended_time,
+            install_test_foreground_journal, test_executor,
+        };
+        // Long enough for the journal to record the poll by itself.
+        const POLL: Duration = Duration::from_millis(1);
+        const SUSPEND: Duration = Duration::from_secs(2);
+
+        let (journal, _guard) = install_test_foreground_journal(32, 4, test_executor().0);
+        let mut collector = journal.collector();
+        let (session, _) = coalesced_session();
+        let executor = session.executor();
+        let poll = || async { std::thread::sleep(POLL) };
+        executor.spawn(poll()).detach();
+        executor
+            .spawn(async {
+                std::thread::sleep(POLL);
+                advance_test_suspended_time(SUSPEND);
+            })
+            .detach();
+        executor.spawn(poll()).detach();
+
+        // A suspend before the slice doesn't count against its first poll.
+        advance_test_suspended_time(SUSPEND);
+        let mut slice = session.slice(Duration::MAX);
+        let mut recorded = Vec::new();
+        while slice.turn() == SliceTurn::Ran {
+            let entries = collector.collect_unseen().entries;
+            recorded.push(entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::Event(ForegroundEvent::TaskPoll(_))
+                )
+            }));
+        }
+        assert_eq!(recorded, [true, false, true]);
     }
 }

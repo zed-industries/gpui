@@ -31,7 +31,7 @@ use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
     ClipboardReadError, Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession,
     GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, SliceTurn, Task,
     WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -201,11 +201,17 @@ impl LinuxCommon {
                     let common = common.clone();
                     let session = session.clone();
                     loop_handle.insert_idle(move |_| {
-                        let start = Instant::now();
-                        while start.elapsed() < FOREGROUND_SLICE_BUDGET && session.turn() {
+                        let mut slice = session.slice(FOREGROUND_SLICE_BUDGET);
+                        loop {
+                            match slice.turn() {
+                                SliceTurn::Ran => {}
+                                SliceTurn::Yielded => break,
+                                SliceTurn::Empty => return,
+                            }
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
+                                slice.did_other_work();
                             }
                         }
                         session.rearm_or_wake();

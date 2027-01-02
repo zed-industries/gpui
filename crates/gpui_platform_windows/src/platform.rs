@@ -2085,7 +2085,7 @@ mod tests {
             assert!(take_wake().is_none());
         });
         assert!(yielded);
-        assert_eq!(completed.get(), 2);
+        assert_eq!(completed.get(), 3);
         assert!(take_wake().is_some());
         assert!(take_wake().is_none());
 
