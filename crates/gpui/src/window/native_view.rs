@@ -204,17 +204,24 @@ impl Element for NativeViewElement {
             return None;
         }
         // The view is only where it is painted first, so only the first visible
-        // occurrence in paint order blocks mouse input. An occurrence that is
-        // clipped away paints nothing and doesn't count as the first.
+        // occurrence in paint order blocks mouse input and receives shortcuts.
+        // An occurrence that is clipped away paints nothing and doesn't count
+        // as the first.
         let is_visible = !bounds.intersect(&window.content_mask().bounds).is_empty();
         let hitbox_index = window.rendered_frame.records.current().hitboxes.len();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        if is_visible {
-            window
-                .rendered_frame
-                .records
-                .push_native_view_hitbox(state.id, hitbox_index);
-        }
+        let focus_node = window
+            .rendered_frame
+            .dispatch_tree
+            .active_node_id()
+            .and_then(|node| window.rendered_frame.dispatch_tree.parent_node_id(node));
+        window.rendered_frame.records.push_native_view_hitbox(
+            state.id,
+            hitbox_index,
+            state.focus_handle.id,
+            focus_node,
+            is_visible,
+        );
         Some(hitbox)
     }
 
@@ -920,7 +927,637 @@ mod tests {
         assert_eq!(unmark_count, 1);
     }
 
-    actions!(native_view_tests, [Reserved, Ordinary]);
+    #[gpui::test]
+    fn shortcuts_follow_the_visible_occurrence(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-r", First, Some("First")),
+                KeyBinding::new("cmd-r", Second, Some("Second")),
+                KeyBinding::new("cmd-1", Reserved, Some("First")),
+                KeyBinding::new("cmd-2", Reserved, Some("Second")),
+            ]);
+        });
+
+        struct Pair {
+            view: NativeView,
+            first_focus: FocusHandle,
+            second_focus: FocusHandle,
+            show_first: bool,
+            actions: Vec<&'static str>,
+        }
+
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .when(self.show_first, |this| {
+                        this.child(
+                            div()
+                                .track_focus(&self.first_focus)
+                                .key_context("First")
+                                .on_action(cx.listener(|this, _: &First, _, _| {
+                                    this.actions.push("first");
+                                }))
+                                .on_action(cx.listener(|this, _: &Reserved, _, _| {
+                                    this.actions.push("reserved-first");
+                                }))
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size(px(100.))
+                                .child(self.view.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .track_focus(&self.second_focus)
+                            .key_context("Second")
+                            .on_action(cx.listener(|this, _: &Second, _, _| {
+                                this.actions.push("second");
+                            }))
+                            .on_action(cx.listener(|this, _: &Reserved, _, _| {
+                                this.actions.push("reserved-second");
+                            }))
+                            .absolute()
+                            .top_0()
+                            .left(px(200.))
+                            .size(px(100.))
+                            .child(self.view.clone()),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|window, cx| Pair {
+            view: new_native_view(window, cx),
+            first_focus: cx.focus_handle(),
+            second_focus: cx.focus_handle(),
+            show_first: true,
+            actions: Vec::new(),
+        });
+        let platform_window = cx.platform().expect_window(window.into());
+        let id = window
+            .update(cx, |pair, window, cx| {
+                pair.view.reserve_action::<Reserved>();
+                window.focus(&pair.view.focus_handle(cx), cx);
+                pair.view.0.id
+            })
+            .unwrap();
+        cx.run_frame();
+
+        let press = |keystroke: &'static str| KeyDownEvent {
+            keystroke: Keystroke::parse(keystroke).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let take_actions = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |pair, _, _| std::mem::take(&mut pair.actions))
+                .unwrap()
+        };
+
+        // Both occurrences are painted: mouse hit-testing, focus containment,
+        // reserved keys, and shortcuts all follow the first occurrence.
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(50.), px(50.))),
+            Some(id)
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(250.), px(50.))),
+            None
+        );
+        window
+            .update(cx, |pair, window, cx| {
+                assert!(pair.first_focus.contains_focused(window, cx));
+                assert!(!pair.second_focus.contains_focused(window, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        assert_eq!(take_actions(cx), ["first"]);
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-1")));
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-2")));
+        assert_eq!(take_actions(cx), ["reserved-first"]);
+
+        // Removing the first occurrence moves visibility, hit-testing, and
+        // shortcuts to the remaining occurrence.
+        window
+            .update(cx, |pair, _, cx| {
+                pair.show_first = false;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(50.), px(50.))),
+            None
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(250.), px(50.))),
+            Some(id)
+        );
+        window
+            .update(cx, |pair, window, cx| {
+                assert!(!pair.first_focus.contains_focused(window, cx));
+                assert!(pair.second_focus.contains_focused(window, cx));
+            })
+            .unwrap();
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        assert_eq!(take_actions(cx), ["second"]);
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-1")));
+        assert!(platform_window.simulate_key_down_before_native_view(press("cmd-2")));
+        assert_eq!(take_actions(cx), ["reserved-second"]);
+
+        // Adding the first occurrence back moves shortcuts back to it.
+        window
+            .update(cx, |pair, _, cx| {
+                pair.show_first = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        assert_eq!(take_actions(cx), ["first"]);
+    }
+
+    #[gpui::test]
+    fn shortcuts_skip_invisible_and_clipped_first_occurrence(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-r", First, Some("First")),
+                KeyBinding::new("cmd-r", Second, Some("Second")),
+                KeyBinding::new("cmd-r", Third, Some("Third")),
+            ]);
+        });
+
+        enum FirstMode {
+            Invisible,
+            Clipped,
+        }
+
+        struct Triple {
+            view: NativeView,
+            mode: FirstMode,
+            actions: Vec<&'static str>,
+        }
+
+        impl Render for Triple {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let first = match self.mode {
+                    FirstMode::Invisible => div()
+                        .key_context("First")
+                        .on_action(cx.listener(|this, _: &First, _, _| {
+                            this.actions.push("first");
+                        }))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(100.))
+                        .invisible()
+                        .child(self.view.clone()),
+                    FirstMode::Clipped => div()
+                        .key_context("First")
+                        .on_action(cx.listener(|this, _: &First, _, _| {
+                            this.actions.push("first");
+                        }))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(100.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(200.))
+                                .size(px(100.))
+                                .child(self.view.clone()),
+                        ),
+                };
+                // First is hidden/clipped, Second is the first visible occurrence,
+                // and Third is a later visible duplicate. Neither `.first()` nor
+                // `.last()` in the dispatch tree resolves to Second.
+                div()
+                    .size_full()
+                    .child(first)
+                    .child(
+                        div()
+                            .key_context("Second")
+                            .on_action(cx.listener(|this, _: &Second, _, _| {
+                                this.actions.push("second");
+                            }))
+                            .absolute()
+                            .top_0()
+                            .left(px(200.))
+                            .size(px(100.))
+                            .child(self.view.clone()),
+                    )
+                    .child(
+                        div()
+                            .key_context("Third")
+                            .on_action(cx.listener(|this, _: &Third, _, _| {
+                                this.actions.push("third");
+                            }))
+                            .absolute()
+                            .top_0()
+                            .left(px(400.))
+                            .size(px(100.))
+                            .child(self.view.clone()),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|window, cx| Triple {
+            view: new_native_view(window, cx),
+            mode: FirstMode::Invisible,
+            actions: Vec::new(),
+        });
+        let platform_window = cx.platform().expect_window(window.into());
+        let id = window
+            .update(cx, |triple, window, cx| {
+                window.focus(&triple.view.focus_handle(cx), cx);
+                triple.view.0.id
+            })
+            .unwrap();
+        cx.run_frame();
+
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(50.), px(50.))),
+            None
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(250.), px(50.))),
+            Some(id)
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(450.), px(50.))),
+            None
+        );
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        let actions = window
+            .update(cx, |triple, _, _| std::mem::take(&mut triple.actions))
+            .unwrap();
+        assert_eq!(actions, ["second"]);
+
+        window
+            .update(cx, |triple, _, cx| {
+                triple.mode = FirstMode::Clipped;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(50.), px(50.))),
+            None
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(250.), px(50.))),
+            Some(id)
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(450.), px(50.))),
+            None
+        );
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        let actions = window
+            .update(cx, |triple, _, _| std::mem::take(&mut triple.actions))
+            .unwrap();
+        assert_eq!(actions, ["second"]);
+    }
+
+    #[gpui::test]
+    fn shortcuts_follow_visible_occurrence_with_cached_views(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-r", First, Some("First")),
+                KeyBinding::new("cmd-r", Second, Some("Second")),
+            ]);
+        });
+
+        struct CachedSlot {
+            view: NativeView,
+            context: &'static str,
+            left: Pixels,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedSlot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .key_context(self.context)
+                    .absolute()
+                    .top_0()
+                    .left(self.left)
+                    .size(px(100.))
+                    .child(self.view.clone())
+            }
+        }
+
+        // Case 1: dynamic first occurrence + cached second occurrence.
+        struct DynamicFirstHost {
+            view: NativeView,
+            cached_second: Entity<CachedSlot>,
+            show_first: bool,
+            actions: Vec<&'static str>,
+        }
+
+        impl Render for DynamicFirstHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .on_action(cx.listener(|this, _: &First, _, _| {
+                        this.actions.push("first");
+                    }))
+                    .on_action(cx.listener(|this, _: &Second, _, _| {
+                        this.actions.push("second");
+                    }))
+                    .child(div().when(self.show_first, |this| {
+                        this.child(
+                            div()
+                                .key_context("First")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size(px(100.))
+                                .child(self.view.clone()),
+                        )
+                    }))
+                    .child(
+                        self.cached_second
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        let second_renders = Rc::new(Cell::new(0));
+        let window1 = cx.add_window({
+            let second_renders = second_renders.clone();
+            move |window, cx| {
+                let view = new_native_view(window, cx);
+                window.focus(&view.focus_handle(cx), cx);
+                let cached_second = cx.new({
+                    let view = view.clone();
+                    move |_| CachedSlot {
+                        view,
+                        context: "Second",
+                        left: px(200.),
+                        renders: second_renders,
+                    }
+                });
+                DynamicFirstHost {
+                    view,
+                    cached_second,
+                    show_first: true,
+                    actions: Vec::new(),
+                }
+            }
+        });
+        let platform1 = cx.platform().expect_window(window1.into());
+        let id1 = window1.update(cx, |host, _, _| host.view.0.id).unwrap();
+        cx.run_frame();
+        assert_eq!(second_renders.get(), 1);
+        assert_eq!(
+            platform1.hit_test_native_view(point(px(50.), px(50.))),
+            Some(id1)
+        );
+        cx.simulate_keystrokes(window1.into(), "cmd-r");
+        assert_eq!(
+            window1
+                .update(cx, |host, _, _| std::mem::take(&mut host.actions))
+                .unwrap(),
+            ["first"]
+        );
+        // The first keystroke switches input modality from mouse to keyboard,
+        // scheduling one full refresh; settle it so subsequent toggles reuse
+        // the cached view without re-rendering.
+        cx.run_frame();
+        let baseline_renders = second_renders.get();
+
+        for (show_first, expected_action, expected_pos) in [
+            (false, "second", point(px(250.), px(50.))),
+            (true, "first", point(px(50.), px(50.))),
+            (false, "second", point(px(250.), px(50.))),
+        ] {
+            window1
+                .update(cx, |host, _, cx| {
+                    host.show_first = show_first;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_frame();
+            assert_eq!(
+                second_renders.get(),
+                baseline_renders,
+                "cached second view should reuse prepaint"
+            );
+            assert_eq!(platform1.hit_test_native_view(expected_pos), Some(id1));
+            cx.simulate_keystrokes(window1.into(), "cmd-r");
+            let actions = window1
+                .update(cx, |host, _, _| std::mem::take(&mut host.actions))
+                .unwrap();
+            assert_eq!(actions, [expected_action]);
+        }
+
+        // Case 2: cached first occurrence + redrawn dynamic second occurrence.
+        struct CachedFirstHost {
+            view: NativeView,
+            cached_first: Entity<CachedSlot>,
+            show_first: bool,
+            redraws: usize,
+            actions: Vec<&'static str>,
+        }
+
+        impl Render for CachedFirstHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .on_action(cx.listener(|this, _: &First, _, _| {
+                        this.actions.push("first");
+                    }))
+                    .on_action(cx.listener(|this, _: &Second, _, _| {
+                        this.actions.push("second");
+                    }))
+                    .child(div().when(self.show_first, |this| {
+                        this.child(
+                            self.cached_first
+                                .clone()
+                                .cached(crate::StyleRefinement::default().size_full()),
+                        )
+                    }))
+                    .child(
+                        div()
+                            .key_context("Second")
+                            .absolute()
+                            .top(px(self.redraws as f32))
+                            .left(px(200.))
+                            .size(px(100.))
+                            .child(self.view.clone()),
+                    )
+            }
+        }
+
+        let first_renders = Rc::new(Cell::new(0));
+        let window2 = cx.add_window({
+            let first_renders = first_renders.clone();
+            move |window, cx| {
+                let view = new_native_view(window, cx);
+                window.focus(&view.focus_handle(cx), cx);
+                let cached_first = cx.new({
+                    let view = view.clone();
+                    move |_| CachedSlot {
+                        view,
+                        context: "First",
+                        left: px(0.),
+                        renders: first_renders,
+                    }
+                });
+                CachedFirstHost {
+                    view,
+                    cached_first,
+                    show_first: true,
+                    redraws: 0,
+                    actions: Vec::new(),
+                }
+            }
+        });
+        cx.run_frame();
+        assert_eq!(first_renders.get(), 1);
+
+        cx.simulate_keystrokes(window2.into(), "cmd-r");
+        assert_eq!(
+            window2
+                .update(cx, |host, _, _| std::mem::take(&mut host.actions))
+                .unwrap(),
+            ["first"]
+        );
+        cx.run_frame();
+        let baseline_first_renders = first_renders.get();
+
+        // Redrawing the dynamic second occurrence while reusing the cached first
+        // occurrence must keep shortcuts on the cached first occurrence.
+        window2
+            .update(cx, |host, _, cx| {
+                host.redraws += 1;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(
+            first_renders.get(),
+            baseline_first_renders,
+            "cached first view should reuse prepaint"
+        );
+        cx.simulate_keystrokes(window2.into(), "cmd-r");
+        assert_eq!(
+            window2
+                .update(cx, |host, _, _| std::mem::take(&mut host.actions))
+                .unwrap(),
+            ["first"]
+        );
+
+        // Removing the cached first occurrence moves shortcuts to the second.
+        window2
+            .update(cx, |host, _, cx| {
+                host.show_first = false;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        cx.simulate_keystrokes(window2.into(), "cmd-r");
+        assert_eq!(
+            window2
+                .update(cx, |host, _, _| std::mem::take(&mut host.actions))
+                .unwrap(),
+            ["second"]
+        );
+    }
+
+    #[gpui::test]
+    fn shortcuts_follow_paint_order_across_deferred_rounds(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-r", First, Some("First")),
+                KeyBinding::new("cmd-r", Second, Some("Second")),
+            ]);
+        });
+
+        struct DeferredPair {
+            view: NativeView,
+            actions: Vec<&'static str>,
+        }
+
+        impl Render for DeferredPair {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // Round 1 prepaints the priority-1 deferred draw ("First"), and
+                // Round 2 prepaints the nested priority-20 deferred draw ("Second"),
+                // so "Second" is last in the dispatch tree while "First" paints first.
+                let first_tile = div()
+                    .key_context("First")
+                    .on_action(cx.listener(|this, _: &First, _, _| {
+                        this.actions.push("first");
+                    }))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(100.))
+                    .child(self.view.clone());
+                let second_tile = div()
+                    .key_context("Second")
+                    .on_action(cx.listener(|this, _: &Second, _, _| {
+                        this.actions.push("second");
+                    }))
+                    .absolute()
+                    .top_0()
+                    .left(px(200.))
+                    .size(px(100.))
+                    .child(self.view.clone());
+
+                div()
+                    .size_full()
+                    .child(crate::deferred(
+                        div()
+                            .size_full()
+                            .child(crate::deferred(second_tile).priority(20)),
+                    ))
+                    .child(crate::deferred(first_tile).priority(1))
+            }
+        }
+
+        let window = cx.add_window(|window, cx| DeferredPair {
+            view: new_native_view(window, cx),
+            actions: Vec::new(),
+        });
+        let platform_window = cx.platform().expect_window(window.into());
+        let id = window
+            .update(cx, |pair, window, cx| {
+                window.focus(&pair.view.focus_handle(cx), cx);
+                pair.view.0.id
+            })
+            .unwrap();
+        cx.run_frame();
+
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(50.), px(50.))),
+            Some(id)
+        );
+        assert_eq!(
+            platform_window.hit_test_native_view(point(px(250.), px(50.))),
+            None
+        );
+        cx.simulate_keystrokes(window.into(), "cmd-r");
+        let actions = window
+            .update(cx, |pair, _, _| std::mem::take(&mut pair.actions))
+            .unwrap();
+        assert_eq!(actions, ["first"]);
+    }
+
+    actions!(
+        native_view_tests,
+        [Reserved, Ordinary, First, Second, Third]
+    );
 
     struct TestView {
         native_view: NativeView,

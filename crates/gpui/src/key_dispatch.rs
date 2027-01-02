@@ -74,6 +74,9 @@ pub(crate) struct DispatchTree {
     /// Nodes freed by dropped frame records, reused before growing `nodes`.
     free_nodes: Vec<usize>,
     focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
+    /// Per-frame focus target overrides chosen after painting (for example, the
+    /// visible occurrence of a [`crate::NativeView`] painted more than once).
+    preferred_focus_nodes: FxHashMap<FocusId, DispatchNodeId>,
     view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
     /// Focus, view, and reparent updates recorded during the in-progress frame and
     /// published at end-of-frame sweep so prepaint queries see the committed tree.
@@ -161,6 +164,18 @@ impl DispatchTree {
                 assert!(!is_free[node.0], "focus points to freed node {}", node.0);
                 assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
             }
+        }
+        for (&id, &node) in &self.preferred_focus_nodes {
+            assert!(
+                !is_free[node.0],
+                "preferred focus points to freed node {}",
+                node.0
+            );
+            assert_eq!(
+                self.node(node).focus_id,
+                Some(id),
+                "stale preferred focus lookup"
+            );
         }
         for (&id, nodes) in &self.view_node_ids {
             assert!(!nodes.is_empty(), "empty view lookup entry");
@@ -287,6 +302,7 @@ impl DispatchTree {
             root_node: None,
             free_nodes: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
+            preferred_focus_nodes: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             pending_updates: Vec::new(),
             keymap,
@@ -460,6 +476,9 @@ impl DispatchTree {
             };
             if let Some(focus_id) = node.focus_id {
                 Self::remove_lookup_entry(&mut self.focusable_node_ids, &focus_id, id);
+                if self.preferred_focus_nodes.get(&focus_id) == Some(&id) {
+                    self.preferred_focus_nodes.remove(&focus_id);
+                }
             }
             if let Some(view_id) = node.view_id {
                 Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
@@ -518,6 +537,10 @@ impl DispatchTree {
             self.focusable_node_ids.get(&child),
         ) else {
             return false;
+        };
+        let child_nodes: &[DispatchNodeId] = match self.preferred_focus_nodes.get(&child) {
+            Some(node) => std::slice::from_ref(node),
+            None => child_nodes.as_slice(),
         };
         for &child_node_id in child_nodes {
             let mut current_node_id = Some(child_node_id);
@@ -812,7 +835,33 @@ impl DispatchTree {
         &mut self.nodes[active_node_id.0]
     }
 
+    pub(crate) fn parent_node_id(&self, node_id: DispatchNodeId) -> Option<DispatchNodeId> {
+        self.nodes.get(node_id.0).and_then(|node| node.parent)
+    }
+
+    pub(crate) fn clear_preferred_focus_nodes(&mut self) {
+        self.preferred_focus_nodes.clear();
+    }
+
+    /// Sets focus targets chosen after painting (such as the visible occurrence
+    /// of a native view painted more than once) so focus queries and key
+    /// dispatch resolve to those nodes.
+    pub(crate) fn set_preferred_focus_nodes(
+        &mut self,
+        entries: impl IntoIterator<Item = (FocusId, DispatchNodeId)>,
+    ) {
+        self.preferred_focus_nodes.clear();
+        for (focus_id, node_id) in entries {
+            if self.nodes.get(node_id.0).and_then(|node| node.focus_id) == Some(focus_id) {
+                self.preferred_focus_nodes.insert(focus_id, node_id);
+            }
+        }
+    }
+
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
+        if let Some(&node_id) = self.preferred_focus_nodes.get(&target) {
+            return Some(node_id);
+        }
         self.focusable_node_ids
             .get(&target)
             .and_then(|nodes| nodes.last().copied())

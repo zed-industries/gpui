@@ -4095,22 +4095,7 @@ impl Window {
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
 
-        // Prepaint predicts native-view blocking for hover while painting;
-        // after scene finish, the kept scene copy decides event delivery.
-        let kept: FxHashSet<_> = self
-            .rendered_frame
-            .scene
-            .native_views
-            .iter()
-            .map(|p| p.hitbox_id)
-            .collect();
-        if self
-            .rendered_frame
-            .records
-            .reconcile_native_view_hitboxes(&kept)
-        {
-            self.mouse_hit_test = self.pointer_hit_test();
-        }
+        self.reconcile_native_views();
 
         // Focus listeners can invalidate the next frame, so settle this one first.
         // `App::notify` only invalidates windows that recorded the entity.
@@ -4151,6 +4136,37 @@ impl Window {
                 .window_profiler
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
+        }
+    }
+
+    fn reconcile_native_views(&mut self) {
+        // Prepaint predicts native-view blocking for hover while painting;
+        // after scene finish, the kept scene copy decides event delivery and
+        // focus dispatch.
+        if self.rendered_frame.scene.native_views.is_empty()
+            && !self.rendered_frame.records.has_native_view_hitboxes()
+        {
+            self.rendered_frame
+                .dispatch_tree
+                .clear_preferred_focus_nodes();
+            return;
+        }
+        let kept: FxHashSet<_> = self
+            .rendered_frame
+            .scene
+            .native_views
+            .iter()
+            .map(|p| p.hitbox_id)
+            .collect();
+        let (hitboxes_changed, focus_nodes) = self
+            .rendered_frame
+            .records
+            .reconcile_native_view_hitboxes(&kept);
+        self.rendered_frame
+            .dispatch_tree
+            .set_preferred_focus_nodes(focus_nodes);
+        if hitboxes_changed {
+            self.mouse_hit_test = self.pointer_hit_test();
         }
     }
 
@@ -8602,6 +8618,7 @@ impl Window {
         self.rendered_frame
             .records
             .collect_debug_bounds(&mut self.rendered_frame.debug_bounds);
+        self.reconcile_native_views();
 
         self.rendered_frame.window_active = self.active.get();
         self.invalidator.set_phase(DrawPhase::Focus);
