@@ -1,0 +1,1 @@
+gpui: A click from a screen reader or other assistive technology runs the element's click listeners directly, so it works when the element's center is scrolled out of view or covered by something else. Listeners receive it as `ClickEvent::Keyboard`.
