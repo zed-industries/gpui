@@ -596,7 +596,8 @@ pub struct HighlightStyle {
     /// The underline style of the text
     pub strikethrough: Option<StrikethroughStyle>,
 
-    /// Similar to the CSS `opacity` property, this will cause the text to be less vibrant.
+    /// Fraction of text opacity to remove. `0.0` leaves opacity unchanged and `1.0`
+    /// makes it transparent. **Each fade applies to the remaining opacity.**
     pub fade_out: Option<f32>,
 }
 
@@ -849,14 +850,14 @@ impl HighlightStyle {
             background_color: other.background_color.or(self.background_color),
             underline: other.underline.or(self.underline),
             strikethrough: other.strikethrough.or(self.strikethrough),
-            fade_out: other
-                .fade_out
-                .map(|source_fade| {
-                    self.fade_out
-                        .map(|dest_fade| (dest_fade * (1. + source_fade)).clamp(0., 1.))
-                        .unwrap_or(source_fade)
-                })
-                .or(self.fade_out),
+            fade_out: match (self.fade_out, other.fade_out) {
+                (Some(first), Some(second)) => {
+                    let first_opacity = 1. - first.clamp(0., 1.);
+                    let second_opacity = 1. - second.clamp(0., 1.);
+                    Some(1. - first_opacity * second_opacity)
+                }
+                (fade, None) | (None, fade) => fade,
+            },
         }
     }
 }
@@ -1268,7 +1269,7 @@ mod tests {
                 thickness: px(2.),
                 color: Some(blue()),
             }),
-            fade_out: Some(0.),
+            fade_out: Some(0.25),
             font_style: Some(FontStyle::Italic),
             font_weight: Some(FontWeight(300.)),
             background_color: Some(yellow()),
@@ -1300,7 +1301,7 @@ mod tests {
                 thickness: px(4.),
                 color: Some(crate::red()),
             }),
-            fade_out: Some(0.),
+            fade_out: Some(0.5),
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
             background_color: Some(green()),
@@ -1323,8 +1324,7 @@ mod tests {
                 thickness: px(4.),
                 color: Some(red()),
             }),
-            // TODO this does not seem right
-            fade_out: Some(0.),
+            fade_out: Some(0.625),
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
             background_color: Some(green()),
@@ -1376,6 +1376,32 @@ mod tests {
             style.highlight(blue().alpha(0.25)).color,
             Hsla::from(expected)
         );
+    }
+
+    #[test]
+    fn combine_highlights_matches_successive_fades() {
+        // Rounding error covered in this test.
+
+        let fade = |factor| HighlightStyle {
+            fade_out: Some(factor),
+            ..Default::default()
+        };
+        let text = TextStyle {
+            color: red().alpha(0.5),
+            ..Default::default()
+        };
+
+        for (a, b) in [(0., 0.5), (0.25, 0.5), (0.75, 0.5), (0.25, 1.), (-0.5, 0.5)] {
+            let (first, second) = (fade(a), fade(b));
+            let (_, combined) = combine_highlights([(0..1, first)], [(0..1, second)])
+                .next()
+                .unwrap();
+            assert_eq!(
+                text.clone().highlight(combined).color,
+                text.clone().highlight(first).highlight(second).color,
+                "fading by {a} then {b}"
+            );
+        }
     }
 
     #[test]
