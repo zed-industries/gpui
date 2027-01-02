@@ -73,6 +73,10 @@ pub(crate) struct DispatchTree {
     root_node: Option<DispatchNodeId>,
     /// Nodes freed by dropped frame records, reused before growing `nodes`.
     free_nodes: Vec<usize>,
+    /// Monotonically increasing prepaint sequence across frames. Never reset on
+    /// `deactivate`, so nodes allocated or reparented in a newer frame always sort
+    /// after untouched nodes inside older reused subtrees.
+    next_order: u64,
     focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
     view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
     /// Focus, view, and reparent updates recorded during the in-progress frame and
@@ -88,6 +92,7 @@ enum PendingDispatchUpdate {
     Reparent {
         node: DispatchNodeId,
         parent: Option<DispatchNodeId>,
+        order: u64,
     },
 }
 
@@ -100,6 +105,7 @@ pub(crate) struct DispatchNode {
     focus_id: Option<FocusId>,
     view_id: Option<EntityId>,
     parent: Option<DispatchNodeId>,
+    order: u64,
 }
 
 #[derive(Default, Debug)]
@@ -286,6 +292,7 @@ impl DispatchTree {
             nodes: Vec::new(),
             root_node: None,
             free_nodes: Vec::new(),
+            next_order: 1,
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             pending_updates: Vec::new(),
@@ -311,13 +318,23 @@ impl DispatchTree {
         self.pending_updates.truncate(len);
     }
 
+    fn take_order(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order += 1;
+        order
+    }
+
     fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
+        let order = self.take_order();
         if let Some(index) = self.free_nodes.pop() {
-            self.nodes[index].parent = parent;
+            let node = &mut self.nodes[index];
+            node.parent = parent;
+            node.order = order;
             DispatchNodeId(index)
         } else {
             self.nodes.push(DispatchNode {
                 parent,
+                order,
                 ..Default::default()
             });
             DispatchNodeId(self.nodes.len() - 1)
@@ -407,8 +424,12 @@ impl DispatchTree {
 
     /// Queues reparenting `id` (and its entire subtree) under `parent` for end-of-frame publication.
     pub(crate) fn set_parent(&mut self, id: DispatchNodeId, parent: Option<DispatchNodeId>) {
-        self.pending_updates
-            .push(PendingDispatchUpdate::Reparent { node: id, parent });
+        let order = self.take_order();
+        self.pending_updates.push(PendingDispatchUpdate::Reparent {
+            node: id,
+            parent,
+            order,
+        });
     }
 
     /// Applies queued focus/view/reparent updates and commits `root_node` after freeing
@@ -433,9 +454,14 @@ impl DispatchTree {
                         }
                     }
                 }
-                PendingDispatchUpdate::Reparent { node, parent } => {
+                PendingDispatchUpdate::Reparent {
+                    node,
+                    parent,
+                    order,
+                } => {
                     if let Some(entry) = self.nodes.get_mut(node.0) {
                         entry.parent = parent;
+                        entry.order = order;
                     }
                 }
             }
@@ -468,6 +494,7 @@ impl DispatchTree {
             node.focus_id = None;
             node.view_id = None;
             node.parent = None;
+            node.order = 0;
             self.free_nodes.push(id.0);
         }
     }
@@ -813,9 +840,58 @@ impl DispatchTree {
     }
 
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids
-            .get(&target)
-            .and_then(|nodes| nodes.last().copied())
+        let nodes = self.focusable_node_ids.get(&target)?;
+        match nodes.as_slice() {
+            [] => None,
+            [node_id] => Some(*node_id),
+            [first, rest @ ..] => {
+                let mut best = *first;
+                let mut best_path = self.dispatch_path(Some(best));
+                for &candidate in rest {
+                    let candidate_path = self.dispatch_path(Some(candidate));
+                    if self.cmp_dispatch_paths(&candidate_path, &best_path).is_gt() {
+                        best = candidate;
+                        best_path = candidate_path;
+                    }
+                }
+                Some(best)
+            }
+        }
+    }
+
+    /// Compares two root-to-node dispatch paths by their prepaint order in the committed tree.
+    ///
+    /// Every node receives a strictly increasing `order` when allocated or reparented on reuse.
+    /// Below the lowest common ancestor, the two suffixes are disjoint, so the suffix with the
+    /// larger maximum `order` was visited later (whether via fresh prepaint, cached subtree
+    /// reuse, or a later deferred draw pass). If one node is an ancestor of the other, the
+    /// descendant comes later in pre-order traversal.
+    fn cmp_dispatch_paths(
+        &self,
+        path_a: &[DispatchNodeId],
+        path_b: &[DispatchNodeId],
+    ) -> std::cmp::Ordering {
+        let common = path_a
+            .iter()
+            .zip(path_b)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let suffix_a = &path_a[common..];
+        let suffix_b = &path_b[common..];
+        match (suffix_a.is_empty(), suffix_b.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => {
+                let max_order = |path: &[DispatchNodeId]| {
+                    path.iter()
+                        .map(|node_id| self.nodes[node_id.0].order)
+                        .max()
+                        .unwrap_or(0)
+                };
+                max_order(suffix_a).cmp(&max_order(suffix_b))
+            }
+        }
     }
 
     /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
@@ -2799,5 +2875,94 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+
+    #[crate::test]
+    fn focusable_node_id_follows_tree_order_across_reparent_and_free(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle().id);
+        let mut tree = test_dispatch_tree(Vec::new());
+
+        // Frame 1: root -> [branch_a -> leaf_a, branch_b -> leaf_b] (both track `focus`).
+        let root1 = tree.push_node();
+        let branch_a1 = tree.push_node();
+        let leaf_a1 = tree.push_node();
+        tree.set_focus_id(focus);
+        tree.pop_node(); // leaf_a1
+        tree.pop_node(); // branch_a1
+
+        let branch_b = tree.push_node();
+        let leaf_b = tree.push_node();
+        tree.set_focus_id(focus);
+        tree.pop_node(); // leaf_b
+        tree.pop_node(); // branch_b
+        tree.pop_node(); // root1
+        tree.publish(Some(root1));
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_b));
+
+        // Frame 2: branch_a redraws (fresh leaf_a2) while branch_b is reused after it.
+        tree.deactivate();
+        let root2 = tree.push_node();
+        let branch_a2 = tree.push_node();
+        let leaf_a2 = tree.push_node();
+        tree.set_focus_id(focus);
+        tree.pop_node(); // leaf_a2
+        tree.pop_node(); // branch_a2
+
+        // During prepaint before publish, queries still see the committed Frame 1 tree.
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_b));
+
+        // Transaction rollback of a reparent must not affect committed order.
+        let checkpoint = tree.pending_updates_len();
+        tree.set_parent(branch_b, Some(root2));
+        tree.truncate_pending_updates(checkpoint);
+
+        tree.set_parent(branch_b, Some(root2));
+        tree.pop_node(); // root2
+
+        tree.free_nodes([root1, branch_a1, leaf_a1]);
+        tree.publish(Some(root2));
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_b));
+
+        // Frame 3: swap reused branches so branch_b precedes branch_a2.
+        tree.deactivate();
+        let root3 = tree.push_node();
+        tree.set_parent(branch_b, Some(root3));
+        tree.set_parent(branch_a2, Some(root3));
+        tree.pop_node(); // root3
+        tree.free_nodes([root2]);
+        tree.publish(Some(root3));
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_a2));
+
+        // Frame 4: deferred-style node attached under earlier branch_b after branch_a2 wins.
+        tree.deactivate();
+        let root4 = tree.push_node();
+        tree.set_parent(branch_b, Some(root4));
+        tree.set_parent(branch_a2, Some(root4));
+        tree.set_active_node(branch_b);
+        let deferred_leaf = tree.push_node();
+        tree.set_focus_id(focus);
+        tree.pop_node(); // deferred_leaf
+        tree.free_nodes([root3]);
+        tree.publish(Some(root4));
+        assert_eq!(tree.focusable_node_id(focus), Some(deferred_leaf));
+
+        // Frame 5: freeing deferred_leaf and branch_a2 falls back to leaf_b (sole survivor).
+        tree.deactivate();
+        let root5 = tree.push_node();
+        tree.set_parent(branch_b, Some(root5));
+        tree.pop_node(); // root5
+        tree.free_nodes([root4, deferred_leaf, branch_a2, leaf_a2]);
+        tree.publish(Some(root5));
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_b));
+
+        // Frame 6: ancestor and descendant sharing the same FocusId pick the descendant.
+        tree.deactivate();
+        let root6 = tree.push_node();
+        tree.set_focus_id(focus);
+        tree.set_parent(branch_b, Some(root6));
+        tree.pop_node(); // root6
+        tree.free_nodes([root5]);
+        tree.publish(Some(root6));
+        assert_eq!(tree.focusable_node_id(focus), Some(leaf_b));
     }
 }
