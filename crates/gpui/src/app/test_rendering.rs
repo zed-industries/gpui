@@ -37,11 +37,12 @@ impl TestAppContext {
 #[cfg(test)]
 mod tests {
     use crate::{
-        AppContext as _, AssetSource, BgraImage, DevicePixels, Empty, HeadlessAtlas,
-        NoopTextSystem, Platform as _, PlatformAtlas, PlatformHeadlessRenderer, PlatformTextSystem,
-        Result, Scene, Size, TestAppContext, px, size,
+        self as gpui, AppContext as _, AssetSource, BgraImage, Context, DevicePixels, Empty,
+        HeadlessAtlas, IntoElement, NoopTextSystem, Platform as _, PlatformAtlas,
+        PlatformHeadlessRenderer, PlatformTextSystem, Render, Result, Scene, SharedString, Size,
+        Styled as _, TestAppContext, Window, px, red, size, svg,
     };
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
 
     struct TestRenderer {
         frame_delivered: Rc<Cell<bool>>,
@@ -136,5 +137,44 @@ mod tests {
         cx.quit();
         cx.run_until_parked();
         assert!(quit.get());
+    }
+
+    #[gpui::test]
+    fn assets_reach_the_rendered_scene(cx: &mut TestAppContext) {
+        struct Icons;
+
+        impl AssetSource for Icons {
+            fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                Ok((path == "icons/square.svg").then_some(Cow::Borrowed(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#,
+                )))
+            }
+
+            fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Icon;
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .path("icons/square.svg")
+                    .size(px(16.))
+                    .text_color(red())
+            }
+        }
+
+        let sprites = |cx: &mut TestAppContext| {
+            let (_, mut cx) = cx.add_window_view(|_, _| Icon);
+            cx.run_until_parked();
+            cx.update(|window, _| window.rendered_scene().monochrome_sprites.len())
+        };
+
+        assert_eq!(sprites(cx), 0, "the default asset source has no icons");
+        let mut with_assets = cx.new_app_builder().with_assets(Arc::new(Icons)).build();
+        assert_eq!(sprites(&mut with_assets), 1);
+        with_assets.quit();
     }
 }
