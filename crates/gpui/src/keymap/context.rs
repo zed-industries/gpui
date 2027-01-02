@@ -64,16 +64,15 @@ impl KeyContext {
     /// - separated by whitespace, such as `StatusBar mode = visible`
     pub fn parse(source: &str) -> Result<Self> {
         let mut context = Self::default();
-        let source = skip_whitespace(source);
-        Self::parse_expr(source, &mut context)?;
+        let mut source = skip_whitespace(source);
+        while !source.is_empty() {
+            source = Self::parse_entry(source, &mut context)?;
+        }
         Ok(context)
     }
 
-    fn parse_expr(mut source: &str, context: &mut Self) -> Result<()> {
-        if source.is_empty() {
-            return Ok(());
-        }
-
+    /// Adds the first entry of `source` to the context, and returns the rest of `source`.
+    fn parse_entry<'a>(mut source: &'a str, context: &mut Self) -> Result<&'a str> {
         let key = source
             .chars()
             .take_while(|c| is_identifier_char(*c))
@@ -97,7 +96,7 @@ impl KeyContext {
             context.add(key);
         }
 
-        Self::parse_expr(source, context)
+        Ok(source)
     }
 
     /// Check if this context is empty.
@@ -264,9 +263,13 @@ impl KeyBindingContextPredicate {
     ///
     /// `>` binds less tightly than the other operators, so `A && B > C || D` means
     /// `(A && B) > (C || D)`.
+    ///
+    /// Returns an error if the source is invalid, has more than 256 binary operators, or nests `!`
+    /// and parentheses more than 16 levels deep.
     pub fn parse(source: &str) -> Result<Self> {
         let source = skip_whitespace(source);
-        let (predicate, rest) = Self::parse_expr(source, 0)?;
+        let mut operator_count = 0;
+        let (predicate, rest) = Self::parse_expr(source, 0, 0, &mut operator_count)?;
         if let Some(next) = rest.chars().next() {
             anyhow::bail!("unexpected character '{next:?}'");
         } else {
@@ -375,13 +378,18 @@ impl KeyBindingContextPredicate {
         }
     }
 
-    fn parse_expr(mut source: &str, min_precedence: u32) -> anyhow::Result<(Self, &str)> {
+    fn parse_expr<'a>(
+        mut source: &'a str,
+        min_precedence: u32,
+        nesting: usize,
+        operator_count: &mut usize,
+    ) -> anyhow::Result<(Self, &'a str)> {
         type Op = fn(
             KeyBindingContextPredicate,
             KeyBindingContextPredicate,
         ) -> Result<KeyBindingContextPredicate>;
 
-        let (mut predicate, rest) = Self::parse_primary(source)?;
+        let (mut predicate, rest) = Self::parse_primary(source, nesting, operator_count)?;
         source = rest;
 
         'parse: loop {
@@ -393,8 +401,14 @@ impl KeyBindingContextPredicate {
                 ("!=", PRECEDENCE_EQ, Self::new_neq as Op),
             ] {
                 if source.starts_with(operator) && precedence >= min_precedence {
+                    *operator_count += 1;
+                    anyhow::ensure!(
+                        *operator_count <= MAX_PREDICATE_OPERATORS,
+                        "more than {MAX_PREDICATE_OPERATORS} binary operators"
+                    );
                     source = skip_whitespace(&source[operator.len()..]);
-                    let (right, rest) = Self::parse_expr(source, precedence + 1)?;
+                    let (right, rest) =
+                        Self::parse_expr(source, precedence + 1, nesting, operator_count)?;
                     predicate = constructor(predicate, right)?;
                     source = rest;
                     continue 'parse;
@@ -406,19 +420,28 @@ impl KeyBindingContextPredicate {
         Ok((predicate, source))
     }
 
-    fn parse_primary(mut source: &str) -> anyhow::Result<(Self, &str)> {
+    fn parse_primary<'a>(
+        mut source: &'a str,
+        nesting: usize,
+        operator_count: &mut usize,
+    ) -> anyhow::Result<(Self, &'a str)> {
+        anyhow::ensure!(
+            nesting <= MAX_PREDICATE_NESTING,
+            "`!` and parentheses nested more than {MAX_PREDICATE_NESTING} levels deep"
+        );
         let next = source.chars().next().context("unexpected end")?;
         match next {
             '(' => {
                 source = skip_whitespace(&source[1..]);
-                let (predicate, rest) = Self::parse_expr(source, 0)?;
+                let (predicate, rest) = Self::parse_expr(source, 0, nesting + 1, operator_count)?;
                 let stripped = rest.strip_prefix(')').context("expected a ')'")?;
                 source = skip_whitespace(stripped);
                 Ok((predicate, source))
             }
             '!' => {
                 let source = skip_whitespace(&source[1..]);
-                let (predicate, source) = Self::parse_expr(source, PRECEDENCE_NOT)?;
+                let (predicate, source) =
+                    Self::parse_expr(source, PRECEDENCE_NOT, nesting + 1, operator_count)?;
                 Ok((KeyBindingContextPredicate::Not(Box::new(predicate)), source))
             }
             _ if is_identifier_char(next) => {
@@ -527,6 +550,14 @@ const PRECEDENCE_AND: u32 = 3;
 const PRECEDENCE_EQ: u32 = 4;
 const PRECEDENCE_NOT: u32 = 5;
 
+// These keep predicates from overflowing the stack. The parser recurses for every nested `!` and
+// `(`. Whatever is done with the parsed predicate, even dropping it, recurses for every level of
+// it, and `a && b && c` has a level per operator because it groups to the left. Within these
+// limits, debug builds for Apple silicon needed up to 270 KiB of stack. Background threads on macOS
+// have about 512 KiB.
+const MAX_PREDICATE_NESTING: usize = 16;
+const MAX_PREDICATE_OPERATORS: usize = 256;
+
 fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '-'
 }
@@ -573,6 +604,17 @@ mod tests {
         ] {
             assert!(KeyContext::parse(source).is_err(), "parsed {source:?}");
         }
+    }
+
+    #[test]
+    fn test_parse_long_context() {
+        let mut expected = KeyContext::default();
+        expected.add("a");
+        expected.set("b", "c");
+        expected.add("last");
+        // Overflows the stack if every entry takes a stack frame.
+        let source = "a b=c ".repeat(100_000) + "last";
+        assert_eq!(KeyContext::parse(&source).unwrap(), expected);
     }
 
     #[test]
@@ -688,6 +730,48 @@ mod tests {
                 Box::new(Identifier("b".into())),
             )
         );
+    }
+
+    #[test]
+    fn test_parse_predicate_limits() {
+        const TOO_DEEP: &str = "`!` and parentheses nested more than 16 levels deep";
+        const TOO_LONG: &str = "more than 256 binary operators";
+
+        // What to repeat before and after an `a`, and how often `parse` accepts that.
+        for (before, after, limit, error) in [
+            ("!", "", 16, TOO_DEEP),
+            ("(", ")", 16, TOO_DEEP),
+            ("!(", ")", 8, TOO_DEEP),
+            // Binary operators don't count as nesting.
+            ("a > a || a && (", ")", 16, TOO_DEEP),
+            // They group to the left, so each of these adds a level to the predicate.
+            ("a && ", "", 256, TOO_LONG),
+            // Nesting ends with the operand, but the operators in it count towards the total.
+            ("!(a && a) && ", "", 128, TOO_LONG),
+            // All five operators count.
+            ("a == a && a != a || a > ", "", 51, TOO_LONG),
+            // `>` after `==` is a value, not an operator.
+            ("a == > || ", "", 128, TOO_LONG),
+        ] {
+            let parse = |count| {
+                let source = format!("{}a{}", before.repeat(count), after.repeat(count));
+                KeyBindingContextPredicate::parse(&source)
+            };
+            assert!(parse(limit).is_ok(), "{limit} times {before:?}");
+            assert_eq!(
+                parse(limit + 1).unwrap_err().to_string(),
+                error,
+                "{} times {before:?}",
+                limit + 1
+            );
+        }
+
+        // Without limits, a debug build overflows the stack: in the parser for the first, and when
+        // the parsed predicate is dropped for the second.
+        for before in ["!", "a && "] {
+            let source = before.repeat(200_000) + "a";
+            assert!(KeyBindingContextPredicate::parse(&source).is_err());
+        }
     }
 
     #[test]
