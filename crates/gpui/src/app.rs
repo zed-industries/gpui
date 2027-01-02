@@ -1773,25 +1773,17 @@ impl App {
             let handle = WindowHandle::new(id);
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
-                    cx.window_update_stack.push(WindowUpdateEntry {
-                        window_id: id,
-                        display_id: window.display_id(),
-                        pending_image_drops: Vec::new(),
-                    });
-                    let root_view = build_root_view(&mut window, cx);
-                    if let Some(entry) = cx.window_update_stack.pop() {
-                        for image in entry.pending_image_drops {
-                            window.drop_image(image).log_err();
-                        }
-                    }
-                    window.root.replace(root_view.into());
-                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+                    cx.with_window_on_update_stack(&mut window, |window, cx| {
+                        let root_view = build_root_view(window, cx);
+                        window.root.replace(root_view.into());
+                        window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
-                    // allow a window to draw at least once before returning
-                    // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
-                    // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
-                    // where DispatchTree::root_node_id asserts on empty nodes
-                    window.draw(cx);
+                        // allow a window to draw at least once before returning
+                        // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
+                        // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
+                        // where DispatchTree::root_node_id asserts on empty nodes
+                        window.draw(cx);
+                    });
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
@@ -3494,6 +3486,27 @@ impl App {
         self.set_global(GlobalColors(Arc::new(Colors::default())));
     }
 
+    /// Runs `update` with `window` as the current window. Anything that can run application code
+    /// with a window that isn't stored in `windows` must go through here, so that entities created
+    /// meanwhile belong to the window and images dropped meanwhile leave its atlas.
+    fn with_window_on_update_stack(
+        &mut self,
+        window: &mut Window,
+        update: impl FnOnce(&mut Window, &mut App),
+    ) {
+        self.window_update_stack.push(WindowUpdateEntry {
+            window_id: window.handle.id,
+            display_id: window.display_id(),
+            pending_image_drops: Vec::new(),
+        });
+        update(window, self);
+        if let Some(entry) = self.window_update_stack.pop() {
+            for image in entry.pending_image_drops {
+                window.drop_image(image).log_err();
+            }
+        }
+    }
+
     #[inline(never)]
     fn update_window_erased(
         &mut self,
@@ -3508,17 +3521,9 @@ impl App {
 
             let root_view = window.root.clone().unwrap();
 
-            cx.window_update_stack.push(WindowUpdateEntry {
-                window_id: window.handle.id,
-                display_id: window.display_id(),
-                pending_image_drops: Vec::new(),
+            cx.with_window_on_update_stack(&mut window, |window, cx| {
+                update(Some((root_view, window, cx)));
             });
-            update(Some((root_view, &mut window, cx)));
-            if let Some(entry) = cx.window_update_stack.pop() {
-                for image in entry.pending_image_drops {
-                    window.drop_image(image).log_err();
-                }
-            }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 if window.removed {
                     cx.end_platform_drag(window_id);
@@ -3850,7 +3855,7 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppAccessError, AppContext, ClipboardItem, ClipboardKind, Context, Empty,
+        AppAccessError, AppContext, ClipboardItem, ClipboardKind, Context, Empty, Entity,
         FallbackFontClass, IntoElement, MissingGlyph, Render, TestAppContext, Window,
         WindowOptions,
     };
@@ -3898,6 +3903,45 @@ mod test {
         let child_id = parent.read_with(&target, |child, _| child.entity_id());
         assert_eq!(
             target.with_window(child_id, |window, _| window.window_handle()),
+            Some(window.into())
+        );
+    }
+
+    /// Opening a window draws it once before the window is stored.
+    #[gpui::test]
+    fn entities_created_while_opening_a_window_belong_to_it(cx: &mut TestAppContext) {
+        struct Created;
+        struct CreatesInRender {
+            _built: Entity<Created>,
+            rendered: Option<Entity<Created>>,
+        }
+        impl Render for CreatesInRender {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.rendered.get_or_insert_with(|| cx.new(|_| Created));
+                Empty
+            }
+        }
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |_, window, _| {
+                observed
+                    .borrow_mut()
+                    .push(window.map(|w| w.window_handle()));
+            })
+        });
+        let window = cx.add_window(|_, cx| CreatesInRender {
+            _built: cx.new(|_| Created),
+            rendered: None,
+        });
+        assert_eq!(observed.take(), [Some(window.into()), Some(window.into())]);
+
+        let rendered = window
+            .read_with(cx, |view, _| view.rendered.as_ref().unwrap().entity_id())
+            .unwrap();
+        assert_eq!(
+            cx.with_window(rendered, |window, _| window.window_handle()),
             Some(window.into())
         );
     }
