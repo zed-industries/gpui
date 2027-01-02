@@ -224,7 +224,7 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 .input_handler
                 .set(Some(PlatformInputHandler::new(
                     cx.clone(),
-                    Box::new(Commit(send)),
+                    Box::new(Commit { send, marked: None }),
                 )));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
@@ -249,7 +249,113 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct Commit(mpsc::UnboundedSender<String>);
+#[test]
+fn mouse_press_ends_the_composition_before_the_window_handles_it() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let events = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            inner.state.callbacks.input.set(Some(Box::new({
+                let send = send.clone();
+                move |event| {
+                    if let PlatformInput::MouseDown(event) = event {
+                        let _ = send.unbounded_send(format!("{:?} press", event.button));
+                    }
+                    DispatchEventResult::default()
+                }
+            })));
+            for (message, marked) in [
+                (WM_LBUTTONDOWN, Some(0..2)),
+                (WM_RBUTTONDOWN, Some(0..2)),
+                (WM_LBUTTONDOWN, None),
+            ] {
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(
+                        cx.clone(),
+                        Box::new(Commit {
+                            send: send.clone(),
+                            marked,
+                        }),
+                    )));
+                // SAFETY: The message targets a live test HWND and carries only values.
+                unsafe { SendMessageW(hwnd, message, None, Some(LPARAM(0))) };
+            }
+            std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>()
+        },
+    )?;
+    assert_eq!(
+        events,
+        [
+            "unmarked",
+            "Left press",
+            "unmarked",
+            "Right press",
+            "Left press"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ime_cancel_composition_messages_do_not_delete_text() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let events = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            let set_handler = |marked| {
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(
+                        cx.clone(),
+                        Box::new(Commit {
+                            send: send.clone(),
+                            marked,
+                        }),
+                    )));
+            };
+
+            // A synchronous WM_IME_COMPOSITION while cancelling is ignored.
+            set_handler(Some(0..2));
+            inner.state.cancelling_ime_composition.set(true);
+            // SAFETY: The message targets a live test HWND and carries only values.
+            unsafe { SendMessageW(hwnd, WM_IME_COMPOSITION, None, Some(LPARAM(0))) };
+            inner.state.cancelling_ime_composition.set(false);
+
+            // A late WM_IME_COMPOSITION(0) after a press unmarked the text leaves it alone.
+            set_handler(Some(0..2));
+            // SAFETY: The messages target a live test HWND and carry only values.
+            unsafe {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(LPARAM(0)));
+                SendMessageW(hwnd, WM_IME_COMPOSITION, None, Some(LPARAM(0)));
+            }
+
+            // Outside a cancel, WM_IME_COMPOSITION(0) still clears active marked text.
+            set_handler(Some(0..2));
+            // SAFETY: The message targets a live test HWND and carries only values.
+            unsafe { SendMessageW(hwnd, WM_IME_COMPOSITION, None, Some(LPARAM(0))) };
+
+            std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>()
+        },
+    )?;
+    assert_eq!(events, ["unmarked", ""]);
+    Ok(())
+}
+
+struct Commit {
+    send: mpsc::UnboundedSender<String>,
+    marked: Option<Range<usize>>,
+}
 
 impl InputHandler for Commit {
     fn replace_text_in_range(
@@ -259,7 +365,7 @@ impl InputHandler for Commit {
         _: &mut Window,
         _: &mut App,
     ) {
-        let _ = self.0.unbounded_send(text.into());
+        let _ = self.send.unbounded_send(text.into());
     }
     fn selected_text_range(
         &mut self,
@@ -270,7 +376,7 @@ impl InputHandler for Commit {
         None
     }
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        None
+        self.marked.clone()
     }
     fn text_for_range(
         &mut self,
@@ -290,7 +396,10 @@ impl InputHandler for Commit {
         _: &mut App,
     ) {
     }
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.marked = None;
+        let _ = self.send.unbounded_send("unmarked".into());
+    }
     fn bounds_for_range(
         &mut self,
         _: Range<usize>,
