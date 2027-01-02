@@ -91,6 +91,8 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_unreadable_keymap(platform, handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        #[cfg(feature = "x11")]
+        check_accessibility_bounds(platform, cx).await;
     }
     #[cfg(feature = "wayland")]
     if compositor == "Wayland" {
@@ -660,6 +662,53 @@ async fn check_minimize_without_unmapping(cx: &mut AsyncApp) {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+// Assistive technology adds the window's position to that of each node.
+#[cfg(feature = "x11")]
+async fn check_accessibility_bounds(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| gpui::EmptyView).await;
+    let id = x11_window(handle, cx);
+    let reported = || {
+        let connection = platform.connection.borrow();
+        let super::DisplayConnection::X11(connection) = &*connection else {
+            panic!("expected an X11 connection");
+        };
+        let window = connection.get_window(id.parse().unwrap()).unwrap();
+        window.accesskit_state()
+    };
+    let scale = handle
+        .update(cx, |_, window, _| f64::from(window.scale_factor()))
+        .unwrap();
+    let expected = |x: f64, y: f64| {
+        let bounds = accesskit::Rect::new(x, y, x + 360. * scale, y + 240. * scale);
+        format!("WindowBounds {{ outer: {bounds:?}, inner: {bounds:?} }}")
+    };
+    let bounds = expected(440. * scale, 40. * scale);
+    let state = reported();
+    assert!(state.contains(&bounds), "expected {bounds} in {state}");
+
+    let (send, mut changes) = mpsc::unbounded();
+    let _subscription = handle
+        .update(cx, |_, window, cx| {
+            cx.observe_window_bounds(window, move |_, _, _| {
+                let _ = send.unbounded_send(());
+            })
+        })
+        .unwrap();
+    let status = Command::new("xdotool")
+        .args(["windowmove", &id, "480", "320"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    changes.next().await.unwrap();
+    let bounds = expected(480., 320.);
+    let state = reported();
+    assert!(state.contains(&bounds), "expected {bounds} in {state}");
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> String {
