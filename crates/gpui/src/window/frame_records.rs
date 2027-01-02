@@ -5,7 +5,7 @@
 //! `painted_hovers`, `paint_operations`, `dispatch_nodes`, `element_states`,
 //! `layout_scopes`) live directly on [`FrameRecord`]; rare lanes (`tooltip_requests`,
 //! `deferred_draws`, `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
-//! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
+//! `window_control_hitboxes`, `native_view_hitboxes`, `timed_redraws`, `debug_bounds`) live in
 //! [`SparseSecondaryMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
 use super::{
@@ -17,11 +17,12 @@ use super::{
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
 };
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 
@@ -115,6 +116,13 @@ pub(crate) struct OuterGroupBinding {
     was_containing_mouse: bool,
 }
 
+/// A redraw that an element asked for with [`super::Window::request_animation_frame_at`].
+struct TimedRedraw {
+    at: Instant,
+    /// The view to draw again, or `None` for the whole window.
+    view: Option<EntityId>,
+}
+
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
@@ -155,6 +163,7 @@ pub(crate) struct FrameRecordsCheckpoint {
     tooltip_requests: usize,
     deferred_draws: usize,
     native_view_hitboxes: usize,
+    timed_redraws: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
     touched_states_in_tx: usize,
@@ -191,6 +200,7 @@ pub(crate) struct FrameRecords {
     painted_images: SparseMap<SmallVec<[ImageTileKey; 2]>>,
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
+    timed_redraws: SparseMap<SmallVec<[TimedRedraw; 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
@@ -223,6 +233,7 @@ impl Default for FrameRecords {
             painted_images: SparseMap::with_hasher(FxBuildHasher),
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
+            timed_redraws: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
@@ -584,6 +595,9 @@ impl FrameRecords {
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(id);
         }
+        if !self.timed_redraws.is_empty() {
+            self.timed_redraws.remove(id);
+        }
         self.clear_paint_sparse_lanes(id);
 
         if push_children {
@@ -801,6 +815,37 @@ impl FrameRecords {
             .push((after, (area, hitbox)));
     }
 
+    pub(crate) fn push_timed_redraw(&mut self, at: Instant, view: Option<EntityId>) {
+        Self::sparse_entry(&mut self.timed_redraws, self.current).push(TimedRedraw { at, view });
+    }
+
+    /// When the rendered frame first needs a redraw. Call this between frames, when no records of
+    /// an earlier frame are left.
+    pub(crate) fn next_timed_redraw(&self) -> Option<Instant> {
+        self.timed_redraws
+            .values()
+            .flatten()
+            .map(|redraw| redraw.at)
+            .min()
+    }
+
+    /// Takes the redraws that are due by `now`, as the view to draw again or `None` for the whole
+    /// window.
+    pub(crate) fn take_due_redraws(&mut self, now: Instant) -> Vec<Option<EntityId>> {
+        let mut due = Vec::new();
+        self.timed_redraws.retain(|_, redraws| {
+            redraws.retain(|redraw| {
+                let is_due = redraw.at <= now;
+                if is_due {
+                    due.push(redraw.view);
+                }
+                !is_due
+            });
+            !redraws.is_empty()
+        });
+        due
+    }
+
     #[inline]
     pub(crate) fn push_layout_scope(&mut self, scope: PathHash) {
         self.records[self.current].layout_scopes.push(scope);
@@ -898,6 +943,7 @@ impl FrameRecords {
                 .native_view_hitboxes
                 .get(record_id)
                 .map_or(0, |v| v.len()),
+            timed_redraws: self.timed_redraws.get(record_id).map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -953,6 +999,12 @@ impl FrameRecords {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
                 self.native_view_hitboxes.remove(record_id);
+            }
+        }
+        if let Some(redraws) = self.timed_redraws.get_mut(record_id) {
+            redraws.truncate(checkpoint.timed_redraws);
+            if redraws.is_empty() {
+                self.timed_redraws.remove(record_id);
             }
         }
 

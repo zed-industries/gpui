@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, rc::Rc, time::Duration};
 
 use crate::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    ParentElement, SpringAnimation, SpringConfig, SpringPlayback, SpringState, SpringTarget, Task,
+    ParentElement, SpringAnimation, SpringConfig, SpringPlayback, SpringState, SpringTarget,
     Window, linear,
 };
 
@@ -288,36 +288,9 @@ impl<E> AnimationElement<E> {
 struct AnimationState {
     start: Instant,
     animation_ix: usize,
-    /// The re-render scheduled for the next step (see [`Animation::with_steps`])
-    /// or capped frame (see [`Animation::with_max_fps`]), and when it is due.
-    wake: Option<(Instant, Task<()>)>,
-}
-
-impl AnimationState {
-    /// Re-renders the current view at `instant`, unless a re-render is already due by then.
-    fn render_at(&mut self, instant: Instant, window: &Window, cx: &App) {
-        let now = cx.background_executor().now();
-        if let Some((due, _)) = &self.wake
-            && now < *due
-            && *due <= instant
-        {
-            return;
-        }
-        let view = window.current_view();
-        let wake = window.spawn(cx, async move |cx| {
-            // A timer can fire early, and a render before `instant` would repeat the last one.
-            loop {
-                let delay = instant.saturating_duration_since(cx.background_executor().now());
-                if delay.is_zero() {
-                    break;
-                }
-                cx.background_executor().timer(delay).await;
-            }
-            cx.update(move |_, cx| cx.notify(view)).ok();
-        });
-        // Replacing a wake that was due later drops it, which cancels its timer.
-        self.wake = Some((instant, wake));
-    }
+    /// When the next step (see [`Animation::with_steps`]) or capped frame (see
+    /// [`Animation::with_max_fps`]) is due.
+    next_render: Option<Instant>,
 }
 
 struct SpringElementState {
@@ -493,7 +466,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let state = state.get_or_insert_with(|| AnimationState {
                 start: now,
                 animation_ix: 0,
-                wake: None,
+                next_render: None,
             });
             let animation_ix = if cx.reduce_motion() {
                 last
@@ -515,12 +488,20 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 NextFrame::Done if animation.oneshot && animation_ix < last => {
                     state.start = now;
                     state.animation_ix += 1;
-                    state.wake = None;
+                    state.next_render = None;
                     window.request_animation_frame();
                 }
                 NextFrame::Done | NextFrame::Never => {}
                 NextFrame::Immediate => window.request_animation_frame(),
-                NextFrame::At(deadline) => state.render_at(deadline, window, cx),
+                NextFrame::At(deadline) => {
+                    // Renders for other reasons don't put off one that is already due sooner.
+                    let next_render = state
+                        .next_render
+                        .filter(|due| now < *due)
+                        .map_or(deadline, |due| due.min(deadline));
+                    state.next_render = Some(next_render);
+                    window.request_animation_frame_at(next_render);
+                }
             }
 
             (element.request_layout(window, cx), element)
@@ -986,8 +967,10 @@ mod tests {
         cx.run_frame();
         // The second starts on the next frame, and its cap counts from there.
         assert_eq!(simulate_next_frame(&window, cx), 1);
-        cx.advance_clock(Duration::from_millis(500));
-        cx.run_frame();
+        for _ in 0..2 {
+            cx.advance_clock(Duration::from_millis(250));
+            cx.run_frame();
+        }
         assert_eq!(*deltas.borrow(), [0.0, 1.0, 0.0, 0.5]);
     }
 

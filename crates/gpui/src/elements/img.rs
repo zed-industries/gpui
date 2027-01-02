@@ -2,7 +2,7 @@ use crate::{
     AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, assets::PlaybackMode, element::ElementBox, px,
+    StyleRefinement, Styled, Window, assets::PlaybackMode, element::ElementBox, px,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -158,37 +158,14 @@ impl DerefMut for Stateful<Img> {
 struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
-    started_loading: Option<(Instant, Task<()>)>,
-    /// The redraw for the end of the frame on screen, and the time it is due.
-    frame_wake: Option<(Instant, Task<()>)>,
-}
-
-/// Redraws the window at `frame_end`, the time the frame on screen ends. A redraw that is still
-/// pending for that time is kept. Replacing the task drops the old one, which cancels its timer.
-fn wake_at_frame_end(state: &mut ImgState, frame_end: Instant, window: &Window, cx: &App) {
-    if let Some((due, wake)) = &state.frame_wake
-        && *due == frame_end
-        && !wake.is_ready()
-    {
-        return;
-    }
-    let view = window.rendered_view();
-    let executor = cx.background_executor();
-    let timer = executor.timer(frame_end.saturating_duration_since(executor.now()));
-    let wake = window.spawn(cx, async move |cx| {
-        timer.await;
-        cx.update(move |window, cx| match view {
-            Some(view) => cx.notify(view),
-            None => window.refresh(),
-        })
-        .ok();
-    });
-    state.frame_wake = Some((frame_end, wake));
+    started_loading: Option<Instant>,
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
+    /// When to show the next frame, if the image has one and is playing.
+    frame_end: Option<Instant>,
     replacement: Option<AnyElement>,
 }
 
@@ -213,6 +190,7 @@ impl Element for Img {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
+            frame_end: None,
             replacement: None,
         };
 
@@ -246,8 +224,17 @@ impl Element for Img {
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
                                                     (state.frame_index + 1) % frame_count;
-                                                state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
+                                                // Resume from here after a long pause instead of
+                                                // rushing through the missed frames.
+                                                let late = elapsed - frame_duration;
+                                                let next_duration =
+                                                    data.frame_duration(state.frame_index);
+                                                let start = if late < next_duration {
+                                                    current_time - late
+                                                } else {
+                                                    current_time
+                                                };
+                                                state.last_frame_time = Some(start);
                                             }
                                         } else {
                                             state.last_frame_time = Some(current_time);
@@ -260,6 +247,9 @@ impl Element for Img {
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
+                                layout_state.frame_end = state.last_frame_time.and_then(|start| {
+                                    start.checked_add(data.frame_duration(frame_index))
+                                });
                             }
 
                             let image_size = data.render_size(frame_index);
@@ -314,15 +304,6 @@ impl Element for Img {
                                     | Length::Auto => Length::Definite(image_size.height.into()),
                                 };
                             }
-
-                            // Redraw when the frame on screen ends.
-                            if let Some(state) = &mut state
-                                && let Some(last_frame_time) = state.last_frame_time
-                                && let Some(frame_end) = last_frame_time
-                                    .checked_add(data.frame_duration(state.frame_index))
-                            {
-                                wake_at_frame_end(state, frame_end, window, cx);
-                            }
                         }
                         Some(_err) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
@@ -335,25 +316,18 @@ impl Element for Img {
                             }
                         }
                         None => {
-                            if let Some(state) = &mut state {
-                                if let Some((started_loading, _)) = state.started_loading {
-                                    if started_loading.elapsed() > LOADING_DELAY
-                                        && let Some(loading) = self.style.loading.as_ref()
-                                    {
-                                        let mut element = loading();
-                                        replacement_id = Some(element.request_layout(window, cx));
-                                        layout_state.replacement = Some(element);
-                                    }
+                            if let Some(state) = &mut state
+                                && let Some(loading) = self.style.loading.as_ref()
+                            {
+                                let now = cx.background_executor().now();
+                                let started_loading = *state.started_loading.get_or_insert(now);
+                                let show_at = started_loading + LOADING_DELAY;
+                                if now >= show_at {
+                                    let mut element = loading();
+                                    replacement_id = Some(element.request_layout(window, cx));
+                                    layout_state.replacement = Some(element);
                                 } else {
-                                    let current_view = window.current_view();
-                                    let task = window.spawn(cx, async move |cx| {
-                                        cx.background_executor().timer(LOADING_DELAY).await;
-                                        cx.update(move |_, cx| {
-                                            cx.notify(current_view);
-                                        })
-                                        .ok();
-                                    });
-                                    state.started_loading = Some((Instant::now(), task));
+                                    window.request_animation_frame_at(show_at);
                                 }
                             }
                         }
@@ -438,13 +412,13 @@ impl Element for Img {
                         .object_fit
                         .fit(bounds, data.render_size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    if global_id.is_some() && data.stream().is_some() {
+                    let painted = if global_id.is_some() && data.stream().is_some() {
                         let mode = if window.is_window_active() && !cx.reduce_motion() {
                             PlaybackMode::Playing
                         } else {
                             PlaybackMode::Paused
                         };
-                        let frame_end = window.paint_streamed_image(
+                        window.paint_streamed_image(
                             bounds,
                             new_bounds,
                             corner_radii,
@@ -452,27 +426,19 @@ impl Element for Img {
                             mode,
                             self.style.grayscale,
                             cx,
-                        );
-                        window.with_optional_state_mut::<ImgState, _>(
-                            global_id,
-                            |state, window| {
-                                if let (Some(state), Some(frame_end)) = (state, frame_end) {
-                                    wake_at_frame_end(state, frame_end, window, cx);
-                                }
-                            },
-                        );
+                        )
                     } else {
-                        window
-                            .paint_image(
-                                bounds,
-                                new_bounds,
-                                corner_radii,
-                                data,
-                                layout_state.frame_index,
-                                self.style.grayscale,
-                            )
-                            .log_err();
-                    }
+                        window.paint_retained_image(
+                            bounds,
+                            new_bounds,
+                            corner_radii,
+                            &data,
+                            layout_state.frame_index,
+                            layout_state.frame_end,
+                            self.style.grayscale,
+                        )
+                    };
+                    painted.log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }
@@ -502,7 +468,7 @@ mod tests {
     use crate::{
         AppContext as _, Context, Corners, DevicePixels, Empty, ImageCacheError, ImageFrame,
         IntoElement, Modifiers, ParentElement as _, Render, RequestFrameOptions, Size,
-        TestAppContext, canvas, div, point, px, relative, size,
+        TestAppContext, VisualTestContext, canvas, div, point, px, relative, size,
     };
     use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -1213,6 +1179,14 @@ mod tests {
         }
     }
 
+    /// Runs what is due and delivers a vsync. Returns whether the window drew.
+    fn draws(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        let draw_count = cx.platform_window().draw_count();
+        cx.run_frame();
+        cx.platform_window().draw_count() > draw_count
+    }
+
     struct AnimatedImageView {
         image: Arc<RenderImage>,
     }
@@ -1274,6 +1248,101 @@ mod tests {
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         assert_eq!(platform_window.draw_count(), drawn + 2);
         assert_eq!(shown(cx), first_frame);
+    }
+
+    type Placement = fn(Stateful<Img>) -> Stateful<Img>;
+
+    struct PlacedImageView {
+        image: Arc<RenderImage>,
+        placement: Option<Placement>,
+    }
+
+    impl Render for PlacedImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID);
+            div()
+                .size(px(50.))
+                .overflow_hidden()
+                .child(match self.placement {
+                    Some(placement) => placement(image),
+                    None => image,
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn animated_image_redraws_only_while_it_is_visible(cx: &mut TestAppContext) {
+        const DELAY: Duration = Duration::from_millis(100);
+        let hidden: [(&str, Placement); 3] = [
+            ("invisible", |image| image.invisible()),
+            ("not displayed", |image| image.hidden()),
+            ("clipped", |image| image.absolute().top(px(100.))),
+        ];
+        for (name, hide) in hidden {
+            let frame =
+                |value| ImageFrame::from_bgra(1, 1, vec![value; 4], DELAY).expect("valid frame");
+            let image = Arc::new(RenderImage::from_frames([0, 1, 2, 3].map(frame)));
+            let (view, mut cx) = cx.add_window_view(|_, _| PlacedImageView {
+                image: image.clone(),
+                placement: None,
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.run_frame();
+            let place = |placement: Option<Placement>, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.placement = placement;
+                    cx.notify();
+                });
+                assert!(draws(cx));
+            };
+            let redraws = |cx: &mut VisualTestContext| {
+                let redraws = (0..10).filter(|_| {
+                    cx.advance_clock(DELAY);
+                    draws(cx)
+                });
+                redraws.count()
+            };
+            assert_eq!(redraws(&mut cx), 10, "{name}");
+            place(Some(hide), &mut cx);
+            assert_eq!(redraws(&mut cx), 0, "{name}");
+
+            // It continues at its own pace instead of rushing through the time it missed.
+            place(None, &mut cx);
+            assert!(!draws(&mut cx), "{name}");
+            assert_eq!(redraws(&mut cx), 10, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    fn loading_placeholder_appears_after_the_delay(cx: &mut TestAppContext) {
+        struct LoadingView(Rc<Cell<bool>>);
+
+        impl Render for LoadingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let shown = self.0.clone();
+                img(|_: &mut Window, _: &mut App| None)
+                    .id(TEST_IMG_ID)
+                    .with_loading(move || {
+                        shown.set(true);
+                        div().into_any_element()
+                    })
+            }
+        }
+
+        let shown = Rc::new(Cell::new(false));
+        let (view, mut cx) = cx.add_window_view(|_, _| LoadingView(shown.clone()));
+        draws(&mut cx);
+        cx.advance_clock(LOADING_DELAY / 2);
+        // Drawing again while the image loads doesn't restart the delay.
+        view.update(&mut cx, |_, cx| cx.notify());
+        assert!(draws(&mut cx));
+        assert!(!shown.get());
+        cx.advance_clock(LOADING_DELAY / 2);
+        assert!(draws(&mut cx));
+        assert!(shown.get());
+        cx.advance_clock(LOADING_DELAY * 2);
+        assert!(!draws(&mut cx));
     }
 
     #[gpui::test]

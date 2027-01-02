@@ -10,6 +10,7 @@ mod prompts;
 mod replay;
 mod style;
 mod tab_stop;
+mod timed_redraw;
 
 pub use a11y::A11ySubtreeBuilder;
 pub(crate) use focus::FocusGeneration;
@@ -1281,6 +1282,9 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// Wakes the window for [`Self::request_animation_frame_at`] and the time it is due, which can
+    /// be earlier than the first redraw that the rendered frame still asks for.
+    redraw_timer: Option<(Instant, Task<()>)>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2475,6 +2479,7 @@ impl Window {
             hovered,
             needs_present,
             scene_animation_interval,
+            redraw_timer: None,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
@@ -2986,6 +2991,24 @@ impl Window {
             Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
             None => self.on_next_frame(|window, _| window.refresh()),
         }
+    }
+
+    /// Schedules a frame to be drawn once `instant` has passed, for elements that know when they
+    /// change next, such as an animation with long frames. The window can stay idle until then.
+    ///
+    /// Like [`Self::request_animation_frame`], this notifies the view being drawn, or refreshes the
+    /// window outside of a view. Use [`BackgroundExecutor::now`](crate::BackgroundExecutor::now)
+    /// for the current time. If `instant` has already passed, the next frame is drawn right away.
+    ///
+    /// The request belongs to what is being drawn. When the view is drawn again for any reason, its
+    /// pending requests are dropped, and the elements that still need a redraw have to ask again.
+    /// An element that only asks while it is painted doesn't wake the window while it is hidden.
+    ///
+    /// This method should only be called as part of element drawing.
+    pub fn request_animation_frame_at(&mut self, instant: Instant) {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let view = self.rendered_view();
+        self.rendered_frame.records.push_timed_redraw(instant, view);
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -4021,6 +4044,7 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.schedule_timed_redraw(cx);
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
@@ -5779,12 +5803,36 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
-        self.paint_image_frame(
+        self.paint_retained_image(
             bounds,
             image_bounds,
             corner_radii,
             &data,
+            frame_index,
+            None,
+            grayscale,
+        )
+    }
+
+    /// Paints one of the image's retained frames. Unless it is clipped, redraws at `frame_end`.
+    pub(crate) fn paint_retained_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        frame_end: Option<Instant>,
+        grayscale: bool,
+    ) -> Result<()> {
+        let mut next_paint = None;
+        let result = self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
             || {
+                next_paint = frame_end;
                 let frame = data
                     .retained_frames()
                     .get(frame_index)
@@ -5792,11 +5840,15 @@ impl Window {
                 PaintedFrame::Retained(frame_index, frame)
             },
             grayscale,
-        )
+        );
+        if let Some(next_paint) = next_paint {
+            self.request_animation_frame_at(next_paint);
+        }
+        result
     }
 
-    /// Advances a streamed animation and paints its current frame, unless it is clipped. Returns
-    /// when to paint it again.
+    /// Advances a streamed animation and paints its current frame. Unless it is clipped, redraws
+    /// when that frame ends.
     pub(crate) fn paint_streamed_image(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5806,10 +5858,10 @@ impl Window {
         mode: PlaybackMode,
         grayscale: bool,
         cx: &App,
-    ) -> Option<Instant> {
+    ) -> Result<()> {
         let draw = self.image_draw_id();
         let mut next_paint = None;
-        self.paint_image_frame(
+        let result = self.paint_image_frame(
             bounds,
             image_bounds,
             corner_radii,
@@ -5828,9 +5880,11 @@ impl Window {
                     )
             },
             grayscale,
-        )
-        .log_err();
-        next_paint
+        );
+        if let Some(next_paint) = next_paint {
+            self.request_animation_frame_at(next_paint);
+        }
+        result
     }
 
     fn paint_image_frame<'a>(
@@ -8416,6 +8470,7 @@ impl Window {
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);
 
         self.sweep_freed_records(prev_root);
+        self.schedule_timed_redraw(cx);
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
