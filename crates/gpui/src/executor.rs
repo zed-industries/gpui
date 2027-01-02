@@ -158,6 +158,7 @@ impl BackgroundExecutor {
     where
         R: Send + 'static,
     {
+        // Boxed so that the task code is compiled once per output, not for each caller's future.
         self.inner.spawn(future.boxed())
     }
 
@@ -178,6 +179,8 @@ impl BackgroundExecutor {
     where
         R: Send + 'static,
     {
+        // Boxed for the same reason as the futures in `spawn`.
+        let work: Box<dyn FnOnce() -> R + Send> = Box::new(work);
         self.inner.spawn_blocking(work)
     }
 
@@ -193,7 +196,8 @@ impl BackgroundExecutor {
     where
         R: Send + 'static,
     {
-        self.inner.spawn_with_priority(priority, future)
+        // Boxed for the same reason as in `spawn`.
+        self.inner.spawn_with_priority(priority, future.boxed())
     }
 
     /// Returns monotonic time, using the virtual clock in tests.
