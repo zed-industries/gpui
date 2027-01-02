@@ -1,0 +1,1 @@
+gpui_platform_windows: Files dropped from 7-Zip are the extracted files, not the temporary folder 7-Zip lists while the drag is under way. They exist only while the drop is handled, so read or copy them in the drop handler.
