@@ -5,6 +5,9 @@ using namespace metal;
 
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
+// Bind arrays that grow with the scene as `const device`. NVIDIA Kepler GPUs read only the
+// first 64 KiB of a `constant` buffer, so later instances disappear.
+
 float4 hsla_to_rgba(Hsla hsla);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);
@@ -79,7 +82,7 @@ bool is_opaque_rectangle(Quad quad) {
 
 vertex QuadFragmentInput quad_vertex(
     uint vertex_id [[vertex_id]], uint quad_id [[instance_id]],
-    constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
+    const device Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
@@ -108,7 +111,7 @@ vertex QuadFragmentInput quad_vertex(
 }
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
-                              constant Quad *quads
+                              const device Quad *quads
                               [[buffer(QuadInputIndex_Quads)]]) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return input.background.color0;
@@ -451,7 +454,7 @@ struct OpaqueQuadFragmentInput {
 
 vertex OpaqueQuadFragmentInput opaque_quad_vertex(
     uint vertex_id [[vertex_id]], uint instance_id [[instance_id]],
-    constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
+    const device Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant uint *quad_count [[buffer(QuadInputIndex_QuadCount)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
@@ -554,7 +557,7 @@ float blurred_rounded_rect(float2 center_to_point, PreparedBlurredRoundedRect pr
 
 vertex ShadowFragmentInput shadow_vertex(
     uint vertex_id [[vertex_id]], uint shadow_id [[instance_id]],
-    constant Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
+    const device Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -580,7 +583,7 @@ vertex ShadowFragmentInput shadow_vertex(
 }
 
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
-                                constant Shadow *shadows
+                                const device Shadow *shadows
                                 [[buffer(ShadowInputIndex_Shadows)]]) {
   Shadow shadow = shadows[input.shadow_id];
 
@@ -618,7 +621,7 @@ struct UnderlineFragmentInput {
 
 vertex UnderlineFragmentInput underline_vertex(
     uint vertex_id [[vertex_id]], uint underline_id [[instance_id]],
-    constant Underline *underlines [[buffer(UnderlineInputIndex_Underlines)]],
+    const device Underline *underlines [[buffer(UnderlineInputIndex_Underlines)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -635,7 +638,7 @@ vertex UnderlineFragmentInput underline_vertex(
 }
 
 fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
-                                   constant Underline *underlines
+                                   const device Underline *underlines
                                    [[buffer(UnderlineInputIndex_Underlines)]]) {
   const float WAVE_FREQUENCY = 2.0;
   const float WAVE_HEIGHT_RATIO = 0.8;
@@ -675,7 +678,7 @@ struct MonochromeSpriteFragmentInput {
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
     uint vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
-    constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    const device MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
@@ -698,7 +701,7 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
 
 fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
-    constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    const device MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
@@ -725,7 +728,7 @@ struct PolychromeSpriteFragmentInput {
 
 vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
     uint vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
-    constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    const device PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
@@ -750,7 +753,7 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
 
 fragment float4 polychrome_sprite_fragment(
     PolychromeSpriteFragmentInput input [[stage_in]],
-    constant PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
+    const device PolychromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
@@ -783,8 +786,8 @@ struct PathTileFragmentInput {
 
 vertex PathTileFragmentInput path_tile_vertex(
     uint vertex_id [[vertex_id]], uint tile_id [[instance_id]],
-    constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
+    const device PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
+    const device PathPaint *paints [[buffer(PathTileInputIndex_Paints)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
   PathTile tile = tiles[tile_id];
@@ -881,9 +884,9 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference,
 
 fragment float4 path_tile_fragment(
     PathTileFragmentInput input [[stage_in]],
-    constant PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
-    constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
-    constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
+    const device PathTile *tiles [[buffer(PathTileInputIndex_Tiles)]],
+    const device PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
+    const device PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
   float2 center = floor(input.position.xy) + 0.5;
   if (input.background.tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
@@ -939,7 +942,7 @@ struct SurfaceFragmentInput {
 
 vertex SurfaceVertexOutput surface_vertex(
     uint vertex_id [[vertex_id]], uint surface_id [[instance_id]],
-    constant SurfaceBounds *surfaces [[buffer(SurfaceInputIndex_Surfaces)]],
+    const device SurfaceBounds *surfaces [[buffer(SurfaceInputIndex_Surfaces)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant Size_DevicePixels *texture_size
@@ -982,7 +985,7 @@ struct NativeViewVertexOutput {
 
 vertex NativeViewVertexOutput native_view_vertex(
     uint vertex_id [[vertex_id]], uint native_view_id [[instance_id]],
-    constant SurfaceBounds *native_views [[buffer(SurfaceInputIndex_Surfaces)]],
+    const device SurfaceBounds *native_views [[buffer(SurfaceInputIndex_Surfaces)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
