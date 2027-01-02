@@ -1351,6 +1351,18 @@ impl Element for InteractiveText {
                             }
                         }
                     });
+                } else if interactive_state.mouse_down_index.get().is_some() {
+                    // The press began when the text still had a click listener. End it at its
+                    // release, so that a later release can't complete it.
+                    let mouse_down = interactive_state.mouse_down_index.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture
+                            && event.button == MouseButton::Left
+                            && mouse_down.take().is_some()
+                        {
+                            window.refresh();
+                        }
+                    });
                 }
 
                 window.on_mouse_event({
@@ -1441,6 +1453,7 @@ mod tests {
     use super::*;
     use crate::{
         InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
+        util::FluentBuilder as _,
     };
 
     #[crate::test]
@@ -1689,6 +1702,7 @@ mod tests {
         layout: TextLayout,
         clicks: Rc<RefCell<Vec<usize>>>,
         hovers: Rc<RefCell<Vec<Option<usize>>>>,
+        disabled: Rc<Cell<bool>>,
     }
 
     impl Render for LinkView {
@@ -1700,8 +1714,10 @@ mod tests {
             div().child(
                 InteractiveText::new("links", text)
                     .on_hover(move |index, _, _, _| hovers.borrow_mut().push(index))
-                    .on_click(self.ranges.clone(), move |index, _, _| {
-                        clicks.borrow_mut().push(index)
+                    .when(!self.disabled.get(), |links| {
+                        links.on_click(self.ranges.clone(), move |index, _, _| {
+                            clicks.borrow_mut().push(index)
+                        })
                     }),
             )
         }
@@ -1824,6 +1840,30 @@ mod tests {
                 assert!(links.clicks.borrow().is_empty());
             }
             down(window, cx, first, MouseButton::Left);
+            up(window, cx, first, MouseButton::Left);
+            assert_eq!(*links.clicks.borrow(), [0]);
+        });
+    }
+
+    #[crate::test]
+    fn interactive_text_release_while_disabled_ends_press(cx: &mut TestAppContext) {
+        with_links(cx, |links, window, cx| {
+            let first = links.at(1);
+            let set_disabled = |disabled, window: &mut Window, cx: &mut App| {
+                links.disabled.set(disabled);
+                window.draw(cx);
+            };
+            down(window, cx, first, MouseButton::Left);
+            set_disabled(true, window, cx);
+            up(window, cx, first, MouseButton::Left);
+            set_disabled(false, window, cx);
+            down(window, cx, point(px(5.), px(200.)), MouseButton::Left);
+            up(window, cx, first, MouseButton::Left);
+            assert!(links.clicks.borrow().is_empty());
+
+            down(window, cx, first, MouseButton::Left);
+            set_disabled(true, window, cx);
+            set_disabled(false, window, cx);
             up(window, cx, first, MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0]);
         });

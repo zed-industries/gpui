@@ -2384,6 +2384,13 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
+                let binds_click_listeners = style.visibility != Visibility::Hidden
+                    && hitbox.is_some()
+                    && self.has_press_listeners();
+                if !binds_click_listeners && let Some(element_state) = element_state.as_deref() {
+                    element_state.end_press_on_release(window);
+                }
+
                 if style.visibility == Visibility::Hidden {
                     return;
                 }
@@ -2596,6 +2603,16 @@ impl Interactivity {
         }
     }
 
+    /// Whether a mouse press on this element can become a click or a drag.
+    fn has_press_listeners(&self) -> bool {
+        !self.click_listeners.is_empty()
+            || !self.aux_click_listeners.is_empty()
+            || self
+                .drag_drop
+                .as_ref()
+                .is_some_and(|drag| drag.drag_listener.is_some())
+    }
+
     fn paint_mouse_listeners(
         &mut self,
         hitbox: &Hitbox,
@@ -2631,6 +2648,7 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
+        let has_press_listeners = self.has_press_listeners();
         let (mut drag_listener, drop_listeners, can_drop_predicate) = self
             .drag_drop
             .as_mut()
@@ -2677,10 +2695,7 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
-            if !click_listeners.is_empty()
-                || !aux_click_listeners.is_empty()
-                || drag_listener.is_some()
-            {
+            if has_press_listeners {
                 let pending_mouse_down = element_state
                     .pending_mouse_down
                     .get_or_insert_with(Default::default)
@@ -2836,19 +2851,16 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
-                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
+                            let released = take_released_press(&pending_mouse_down, event);
+                            if released.is_some() {
                                 window.refresh();
                             }
+                            // Clear the pending mouse down event (without firing click handlers)
+                            // if the hitbox is not being hovered.
+                            // This avoids dragging elements that changed their position
+                            // immediately after being clicked.
+                            // See https://github.com/zed-industries/zed/issues/24600 for more details
+                            captured_mouse_down = released.filter(|_| hitbox.is_hovered(window));
                         }
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
@@ -3392,6 +3404,38 @@ pub struct InteractiveElementState {
     /// or visible tooltip is still hovered after the element has moved.
     tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+}
+
+impl InteractiveElementState {
+    /// Ends a press that began when the element still handled clicks, so that a later
+    /// release can't complete it.
+    fn end_press_on_release(&self, window: &mut Window) {
+        let Some(pending_mouse_down) = self
+            .pending_mouse_down
+            .as_ref()
+            .filter(|pending| pending.borrow().is_some())
+            .cloned()
+        else {
+            return;
+        };
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && take_released_press(&pending_mouse_down, event).is_some()
+            {
+                window.refresh();
+            }
+        });
+    }
+}
+
+/// Takes the pending press if `event` releases the button that started it.
+fn take_released_press(
+    pending_mouse_down: &RefCell<Option<MouseDownEvent>>,
+    event: &MouseUpEvent,
+) -> Option<MouseDownEvent> {
+    pending_mouse_down
+        .borrow_mut()
+        .take_if(|mouse_down| mouse_down.button == event.button)
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -6053,6 +6097,120 @@ mod tests {
             window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn click_needs_the_release_of_the_pressed_button(cx: &mut TestAppContext) {
+        struct View {
+            aux: bool,
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let aux_clicks = self.clicks.clone();
+                div()
+                    .id("button")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.borrow_mut().push("click"))
+                    .when(self.aux, |button| {
+                        button.on_aux_click(move |_, _, _| aux_clicks.borrow_mut().push("aux"))
+                    })
+            }
+        }
+
+        let position = point(px(10.), px(10.));
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        // With an aux listener, the later press replaces the earlier one.
+        for (aux, first_release, after_first, after_second) in [
+            (false, right, &[][..], &["click"][..]),
+            (false, left, &["click"], &["click"]),
+            (true, left, &[], &["aux"]),
+            (true, right, &["aux"], &["aux"]),
+        ] {
+            let case = format!("aux: {aux}, first release: {first_release:?}");
+            let clicks = Rc::default();
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                aux,
+                clicks: Rc::clone(&clicks),
+            });
+            let second_release = if first_release == left { right } else { left };
+
+            cx.simulate_mouse_down(position, left, Modifiers::none());
+            cx.simulate_mouse_down(position, right, Modifiers::none());
+            cx.simulate_mouse_up(position, first_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_first, "{case}");
+            cx.simulate_mouse_up(position, second_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_second, "{case}");
+        }
+    }
+
+    #[gpui::test]
+    fn release_ends_a_press_the_element_no_longer_handles(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum Button {
+            Clickable,
+            /// Nothing else needs a hitbox.
+            Inert,
+            Hoverable,
+            Hidden,
+        }
+
+        struct View {
+            button: Button,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let on_click = move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    clicks.set(clicks.get() + 1);
+                };
+                let button = div().id("button").size(px(20.));
+                div().size_full().child(match self.button {
+                    Button::Clickable => button.on_click(on_click),
+                    Button::Inert => button,
+                    Button::Hoverable => button.on_hover(|_, _, _| {}),
+                    Button::Hidden => button.on_click(on_click).invisible(),
+                })
+            }
+        }
+
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(100.), px(100.));
+        let left = MouseButton::Left;
+        for replacement in [Button::Inert, Button::Hoverable, Button::Hidden] {
+            let clicks = Rc::new(Cell::new(0));
+            let (view, mut cx) = cx.add_window_view(|_, _| View {
+                button: Button::Clickable,
+                clicks: clicks.clone(),
+            });
+            let set_button = |button, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.button = button;
+                    cx.notify();
+                });
+                cx.run_frame();
+            };
+
+            // Released while nothing handles clicks: the press is over.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_down(outside, left, Modifiers::none());
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 0, "{replacement:?}: pressed elsewhere");
+
+            // Still held when the listener returns: the press continues.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 1, "{replacement:?}: still held");
+        }
     }
 
     /// A key press or auto-repeat between mouse down and mouse up must not cancel the click.
