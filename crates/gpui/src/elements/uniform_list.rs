@@ -361,7 +361,8 @@ impl Element for UniformList {
             height: Pixels::from(content_height),
         };
 
-        let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        // `None` when the caller's style replaced the scrolling overflow set in `uniform_list`.
+        let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap_or_default();
         let y_flipped = self
             .scroll_handle
             .as_ref()
@@ -1146,5 +1147,29 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn a_list_that_hides_its_overflow_draws_from_the_first_row(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let rendered = Rc::new(RefCell::new(0..0));
+        let visible = rendered.clone();
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(50.)),
+            move |_, _| {
+                uniform_list("entries", 10, move |range, _, _| {
+                    // Measuring renders one row before the visible rows.
+                    *visible.borrow_mut() = range.clone();
+                    range
+                        .map(|_| canvas(|_, _, _| {}, |_, _, _, _| {}).h(px(20.)).w_full())
+                        .collect()
+                })
+                .size_full()
+                .overflow_hidden()
+                .into_any_element()
+            },
+        );
+        assert_eq!(*rendered.borrow(), 0..3);
     }
 }
