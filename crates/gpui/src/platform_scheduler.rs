@@ -275,18 +275,14 @@ impl QueuedTurn<'_> {
     /// Runs the turn, returning `false` if no task was ready for it.
     pub fn run(self) -> bool {
         self.session.session.turn_with(|metadata| {
-            crate::profiler::start_slice_poll(
-                metadata.spawned(),
-                metadata.location(),
-                self.starts_at,
-            );
+            crate::profiler::start_slice_poll(&metadata, self.starts_at);
             self.started.set(true);
         })
     }
 }
 
 fn profile_turn(metadata: RunnableMeta) -> impl Drop {
-    crate::profiler::update_running_task(metadata.spawned(), metadata.location());
+    crate::profiler::update_running_task(&metadata);
     gpui_util::defer(|| {
         crate::profiler::save_task_timing();
     })

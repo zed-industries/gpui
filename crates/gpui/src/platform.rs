@@ -1776,6 +1776,7 @@ pub type RunnableVariant = Runnable<RunnableMeta>;
 
 #[cfg(not(target_family = "wasm"))]
 fn run_blocking(runnable: RunnableVariant) {
+    #[cfg(feature = "profiler")]
     let _timing = crate::profiler::profile_blocking_task(runnable.metadata());
     runnable.run();
 }

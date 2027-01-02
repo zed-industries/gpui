@@ -510,9 +510,7 @@ extern "C" fn trampoline(context: *mut c_void) {
     // SAFETY: `context` came from `RunnableVariant::into_raw` in `dispatch` or `dispatch_after`.
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
 
-    let location = runnable.metadata().location();
-    let spawned = runnable.metadata().spawned();
-    gpui::profiler::update_running_task(spawned, location);
+    gpui::profiler::update_running_task(runnable.metadata());
     runnable.run();
     gpui::profiler::save_task_timing();
 }

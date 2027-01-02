@@ -13,7 +13,7 @@ use crate::{Action, App, WindowId};
 use crate::{SharedString, TasksIncluded};
 #[cfg(feature = "profiler")]
 use gpui_scheduler::Clock;
-use gpui_scheduler::{Instant, SpawnTime};
+use gpui_scheduler::{Instant, RunnableMeta, SpawnTime};
 use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
@@ -121,7 +121,7 @@ impl std::fmt::Debug for TaskTiming {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum TaskKind {
     Cooperative,
-    #[cfg(any(test, not(target_family = "wasm")))]
+    #[cfg(all(feature = "profiler", any(test, not(target_family = "wasm"))))]
     Blocking,
 }
 
@@ -509,7 +509,7 @@ impl TaskStatistics {
         self.add_runtime(timing);
         match kind {
             TaskKind::Cooperative => self.add_yield_timing(timing),
-            #[cfg(any(test, not(target_family = "wasm")))]
+            #[cfg(all(feature = "profiler", any(test, not(target_family = "wasm"))))]
             TaskKind::Blocking => (),
         }
     }
@@ -734,19 +734,19 @@ impl Drop for ThreadTimings {
 }
 
 #[doc(hidden)]
-/// Records that the task spawned at `spawned` from `location` started a poll.
-/// Called by [`ForegroundSession`](crate::ForegroundSession) for each foreground
-/// turn and by the platform dispatchers for the tasks they run themselves. The
-/// clock of both is the system clock.
+/// Records that the task with `metadata` started a poll. Called by
+/// [`ForegroundSession`](crate::ForegroundSession) for each foreground turn and
+/// by the platform dispatchers for the tasks they run themselves. The clock of
+/// both is the system clock.
 #[cfg(feature = "profiler")]
-pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
-    update_running_task_at(spawned, location, Instant::now());
+pub fn update_running_task(metadata: &RunnableMeta) {
+    update_running_task_at(metadata.spawned(), metadata.location(), Instant::now());
 }
 
 #[doc(hidden)]
 #[cfg(not(feature = "profiler"))]
 #[inline(always)]
-pub fn update_running_task(_: SpawnTime, _: &'static std::panic::Location<'_>) {}
+pub fn update_running_task(_: &RunnableMeta) {}
 
 /// [`update_running_task`] with the poll's start time read from the clock of
 /// the dispatcher polling it.
@@ -791,24 +791,22 @@ pub(crate) fn read_clock_before_poll() -> Instant {
 /// Like [`update_running_task`], for a poll that starts as the one before it
 /// ended, or at the time from [`begin_slice`] or [`read_clock_before_poll`].
 #[cfg(feature = "profiler")]
-pub(crate) fn start_slice_poll(
-    spawned: SpawnTime,
-    location: &'static std::panic::Location<'_>,
-    start: Instant,
-) {
+pub(crate) fn start_slice_poll(metadata: &RunnableMeta, start: Instant) {
     let start = if journal::slice_poll_can_start_at(start) {
         start
     } else {
         Instant::now()
     };
     THREAD_TIMINGS.with(|timings| {
-        timings.lock().update_running_task(spawned, location, start);
+        timings
+            .lock()
+            .update_running_task(metadata.spawned(), metadata.location(), start);
     });
 }
 
 #[cfg(not(feature = "profiler"))]
 #[inline(always)]
-pub(crate) fn start_slice_poll(_: SpawnTime, _: &'static std::panic::Location<'_>, _: Instant) {}
+pub(crate) fn start_slice_poll(_: &RunnableMeta, _: Instant) {}
 
 /// Records that the poll begun with [`start_slice_poll`] yielded.
 #[cfg(feature = "profiler")]
@@ -822,8 +820,8 @@ pub(crate) fn save_slice_poll(yielded_at: Instant) {
 #[inline(always)]
 pub(crate) fn save_slice_poll(_: Instant) {}
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
+#[cfg(all(feature = "profiler", not(target_family = "wasm")))]
+pub(crate) fn profile_blocking_task(metadata: &RunnableMeta) -> impl Drop + use<> {
     THREAD_TIMINGS.with(|timings| {
         timings.lock().start_task(ActiveTiming {
             spawned: metadata.spawned(),

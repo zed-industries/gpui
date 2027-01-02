@@ -58,7 +58,7 @@ headless-renderer = []
 font-kit = []
 wayland = []
 x11 = []
-profiler = ["dep:hdrhistogram"]
+profiler = ["dep:hdrhistogram", "gpui_scheduler/spawn-time"]
 stacker = ["dep:stacksafe"]
 hot-reload = [
     "dep:async-io",

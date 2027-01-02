@@ -138,6 +138,7 @@ impl SpawnTime {
 #[derive(Clone, Copy, Debug)]
 pub struct RunnableMeta {
     location: &'static Location<'static>,
+    #[cfg(any(test, feature = "spawn-time"))]
     spawned: SpawnTime,
     #[cfg(any(test, feature = "task-inspection"))]
     id: TaskId,
@@ -148,6 +149,7 @@ impl RunnableMeta {
     pub(crate) fn here() -> Self {
         Self {
             location: Location::caller(),
+            #[cfg(any(test, feature = "spawn-time"))]
             spawned: SpawnTime::new(Instant::now()),
             #[cfg(any(test, feature = "task-inspection"))]
             id: TaskId::next(),
@@ -160,6 +162,7 @@ impl RunnableMeta {
     }
 
     /// The moment the task was spawned.
+    #[cfg(any(test, feature = "spawn-time"))]
     pub const fn spawned(&self) -> SpawnTime {
         self.spawned
     }

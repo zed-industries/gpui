@@ -86,7 +86,11 @@ for a whole timed `block_on`, not for each park.
 `Timer::new` with `Timer::runnable()` (creating a timer paired with its
 completion `Runnable<RunnableMeta>`), and `RunnableMeta` and `SpawnTime` expose
 read-only `location()`, `spawned()` and `instant()` methods instead of public
-fields. Only `gpui_scheduler` creates `RunnableMeta` and `Task`s now, so
+fields. Tasks record when they were spawned only with the `spawn-time` feature
+of `gpui_scheduler`, which the `profiler` feature of `gpui` enables, so enable it
+if you call `spawned()`. `gpui::profiler::update_running_task` takes the
+`RunnableMeta` instead of its two fields.
+Only `gpui_scheduler` creates `RunnableMeta` and `Task`s now, so
 `RunnableMeta::new_with_callers_location` and `Task::from_async_task` have no
 replacement: spawn through an executor or `Timer::runnable()` instead.
 

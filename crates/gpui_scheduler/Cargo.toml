@@ -32,7 +32,9 @@ test-support = [
     "task-inspection",
 ]
 # `TaskId` and `LocalSession::tasks`. Each task stores its id and counts its polls.
-task-inspection = []
+task-inspection = ["spawn-time"]
+# `RunnableMeta::spawned`. Each spawn reads the clock.
+spawn-time = []
 # The `SEED` and `ITERATIONS` handling that benchmarks share with tests.
 bench-support = []
 #[deprecated(since = "0.4.0", note = "remove `wasm-threads` from gpui_scheduler features; it has no effect")]
