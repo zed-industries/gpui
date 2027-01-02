@@ -71,9 +71,10 @@ if [[ "$1" == x11 ]]; then
 fi
 
 # GPUI needs a wl_seat even without input; Sway provides one under its headless backend.
+# The extra outputs let tests ask for a display Sway wouldn't pick itself.
 # Let the test windows request their own sizes instead of tiling them.
-printf 'xwayland disable\noutput HEADLESS-1 resolution 1024x768\nfor_window [app_id="^gpui-native-test$"] floating enable\n' > "$XDG_RUNTIME_DIR/sway.conf"
-WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
+printf 'xwayland disable\noutput * resolution 1024x768\nfor_window [app_id="^gpui-native-test$"] floating enable\n' > "$XDG_RUNTIME_DIR/sway.conf"
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=3 WLR_RENDERER=pixman \
     sway -c "$XDG_RUNTIME_DIR/sway.conf" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
 compositor_pid=$!
 for attempt in {1..100}; do
@@ -82,6 +83,8 @@ for attempt in {1..100}; do
             export WAYLAND_DISPLAY="${socket##*/}"
             export GPUI_TEST_ISOLATED_DISPLAY="$WAYLAND_DISPLAY"
             export GPUI_TEST_WINDOW_MANAGER=1
+            SWAYSOCK="$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)"
+            export SWAYSOCK
             run_tests
             exit
         fi

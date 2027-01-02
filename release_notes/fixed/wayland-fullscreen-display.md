@@ -1,0 +1,1 @@
+gpui_platform_linux: Send a window to the display set in `WindowOptions::display_id` when it enters fullscreen on Wayland. Once the window has been on that display or moved to another one, fullscreen keeps it on its current display.
