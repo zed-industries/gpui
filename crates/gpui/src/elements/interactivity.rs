@@ -2754,7 +2754,10 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            *pending_mouse_down.borrow_mut() = Some(PendingMouseDown {
+                                event: event.clone(),
+                                starting_drag: false,
+                            });
                             window.refresh();
                         }
                     }
@@ -2773,16 +2776,29 @@ impl Interactivity {
                             return;
                         }
 
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
-                            && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
+                        let mut pending = pending_mouse_down.borrow_mut();
+                        let Some(mouse_down) = pending.as_mut() else {
+                            return;
+                        };
+                        if mouse_down.starting_drag {
+                            // The constructor below dispatched this event. Don't let an ancestor
+                            // start a drag with it either.
+                            cx.stop_propagation();
+                        } else if !cx.has_active_drag()
+                            && (event.position - mouse_down.event.position).magnitude()
+                                > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
-                            && mouse_down.button == MouseButton::Left
+                            && mouse_down.event.button == MouseButton::Left
                         {
+                            mouse_down.starting_drag = true;
+                            // Release the borrow. The constructor can redraw the window and
+                            // dispatch events, which read and replace the pending mouse down. Keep
+                            // it pending meanwhile, or a redraw would report the element as
+                            // hovered.
+                            drop(pending);
                             *clicked_state.borrow_mut() = ElementClickedState::default();
                             let cursor_offset = event.position - origin;
-                            let drag = (listener.render)(
+                            let view = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
                                 window,
@@ -2796,14 +2812,21 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
-                            cx.start_local_drag(AnyDrag {
-                                view: drag,
+                            let drag = AnyDrag {
+                                view,
                                 value: listener.value,
                                 cursor_offset,
                                 cursor_style: drag_cursor_style,
                                 external_payload_source,
-                            });
-                            pending_mouse_down.take();
+                            };
+                            // The constructor may have dispatched a mouse up, and then even another
+                            // mouse down.
+                            let mouse_down = pending_mouse_down
+                                .borrow_mut()
+                                .take_if(|mouse_down| mouse_down.starting_drag);
+                            if mouse_down.is_some() {
+                                cx.start_local_drag(drag);
+                            }
                             window.refresh();
                             cx.stop_propagation();
                         }
@@ -3432,7 +3455,7 @@ pub struct InteractiveElementState {
     laid_out_hover: Option<Rc<Cell<LaidOutHover>>>,
     laid_out_group_hover: Option<Rc<Cell<LaidOutHover>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
+    pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<PendingMouseDown>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
     /// recording that we are waiting for the matching keyup to fire a keyboard
@@ -3472,14 +3495,22 @@ impl InteractiveElementState {
     }
 }
 
+/// A mouse down on the element that hasn't ended in a mouse up or a drag.
+pub(crate) struct PendingMouseDown {
+    event: MouseDownEvent,
+    /// Whether this mouse down is starting a drag, whose view is being constructed.
+    starting_drag: bool,
+}
+
 /// Takes the pending press if `event` releases the button that started it.
 fn take_released_press(
-    pending_mouse_down: &RefCell<Option<MouseDownEvent>>,
+    pending_mouse_down: &RefCell<Option<PendingMouseDown>>,
     event: &MouseUpEvent,
 ) -> Option<MouseDownEvent> {
     pending_mouse_down
         .borrow_mut()
-        .take_if(|mouse_down| mouse_down.button == event.button)
+        .take_if(|mouse_down| mouse_down.event.button == event.button)
+        .map(|mouse_down| mouse_down.event)
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -4062,8 +4093,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, Div, GestureTuning, InputEvent, IntoElement,
-        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        Keystroke, Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, TestAppContext,
+        TouchEvent, TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -5462,6 +5493,115 @@ mod tests {
                 "{child:?}"
             );
             assert_highlighted(false, &mut cx);
+        }
+    }
+
+    #[gpui::test]
+    fn drag_constructor_can_reenter_the_window(cx: &mut TestAppContext) {
+        struct View {
+            nested_events: Vec<PlatformInput>,
+            constructed: Rc<Cell<usize>>,
+            clicks: Rc<Cell<usize>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let nested_events = self.nested_events.clone();
+                let constructed = self.constructed.clone();
+                let clicks = self.clicks.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                // Pressing the child also presses its parent, which can be dragged too.
+                div()
+                    .id("parent")
+                    .size_full()
+                    .on_drag((), |_, _, _, _| -> Entity<crate::Empty> {
+                        panic!("the parent's drag started")
+                    })
+                    .child(
+                        div()
+                            .id("child")
+                            .size(px(100.))
+                            .on_hover(move |is_hovered, _, _| {
+                                hover_transitions.borrow_mut().push(*is_hovered);
+                            })
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                            .on_drag((), move |_, _, window, cx| {
+                                constructed.set(constructed.get() + 1);
+                                // Only once, so that starting the drag again can't recurse forever.
+                                if constructed.get() == 1 {
+                                    // Drawing registers new mouse listeners, which then receive
+                                    // the events.
+                                    window.draw(cx);
+                                    for event in &nested_events {
+                                        window.dispatch_event(event.clone(), cx);
+                                    }
+                                }
+                                cx.new(|_| crate::Empty)
+                            }),
+                    )
+            }
+        }
+
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::none();
+        let position = point(px(50.), px(50.));
+        let mouse_move = MouseMoveEvent {
+            position: point(px(150.), px(150.)),
+            pressed_button: Some(button),
+            modifiers,
+        }
+        .to_platform_input();
+        let mouse_up = MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input();
+        let mouse_down = MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input();
+
+        // What the constructor dispatches after it redraws the window, whether the drag starts, and
+        // the number of clicks before and after the button is released.
+        let cases = [
+            (vec![], true, [0, 0]),
+            (vec![mouse_move], true, [0, 0]),
+            (vec![mouse_up.clone()], false, [1, 1]),
+            (vec![mouse_up, mouse_down], false, [1, 2]),
+        ];
+        for (nested_events, starts_drag, [clicks_before, clicks_after]) in cases {
+            let constructed = Rc::new(Cell::new(0));
+            let clicks = Rc::new(Cell::new(0));
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view({
+                let constructed = constructed.clone();
+                let clicks = clicks.clone();
+                let hover_transitions = hover_transitions.clone();
+                move |_, _| View {
+                    nested_events,
+                    constructed,
+                    clicks,
+                    hover_transitions,
+                }
+            });
+            cx.simulate_mouse_move(point(px(10.), px(10.)), None, modifiers);
+            cx.simulate_mouse_down(point(px(10.), px(10.)), button, modifiers);
+            cx.simulate_mouse_move(position, button, modifiers);
+            assert_eq!(cx.update(|_, cx| cx.has_active_drag()), starts_drag);
+            assert_eq!(constructed.get(), 1);
+            assert_eq!(clicks.get(), clicks_before);
+            assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+            cx.simulate_mouse_up(position, button, modifiers);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(clicks.get(), clicks_after);
         }
     }
 
