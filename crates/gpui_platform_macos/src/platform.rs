@@ -36,7 +36,7 @@ use objc2_app_kit::{
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
     NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
-    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWindowAnimationBehavior, NSWorkspace,
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
     NSWorkspaceWillSleepNotification,
 };
@@ -337,8 +337,13 @@ impl MacPlatform {
     /// stay there, frozen, until the process exits.
     fn hide_native_windows(&self) {
         for window in NSApplication::sharedApplication(self.1).windows() {
+            // An animated window, such as a popup, stays visible until the run loop animates it.
+            window.setAnimationBehavior(NSWindowAnimationBehavior::None);
             window.orderOut(None);
         }
+        // The run loop would otherwise commit this.
+        // SAFETY: `flush` takes no arguments, and this is the main thread.
+        let _: () = unsafe { msg_send![class!(CATransaction), flush] };
     }
 
     pub fn new(headless: bool) -> Self {

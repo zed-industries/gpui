@@ -183,7 +183,7 @@ fn run_windowed(scenario: Scenario, mode: QuitMode) {
     assert_eq!(Rc::strong_count(&held), 1, "quit retained app state");
     #[cfg(target_os = "macos")]
     for window in application_on_main_thread().windows() {
-        assert!(!window.isVisible(), "quit left a window on screen");
+        assert!(!window.isVisible(), "quit left {window:?} on screen");
     }
 }
 
