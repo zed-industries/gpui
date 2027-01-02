@@ -750,3 +750,65 @@ fn a_mouse_exit_repaints_hover_styles(cx: &mut TestAppContext) {
         repaint(&mut cx);
     }
 }
+
+#[gpui::test]
+fn closing_a_window_from_a_close_callback_reports_both(cx: &mut TestAppContext) {
+    let first = cx.add_window(|_, _| EmptyView);
+    let second = cx.add_window(|_, _| EmptyView);
+    let (first_id, second_id) = (first.window_id(), second.window_id());
+    let closed = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        cx.on_window_closed({
+            let closed = closed.clone();
+            move |cx, id| {
+                assert!(cx.windows().iter().all(|window| window.window_id() != id));
+                closed.borrow_mut().push(("closes the other", id));
+                if id == first_id {
+                    second
+                        .update(cx, |_, window, _| window.remove_window())
+                        .expect("second window is open");
+                }
+            }
+        })
+        .detach();
+        cx.on_window_closed({
+            let closed = closed.clone();
+            move |_, id| closed.borrow_mut().push(("records", id))
+        })
+        .detach();
+    });
+
+    first
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("first window is open");
+
+    assert_eq!(
+        *closed.borrow(),
+        [
+            ("closes the other", first_id),
+            ("records", first_id),
+            ("closes the other", second_id),
+            ("records", second_id),
+        ]
+    );
+    assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn a_close_callback_can_update_the_entity_that_closed_the_window(cx: &mut TestAppContext) {
+    let window = cx.add_window(|_, _| EmptyView);
+    let closed = cx.new(|_| Counter(0));
+    cx.update(|cx| {
+        let closed = closed.clone();
+        cx.on_window_closed(move |cx, _| closed.update(cx, |closed, _| closed.0 += 1))
+            .detach();
+    });
+
+    closed.update(cx, |_, cx| {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("window is open");
+    });
+
+    assert_eq!(closed.read_with(cx, |closed, _| closed.0), 1);
+}

@@ -2465,7 +2465,8 @@ impl App {
             Effect::Emit { .. }
             | Effect::RefreshWindows
             | Effect::Defer { .. }
-            | Effect::EntityCreated { .. } => {}
+            | Effect::EntityCreated { .. }
+            | Effect::WindowClosed { .. } => {}
         };
 
         self.pending_effects.push_back(effect);
@@ -2510,6 +2511,9 @@ impl App {
                             window,
                         } => {
                             this.apply_entity_created_effect(entity, tid, window);
+                        }
+                        Effect::WindowClosed { window_id } => {
+                            this.apply_window_closed_effect(window_id);
                         }
                     }
                 } else {
@@ -2614,6 +2618,23 @@ impl App {
 
     fn apply_defer_effect(&mut self, callback: Box<dyn FnOnce(&mut Self) + 'static>) {
         callback(self);
+    }
+
+    fn apply_window_closed_effect(&mut self, window_id: WindowId) {
+        self.window_closed_observers.clone().retain(|callback| {
+            callback(self, window_id);
+            true
+        });
+
+        let quit_on_empty = match self.quit_mode {
+            QuitMode::Explicit => false,
+            QuitMode::LastWindowClosed => true,
+            QuitMode::Default => self.platform.quits_after_last_window_by_default(),
+        };
+
+        if quit_on_empty && self.windows.is_empty() {
+            self.quit();
+        }
     }
 
     fn apply_entity_created_effect(
@@ -3245,8 +3266,10 @@ impl App {
         }))
     }
 
-    /// Register a callback to be invoked when a window is closed
-    /// The window is no longer accessible at the point this callback is invoked.
+    /// Registers a callback to be invoked after a window is closed.
+    ///
+    /// The callback runs at the end of the current effect cycle, when the window is no longer
+    /// accessible. It can close other windows, which are then reported in turn.
     pub fn on_window_closed(
         &self,
         on_closed: impl FnMut(&mut App, WindowId) + 'static,
@@ -3551,20 +3574,7 @@ impl App {
                         }
                     }
 
-                    cx.window_closed_observers.clone().retain(|callback| {
-                        callback(cx, window_id);
-                        true
-                    });
-
-                    let quit_on_empty = match cx.quit_mode {
-                        QuitMode::Explicit => false,
-                        QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cx.platform.quits_after_last_window_by_default(),
-                    };
-
-                    if quit_on_empty && cx.windows.is_empty() {
-                        cx.quit();
-                    }
+                    cx.push_effect(Effect::WindowClosed { window_id });
                 } else {
                     cx.windows.get_mut(window_id)?.replace(window);
                 }
@@ -3688,6 +3698,9 @@ pub(crate) enum Effect {
         tid: TypeId,
         window: Option<WindowId>,
     },
+    WindowClosed {
+        window_id: WindowId,
+    },
 }
 
 impl std::fmt::Debug for Effect {
@@ -3701,6 +3714,7 @@ impl std::fmt::Debug for Effect {
             }
             Effect::Defer { .. } => write!(f, "Defer(..)"),
             Effect::EntityCreated { entity, .. } => write!(f, "EntityCreated({:?})", entity),
+            Effect::WindowClosed { window_id } => write!(f, "WindowClosed({:?})", window_id),
         }
     }
 }
