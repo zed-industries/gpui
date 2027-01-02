@@ -416,13 +416,34 @@ pub struct Path {
     /// Closed contours of monotone curves, in logical pixels.
     curves: Arc<[PathCurve]>,
     even_odd: bool,
+    origin: Point<Pixels>,
+    scale: f32,
 }
 
 impl Path {
+    /// Returns a path sharing these curves, with its placement replaced.
+    /// Each point `p` paints at `origin + p * scale` in logical pixels.
+    ///
+    /// # Panics
+    /// Panics for non-finite inputs or a non-positive scale.
+    #[must_use]
+    pub fn placed_at(&self, origin: Point<Pixels>, scale: f32) -> Self {
+        assert!(origin.x.0.is_finite() && origin.y.0.is_finite());
+        assert!(scale.is_finite() && scale > 0.);
+        Self {
+            curves: self.curves.clone(),
+            even_odd: self.even_odd,
+            origin,
+            scale,
+        }
+    }
+
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
             curves: curves.into(),
             even_odd: matches!(fill_rule, FillRule::EvenOdd),
+            origin: Point::default(),
+            scale: 1.,
         }
     }
 
@@ -432,8 +453,15 @@ impl Path {
 
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
-    pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        winding::bin(&self.curves, self.even_odd, scale)
+    pub(crate) fn bin(&self, display_scale: f32) -> PathTiles {
+        debug_assert!(display_scale > 0.0 && display_scale.is_finite());
+        let origin = self.origin.map(|p| p.0 * display_scale);
+        winding::bin(
+            &self.curves,
+            self.even_odd,
+            self.scale * display_scale,
+            origin,
+        )
     }
 }
 
