@@ -500,14 +500,11 @@ impl Model {
     /// Queues the tasks that yielded behind the others.
     fn resume_yielded(&mut self) {
         for normal_lane in [true, false] {
-            let (yielded, queue) = mem::take(&mut self.queue)
-                .into_iter()
-                .partition::<VecDeque<_>, _>(|(_, lane)| match lane {
-                    Lane::Yielded { normal } => *normal == normal_lane,
-                    Lane::Normal | Lane::Idle { deadline: _ } => false,
-                });
-            self.queue = queue;
-            for (id, _) in yielded {
+            while let Some(index) = self.queue.iter().position(|(_, lane)| match lane {
+                Lane::Yielded { normal } => *normal == normal_lane,
+                Lane::Normal | Lane::Idle { deadline: _ } => false,
+            }) && let Some((id, _)) = self.queue.remove(index)
+            {
                 self.push_in_lane(id);
             }
         }
