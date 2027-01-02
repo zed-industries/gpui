@@ -16,7 +16,7 @@ pub(crate) use task::{Cancelled, PanicTarget, SessionTask};
 use crate::{
     Clock, Instant, LocalDispatch, LocalExecutor, RunnableMeta, Scheduler,
     local_session::{
-        inbox::{DroppedTasks, Inbox, Next, PopKind, RearmOrWake, RearmWake},
+        inbox::{DroppedTasks, Inbox, Next, PopKind, RearmOrWake, RearmWake, YieldsTo},
         task::TaskHeader,
     },
 };
@@ -96,7 +96,8 @@ impl UnstartedSession<PerTurn> {
 
 impl UnstartedSession<Coalesced> {
     fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> (SessionHandle, Self) {
-        Self::from_inbox(Inbox::with_wake(Lifetime::Work, wake))
+        // A dedicated thread has no event loop that a busy task could hold up.
+        Self::from_inbox(Inbox::with_wake(Lifetime::Work, YieldsTo::Queue, wake))
     }
 }
 
@@ -433,11 +434,16 @@ impl LocalSession<Coalesced> {
     /// [`LocalDispatch::WhenIdle`] work has no idle lane of its own here and its
     /// timeout is ignored. Turns take it at a low priority instead: while
     /// normal work is queued, it gets one turn for every few normal ones.
+    ///
+    /// A task that wakes itself while it is being polled yields to the event
+    /// loop: [`Self::turn`] doesn't take it again until [`Self::rearm_wake`]
+    /// returns [`WakeStatus::Yielded`], or [`Self::rearm_or_wake`] or
+    /// [`Self::resume_yielded`] is called.
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let inbox = Inbox::with_wake(Lifetime::Owner, wake);
+        let inbox = Inbox::with_wake(Lifetime::Owner, YieldsTo::EventLoop, wake);
         Self::from_inbox(SessionId::next(), scheduler, Box::new(ThreadHost), inbox)
     }
 
@@ -448,11 +454,19 @@ impl LocalSession<Coalesced> {
         }
     }
 
+    /// Lets turns take the tasks that yielded, for an event loop that has had a
+    /// pass and takes more turns without calling [`Self::rearm_wake`] or
+    /// [`Self::rearm_or_wake`] first.
+    pub fn resume_yielded(&self) {
+        self.0.inbox.resume_yielded();
+    }
+
     /// Re-arms a coalesced wake notification if no turns remain queued.
     pub fn rearm_wake(&self) -> WakeStatus {
         match self.0.inbox.rearm_wake(self.close_when_unused()) {
             RearmWake::Rearmed => WakeStatus::Rearmed,
             RearmWake::MoreWork => WakeStatus::MoreWork,
+            RearmWake::Yielded => WakeStatus::Yielded,
             RearmWake::Unused => {
                 self.close();
                 WakeStatus::Rearmed

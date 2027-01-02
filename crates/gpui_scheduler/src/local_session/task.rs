@@ -12,7 +12,7 @@ use crate::{TaskSnapshot, TaskStatus};
 use std::sync::atomic::AtomicU32;
 use std::{
     any::Any,
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     future::Future,
     marker::PhantomData,
     mem,
@@ -68,6 +68,12 @@ enum PollState {
     Idle,
     Running,
     RunningWoken,
+}
+
+thread_local! {
+    /// The task whose future this thread is polling, innermost if polls are
+    /// nested. Only compared, as nothing keeps it alive for whoever reads it.
+    static POLLED: Cell<Option<NonNull<TaskHeader>>> = const { Cell::new(None) };
 }
 
 enum NeverStart {}
@@ -357,6 +363,13 @@ impl TaskRef {
     #[inline]
     pub(super) fn ptr_eq(&self, raw: NonNull<TaskHeader>) -> bool {
         self.0 == raw
+    }
+
+    /// Whether the calling thread is inside a poll of this task's future, and
+    /// not in another task's poll nested in it.
+    #[inline]
+    pub(super) fn is_polled_by_caller(&self) -> bool {
+        POLLED.get() == Some(self.0)
     }
 
     /// Whether the task was cancelled with its future still to drop, which
@@ -1071,6 +1084,7 @@ where
             .polls
             .store(header.polls.load(Relaxed).saturating_add(1), Relaxed);
 
+        let polled = mem::DropGuard::new(POLLED.replace(Some(raw)), |outer| POLLED.set(outer));
         // SAFETY: We hold `poll_state == Running` on `session`'s thread; no re-entrant operation
         // touches `Stage` while `Running`, and `future` remains pinned inside `stage` until dropped.
         let poll_outcome = unsafe {
@@ -1084,6 +1098,7 @@ where
                 Ok(future.poll(&mut cx))
             }
         };
+        drop(polled);
         mem::DropGuard::dismiss(unwind_guard);
 
         match poll_outcome {

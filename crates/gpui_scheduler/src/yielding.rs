@@ -12,9 +12,10 @@ use std::{
 /// Yields once: the task goes to the back of its queue, behind everything that
 /// is already waiting for a turn.
 ///
-/// An event loop may run several turns before it handles input, so input can
-/// still have to wait. In a loop that runs for long,
-/// [`LocalExecutor::yield_if_needed`] does the same but less often.
+/// On a session that an event loop drives, the task's next turn also waits until
+/// that loop has had a pass, so that input and frames get a chance. That makes a
+/// yield cost more than an `await` that waits for another task. In a loop that
+/// runs for long, [`LocalExecutor::yield_if_needed`] does the same but less often.
 ///
 /// ```
 /// use gpui_scheduler::{LocalExecutor, yield_now};

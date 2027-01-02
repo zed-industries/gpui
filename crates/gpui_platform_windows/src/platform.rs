@@ -56,8 +56,9 @@ use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowIn
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
-/// How long foreground tasks run before the UI thread returns to native messages.
-const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(10);
+/// How long foreground tasks run before the UI thread returns to native messages:
+/// half a frame at 120 Hz.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -2282,6 +2283,30 @@ mod tests {
             assert!(weak_platform.upgrade().is_none(), "platform retained");
         }
         println!("{COMPLETED}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_yielding_task_gets_a_turn_for_each_resize_tick() -> anyhow::Result<()> {
+        use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Duration};
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let polls = Rc::new(Cell::new(0));
+        let _task = platform.foreground_executor.spawn(poll_fn({
+            let polls = polls.clone();
+            move |cx| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 10 {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }));
+        for tick in 1..=3 {
+            platform.inner.foreground.drain_during_resize(Duration::MAX);
+            assert_eq!(polls.get(), tick);
+        }
         Ok(())
     }
 

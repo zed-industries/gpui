@@ -382,7 +382,8 @@ impl ForegroundExecutor {
     /// longer than `budget`. On the main thread, a few milliseconds leave most of a
     /// frame for the rest of the application.
     ///
-    /// When this yields, the task goes to the back of its queue. On its next turn, it
+    /// When this yields, the task goes to the back of its queue, and the platform's
+    /// event loop gets to run before the task's next turn. On that turn, it
     /// continues from here without checking again, so a loop always gets to do some
     /// work between two yields. That holds even for [`Duration::ZERO`], which yields
     /// at every check, and if something else in the same task uses up the budget.

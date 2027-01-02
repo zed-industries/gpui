@@ -118,22 +118,27 @@ impl ForegroundQueue {
     ) {
         let start = Instant::now();
         let mut after_empty_pop = Some(after_empty_pop);
-        while start.elapsed() < budget {
-            if !self.run_next_turn(&mut after_empty_pop) {
-                return;
+        loop {
+            if start.elapsed() >= budget {
+                log::debug!("foreground task timeout reached");
+                break;
+            }
+            match self.run_next_turn(&mut after_empty_pop) {
+                NextTurn::Ran => {}
+                NextTurn::Yielded => break,
+                NextTurn::Empty => return,
             }
         }
 
-        log::debug!("foreground task timeout reached");
         pump_events();
         if !self.quit_posted.get() {
             self.session.rearm_or_wake();
         }
     }
 
-    fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> bool {
+    fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> NextTurn {
         if self.session.turn() {
-            return true;
+            return NextTurn::Ran;
         }
 
         if let Some(enqueue) = after_empty_pop.take() {
@@ -141,8 +146,10 @@ impl ForegroundQueue {
         }
 
         match self.session.rearm_wake() {
-            WakeStatus::Rearmed => false,
-            WakeStatus::MoreWork => self.session.turn(),
+            WakeStatus::Rearmed => NextTurn::Empty,
+            WakeStatus::MoreWork if self.session.turn() => NextTurn::Ran,
+            WakeStatus::MoreWork => NextTurn::Empty,
+            WakeStatus::Yielded => NextTurn::Yielded,
         }
     }
 
@@ -150,8 +157,18 @@ impl ForegroundQueue {
     /// Turns left over after `budget` wait for that wake or the next timer message.
     pub(crate) fn drain_during_resize(&self, budget: Duration) {
         let start = Instant::now();
+        // The size/move loop has had a pass since the previous timer message.
+        self.session.resume_yielded();
         while start.elapsed() < budget && self.session.turn() {}
     }
+}
+
+enum NextTurn {
+    Ran,
+    /// Only tasks that yielded to the message loop are left.
+    Yielded,
+    /// The next wake is armed.
+    Empty,
 }
 
 struct WindowsDispatcher {

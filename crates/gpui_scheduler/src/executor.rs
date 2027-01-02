@@ -535,7 +535,9 @@ impl DedicatedExecutor {
                     while session.turn() {}
                     match session.rearm_wake() {
                         crate::WakeStatus::Rearmed if !session.is_closed() => std::thread::park(),
-                        crate::WakeStatus::Rearmed | crate::WakeStatus::MoreWork => {}
+                        crate::WakeStatus::Rearmed
+                        | crate::WakeStatus::MoreWork
+                        | crate::WakeStatus::Yielded => {}
                     }
                 }
             }),

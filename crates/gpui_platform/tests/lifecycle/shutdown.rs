@@ -25,6 +25,7 @@ enum Scenario {
     Headless,
     HeadlessForeground,
     BusyQuit,
+    YieldingTask,
     BackgroundAwaiters,
     ShutdownTimeoutAtLaunch,
     ShutdownTimeoutWhileRunning,
@@ -43,6 +44,7 @@ impl Scenario {
                 "foreground_tasks_run_for_off_thread_wakes_bursts_and_idle_work"
             }
             Self::BusyQuit => "quit_takes_effect_while_a_task_keeps_yielding",
+            Self::YieldingTask => "a_yielding_task_lets_the_event_loop_run_between_polls",
             Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
             Self::ShutdownTimeoutAtLaunch => "quit_waits_for_the_timeout_set_at_launch",
             Self::ShutdownTimeoutWhileRunning => "quit_waits_for_the_timeout_set_while_running",
@@ -60,6 +62,7 @@ pub(crate) fn run() {
         Scenario::Headless,
         Scenario::HeadlessForeground,
         Scenario::BusyQuit,
+        Scenario::YieldingTask,
         Scenario::BackgroundAwaiters,
         Scenario::ShutdownTimeoutAtLaunch,
         Scenario::ShutdownTimeoutWhileRunning,
@@ -73,6 +76,7 @@ pub(crate) fn run() {
             Scenario::Headless => crate::headless::run_child(COMPLETED),
             Scenario::HeadlessForeground => crate::foreground::run_child(COMPLETED),
             Scenario::BusyQuit => crate::busy_quit::run_child(COMPLETED),
+            Scenario::YieldingTask => crate::yielding::run_child(COMPLETED),
             Scenario::BackgroundAwaiters => crate::awaiters::run_child(COMPLETED),
             Scenario::ShutdownTimeoutAtLaunch => {
                 crate::shutdown_timeout::run_child(Configure::AtLaunch, COMPLETED);
@@ -102,6 +106,7 @@ pub(crate) fn run() {
                 Scenario::Headless
                 | Scenario::HeadlessForeground
                 | Scenario::BusyQuit
+                | Scenario::YieldingTask
                 | Scenario::BackgroundAwaiters
                 | Scenario::ShutdownTimeoutAtLaunch
                 | Scenario::ShutdownTimeoutWhileRunning => false,
@@ -154,6 +159,7 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
         | Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
+        | Scenario::YieldingTask
         | Scenario::BackgroundAwaiters
         | Scenario::ShutdownTimeoutAtLaunch
         | Scenario::ShutdownTimeoutWhileRunning => (0, 1),
@@ -269,6 +275,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
         Scenario::Headless
         | Scenario::HeadlessForeground
         | Scenario::BusyQuit
+        | Scenario::YieldingTask
         | Scenario::BackgroundAwaiters
         | Scenario::ShutdownTimeoutAtLaunch
         | Scenario::ShutdownTimeoutWhileRunning => {
@@ -335,6 +342,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             Scenario::Headless
             | Scenario::HeadlessForeground
             | Scenario::BusyQuit
+            | Scenario::YieldingTask
             | Scenario::BackgroundAwaiters
             | Scenario::ShutdownTimeoutAtLaunch
             | Scenario::ShutdownTimeoutWhileRunning => {

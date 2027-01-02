@@ -1066,7 +1066,7 @@ fn submit_concurrently_to_coalesced_session(yields: Yield) {
             Yield::WhenEmpty => {
                 while session.turn() {}
                 match session.rearm_wake() {
-                    WakeStatus::MoreWork => continue,
+                    WakeStatus::MoreWork | WakeStatus::Yielded => continue,
                     WakeStatus::Rearmed => armed += 1,
                 }
             }
@@ -2941,6 +2941,151 @@ fn coalesced_sessions_take_idle_work_behind_normal_work_without_starving_it() {
     while session.turn() {}
     assert_eq!(*order.borrow(), ["normal 6", "idle 4"]);
     assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+}
+
+/// Logs `name` in each poll and wakes itself during the first `yields` of them.
+fn yielding(
+    log: &Rc<RefCell<Vec<&'static str>>>,
+    name: &'static str,
+    mut yields: usize,
+) -> impl Future<Output = ()> + use<> {
+    let log = log.clone();
+    std::future::poll_fn(move |cx| {
+        log.borrow_mut().push(name);
+        if yields == 0 {
+            return Poll::Ready(());
+        }
+        yields -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+}
+
+#[test]
+fn a_yielding_task_waits_for_the_event_loop_while_others_keep_running() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let session = LocalSession::with_wake(scheduler(), {
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, SeqCst);
+        }
+    });
+    let executor = session.executor();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (sender, receiver) = oneshot::channel();
+    executor.spawn(yielding(&log, "yields", 3)).detach();
+    executor
+        .spawn({
+            let log = log.clone();
+            async move {
+                receiver.await.unwrap();
+                log.borrow_mut().push("woken");
+            }
+        })
+        .detach();
+    executor
+        .spawn(async move { sender.send(()).unwrap() })
+        .detach();
+
+    // A task woken by another one still runs in the same slice.
+    while session.turn() {}
+    assert_eq!(*log.borrow(), ["yields", "woken"]);
+    assert_eq!(session.pending_turns(), 1);
+
+    // Each way of telling the session that the event loop has its pass.
+    assert_eq!(session.rearm_wake(), WakeStatus::Yielded);
+    assert_eq!(wakes.load(SeqCst), 1);
+    while session.turn() {}
+    assert_eq!(log.borrow().len(), 3);
+
+    session.rearm_or_wake();
+    assert_eq!(wakes.load(SeqCst), 2);
+    while session.turn() {}
+    assert_eq!(log.borrow().len(), 4);
+
+    session.resume_yielded();
+    assert_eq!(wakes.load(SeqCst), 2);
+    while session.turn() {}
+    assert_eq!(log.borrow().len(), 5);
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+}
+
+#[test]
+fn a_wake_from_another_thread_during_a_poll_is_not_a_yield() {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let mut polls = 0;
+    let task = session.executor().spawn(std::future::poll_fn(move |cx| {
+        polls += 1;
+        if polls == 2 {
+            return Poll::Ready(());
+        }
+        let waker = cx.waker().clone();
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        Poll::Pending
+    }));
+    while session.turn() {}
+    assert!(task.is_ready());
+}
+
+#[test]
+fn a_task_that_runs_a_nested_turn_can_still_yield() {
+    let session = Rc::new(LocalSession::with_wake(scheduler(), || {}));
+    let executor = session.executor();
+    let polls = Rc::new(Cell::new(0));
+    let _task = executor.spawn(std::future::poll_fn({
+        let session = session.clone();
+        let polls = polls.clone();
+        move |cx| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 2 {
+                return Poll::Ready(());
+            }
+            assert!(session.turn());
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }));
+    executor.spawn(async {}).detach();
+    while session.turn() {}
+    assert_eq!(polls.get(), 1);
+    assert_eq!(session.rearm_wake(), WakeStatus::Yielded);
+    while session.turn() {}
+    assert_eq!(polls.get(), 2);
+}
+
+#[test]
+fn a_yielding_task_keeps_running_on_a_dedicated_thread() {
+    let (_dedicated, seed) = DedicatedExecutor::with_wake(scheduler(), || {});
+    let session = seed.start();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let executor = session.executor();
+    executor.spawn(yielding(&log, "a", 1)).detach();
+    executor.spawn(yielding(&log, "b", 1)).detach();
+    while session.turn() {}
+    assert_eq!(*log.borrow(), ["a", "b", "a", "b"]);
+}
+
+#[test]
+fn closing_drops_a_task_that_yielded() {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let held = Rc::new(());
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let task = session.executor().spawn({
+        let held = held.clone();
+        let yielding = yielding(&log, "yields", 1);
+        async move {
+            yielding.await;
+            drop(held);
+        }
+    });
+    assert!(session.turn());
+    assert!(!session.turn());
+    session.close();
+    assert_eq!(Rc::strong_count(&held), 1);
+    assert_eq!(log.borrow().len(), 1);
+    drop(task);
 }
 
 #[test]

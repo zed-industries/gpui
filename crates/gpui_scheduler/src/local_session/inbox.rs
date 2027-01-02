@@ -41,6 +41,8 @@ enum Lane {
     Idle {
         deadline: Option<Instant>,
     },
+    /// Out of reach for turns until [`TurnQueue::resume_yielded`].
+    Yielded,
 }
 
 impl Lane {
@@ -50,6 +52,14 @@ impl Lane {
             LocalDispatch::WhenIdle { timeout } => Self::Idle {
                 deadline: timeout.and_then(|timeout| now().checked_add(timeout)),
             },
+        }
+    }
+
+    /// The lane in a `Coalesced` session, which ignores idle timeouts.
+    fn untimed(dispatch: LocalDispatch) -> Self {
+        match dispatch {
+            LocalDispatch::Normal => Self::Normal,
+            LocalDispatch::WhenIdle { timeout: _ } => Self::Idle { deadline: None },
         }
     }
 }
@@ -104,6 +114,21 @@ pub enum WakeStatus {
     Rearmed,
     /// Turns remain queued, so the wake stays coalesced and the caller must keep draining or repost.
     MoreWork,
+    /// Only tasks that yielded remain, and they are queued again. The caller should return to its
+    /// event loop and take them in another slice, which [`LocalSession::rearm_or_wake`] requests.
+    /// Without an event loop to return to, this is the same as [`Self::MoreWork`].
+    Yielded,
+}
+
+/// When a task that is queued from within its own poll gets its next turn.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum YieldsTo {
+    /// Behind what is already queued.
+    Queue,
+    /// Once the event loop has had a pass, however many turns are taken before
+    /// that. [`Inbox::rearm_or_wake`], [`Inbox::rearm_wake`] and
+    /// [`Inbox::resume_yielded`] tell the inbox that it has or is about to.
+    EventLoop,
 }
 
 type NotifyFn = Arc<dyn Fn(LocalDispatch) + Send + Sync>;
@@ -134,6 +159,7 @@ impl NotifyCall {
 pub(super) enum RearmWake {
     Rearmed,
     MoreWork,
+    Yielded,
     Unused,
 }
 
@@ -171,6 +197,9 @@ struct TurnQueue {
     idle_untimed: VecDeque<(u64, TaskRef)>,
     idle_timed_by_deadline: BTreeMap<(Instant, u64), TaskRef>,
     idle_timed_by_order: BTreeMap<u64, Instant>,
+    /// Tasks that no turn takes until [`Self::resume_yielded`] queues them in
+    /// their lane.
+    yielded: Vec<TaskRef>,
     next_order: u64,
     /// Normal turns [`Self::pop_low_lane`] took in a row while idle work waited.
     normal_streak: u32,
@@ -187,19 +216,35 @@ impl TurnQueue {
         self.next_order += 1;
         match lane {
             Lane::Normal => self.normal.push_back((order, task)),
-            Lane::Idle { deadline: None } => {
-                if self.idle_untimed.is_empty() {
-                    self.normal_streak = 0;
-                }
-                self.idle_untimed.push_back((order, task));
-            }
+            Lane::Idle { deadline: None } => Self::push_idle_untimed(
+                &mut self.idle_untimed,
+                &mut self.normal_streak,
+                order,
+                task,
+            ),
             Lane::Idle {
                 deadline: Some(deadline),
             } => {
                 self.idle_timed_by_deadline.insert((deadline, order), task);
                 self.idle_timed_by_order.insert(order, deadline);
             }
+            Lane::Yielded => self.yielded.push(task),
         }
+    }
+
+    /// Takes the fields it needs, so that [`Self::resume_yielded`] can call it
+    /// while it drains another.
+    #[inline]
+    fn push_idle_untimed(
+        idle_untimed: &mut VecDeque<(u64, TaskRef)>,
+        normal_streak: &mut u32,
+        order: u64,
+        task: TaskRef,
+    ) {
+        if idle_untimed.is_empty() {
+            *normal_streak = 0;
+        }
+        idle_untimed.push_back((order, task));
     }
 
     /// `idle_now` is the time to hold idle timeouts against, which only
@@ -299,16 +344,50 @@ impl TurnQueue {
         }
     }
 
-    #[inline]
-    fn len(&self) -> usize {
-        self.normal.len() + self.idle_untimed.len() + self.idle_timed_by_deadline.len()
+    /// Queues every yielded task behind the others in its lane.
+    fn resume_yielded(&mut self) {
+        let Self {
+            normal,
+            idle_untimed,
+            idle_timed_by_deadline: _,
+            idle_timed_by_order: _,
+            yielded,
+            next_order,
+            normal_streak,
+        } = self;
+        for task in yielded.drain(..) {
+            let order = *next_order;
+            *next_order += 1;
+            match task.dispatch() {
+                LocalDispatch::Normal => normal.push_back((order, task)),
+                LocalDispatch::WhenIdle { timeout: _ } => {
+                    Self::push_idle_untimed(idle_untimed, normal_streak, order, task);
+                }
+            }
+        }
     }
 
+    /// Counts yielded tasks too.
+    #[inline]
+    fn len(&self) -> usize {
+        self.normal.len()
+            + self.idle_untimed.len()
+            + self.idle_timed_by_deadline.len()
+            + self.yielded.len()
+    }
+
+    /// Whether not even a yielded task is queued.
     #[inline]
     fn is_empty(&self) -> bool {
-        self.normal.is_empty()
-            && self.idle_untimed.is_empty()
-            && self.idle_timed_by_deadline.is_empty()
+        !self.has_turn() && self.yielded.is_empty()
+    }
+
+    /// Whether a turn would find a task.
+    #[inline]
+    fn has_turn(&self) -> bool {
+        !self.normal.is_empty()
+            || !self.idle_untimed.is_empty()
+            || !self.idle_timed_by_deadline.is_empty()
     }
 
     #[inline]
@@ -374,6 +453,16 @@ struct Queue {
     cancelled: Cancelled,
 }
 
+/// How a session orders its turns.
+enum TurnPolicy {
+    /// Orders timed idle turns by their deadline on this clock. The event loop
+    /// decides when to take each of the turns it is asked for, which includes
+    /// those of tasks that yield.
+    PerTurn(Arc<dyn Clock>),
+    /// Ignores idle timeouts and takes idle turns as a low lane behind normal ones.
+    Coalesced(YieldsTo),
+}
+
 /// What a session finds when it looks for work.
 pub(super) enum Next {
     Task(TaskRef),
@@ -389,10 +478,7 @@ pub(super) enum Next {
 /// and the notifier can re-enter the inbox.
 pub(super) struct Inbox {
     queue: Mutex<Queue>,
-    /// Present only for `PerTurn` sessions, which order timed idle turns by
-    /// deadline. `Coalesced` sessions ignore idle timeouts and take idle turns
-    /// as a low lane behind normal ones.
-    clock: Option<Arc<dyn Clock>>,
+    policy: TurnPolicy,
     lifetime: Lifetime,
     accepts_output: AtomicBool,
     closed: AtomicBool,
@@ -406,19 +492,28 @@ impl Inbox {
         lifetime: Lifetime,
         notify: impl Fn(LocalDispatch) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::with_phase(Some(clock), lifetime, Phase::PerTurnOpen(Arc::new(notify)))
+        Self::with_phase(
+            TurnPolicy::PerTurn(clock),
+            lifetime,
+            Phase::PerTurnOpen(Arc::new(notify)),
+        )
     }
 
     /// Creates an open inbox that calls `wake` only when transitioning from
     /// idle to having pending work, until [`Self::rearm_wake`] re-arms it.
     pub(super) fn with_wake(
         lifetime: Lifetime,
+        yields_to: YieldsTo,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::with_phase(None, lifetime, Phase::WakeArmed(Arc::new(wake)))
+        Self::with_phase(
+            TurnPolicy::Coalesced(yields_to),
+            lifetime,
+            Phase::WakeArmed(Arc::new(wake)),
+        )
     }
 
-    fn with_phase(clock: Option<Arc<dyn Clock>>, lifetime: Lifetime, phase: Phase) -> Arc<Self> {
+    fn with_phase(policy: TurnPolicy, lifetime: Lifetime, phase: Phase) -> Arc<Self> {
         Arc::new(Self {
             queue: Mutex::new(Queue {
                 messages: TurnQueue::default(),
@@ -426,7 +521,7 @@ impl Inbox {
                 phase,
                 cancelled: Cancelled::AwaitPanics,
             }),
-            clock,
+            policy,
             lifetime,
             accepts_output: AtomicBool::new(true),
             closed: AtomicBool::new(false),
@@ -450,18 +545,17 @@ impl Inbox {
 
     /// Queues a task and requests a turn for it, or drops the queued token if closed.
     pub(super) fn push(&self, task: TaskRef) {
-        let (dispatch, lane) = match &self.clock {
-            Some(clock) => {
+        let (dispatch, lane) = match &self.policy {
+            TurnPolicy::PerTurn(clock) => {
                 let dispatch = task.dispatch();
                 let lane = Lane::from_dispatch(dispatch, || clock.now());
                 (dispatch, lane)
             }
-            None => {
-                let lane = match task.dispatch() {
-                    LocalDispatch::Normal => Lane::Normal,
-                    LocalDispatch::WhenIdle { timeout: _ } => Lane::Idle { deadline: None },
-                };
-                (LocalDispatch::Normal, lane)
+            TurnPolicy::Coalesced(YieldsTo::EventLoop) if task.is_polled_by_caller() => {
+                (LocalDispatch::Normal, Lane::Yielded)
+            }
+            TurnPolicy::Coalesced(YieldsTo::EventLoop | YieldsTo::Queue) => {
+                (LocalDispatch::Normal, Lane::untimed(task.dispatch()))
             }
         };
         let action = {
@@ -471,7 +565,7 @@ impl Inbox {
             // found nothing to promote, so look again now that the lock
             // orders this push after it.
             let (dispatch, lane) = match lane {
-                Lane::Normal => (dispatch, lane),
+                Lane::Normal | Lane::Yielded => (dispatch, lane),
                 Lane::Idle { deadline: _ } => {
                     if task.needs_normal_teardown() {
                         (LocalDispatch::Normal, Lane::Normal)
@@ -548,9 +642,9 @@ impl Inbox {
 
     pub(super) fn next(&self, kind: PopKind) -> Next {
         // Read before locking, so that a clock can take locks of its own.
-        let idle_now = match (kind, &self.clock) {
-            (PopKind::Idle, Some(clock)) => Some(clock.now()),
-            (PopKind::Idle, None) | (PopKind::Any | PopKind::Normal, _) => None,
+        let idle_now = match (kind, &self.policy) {
+            (PopKind::Idle, TurnPolicy::PerTurn(clock)) => Some(clock.now()),
+            (PopKind::Idle, TurnPolicy::Coalesced(_)) | (PopKind::Any | PopKind::Normal, _) => None,
         };
         let mut queue = self.queue.lock();
         match &queue.phase {
@@ -626,7 +720,13 @@ impl Inbox {
         }
     }
 
-    /// Re-arms a coalesced wake notification if no turns remain queued.
+    /// Lets turns take the tasks that yielded.
+    pub(super) fn resume_yielded(&self) {
+        self.queue.lock().messages.resume_yielded();
+    }
+
+    /// Re-arms a coalesced wake notification if no turns remain queued. If only
+    /// yielded tasks remain, lets turns take them again.
     pub(super) fn rearm_wake(&self, close_when_unused: bool) -> RearmWake {
         let mut queue = self.queue.lock();
         let Queue {
@@ -644,7 +744,11 @@ impl Inbox {
                         };
                         *phase = Phase::WakePending(wake);
                     }
-                    return RearmWake::MoreWork;
+                    if messages.has_turn() {
+                        return RearmWake::MoreWork;
+                    }
+                    messages.resume_yielded();
+                    return RearmWake::Yielded;
                 }
                 if close_when_unused && handles.strong_count() == 0 {
                     return RearmWake::Unused;
@@ -666,7 +770,8 @@ impl Inbox {
     }
 
     /// Re-arms a coalesced wake if no turns remain queued, or invokes `wake`
-    /// immediately to schedule another slice when turns remain.
+    /// immediately to schedule another slice when turns remain. That slice can
+    /// take the tasks that yielded in this one.
     pub(super) fn rearm_or_wake(&self, close_when_unused: bool) -> RearmOrWake {
         let mut queue = self.queue.lock();
         let Queue {
@@ -678,6 +783,7 @@ impl Inbox {
         match phase {
             Phase::WakeArmed(_) | Phase::WakePending(_) => {
                 if !messages.is_empty() {
+                    messages.resume_yielded();
                     let wake = match mem::replace(phase, Phase::Draining) {
                         Phase::WakeArmed(wake) | Phase::WakePending(wake) => wake,
                         Phase::PerTurnOpen(_)

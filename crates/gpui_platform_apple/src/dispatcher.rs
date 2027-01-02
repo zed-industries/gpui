@@ -456,13 +456,23 @@ fn run_turn(session: &ForegroundSession<Coalesced>) -> bool {
     autoreleasepool(|_| session.turn())
 }
 
-fn run_next_turn(session: &ForegroundSession<Coalesced>) -> bool {
+enum NextTurn {
+    Ran,
+    /// Only tasks that yielded to the run loop are left.
+    Yielded,
+    /// The next wake is armed.
+    Empty,
+}
+
+fn run_next_turn(session: &ForegroundSession<Coalesced>) -> NextTurn {
     if run_turn(session) {
-        return true;
+        return NextTurn::Ran;
     }
     match session.rearm_wake() {
-        WakeStatus::Rearmed => false,
-        WakeStatus::MoreWork => run_turn(session),
+        WakeStatus::Rearmed => NextTurn::Empty,
+        WakeStatus::MoreWork if run_turn(session) => NextTurn::Ran,
+        WakeStatus::MoreWork => NextTurn::Empty,
+        WakeStatus::Yielded => NextTurn::Yielded,
     }
 }
 
@@ -486,15 +496,17 @@ extern "C" fn perform_foreground_turns(info: *const c_void) {
 
     let start = Instant::now();
     loop {
-        if !run_next_turn(&session) {
-            return;
+        match run_next_turn(&session) {
+            NextTurn::Ran => {}
+            NextTurn::Yielded => break,
+            NextTurn::Empty => return,
         }
         if start.elapsed() >= entry.slice_budget {
             log::debug!("foreground task slice budget reached");
-            session.rearm_or_wake();
-            return;
+            break;
         }
     }
+    session.rearm_or_wake();
 }
 
 /// When a foreground task synchronously enters a nested `CFRunLoop` (such as a
