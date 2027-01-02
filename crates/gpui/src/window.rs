@@ -105,7 +105,7 @@ use uuid::Uuid;
 use focus::AnyWindowFocusListener;
 use frame_records::{
     CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
-    FrameRecordsCheckpoint, FreedRecords,
+    FrameRecordsCheckpoint, FreedRecords, HitboxOwner, OwnedHitbox,
 };
 use hover::HoverRound;
 use image_atlas::{
@@ -540,7 +540,10 @@ impl HitboxId {
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window
+            .pointer_capture
+            .is_some_and(|capture| capture.contains(self))
+        {
             return true;
         }
         if window.last_input_was_keyboard() {
@@ -555,7 +558,10 @@ impl HitboxId {
     /// See [`HitboxId::is_hovered`] for more details.
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window
+            .pointer_capture
+            .is_some_and(|capture| capture.contains(self))
+        {
             return true;
         }
         self.hit_test(window)
@@ -577,6 +583,30 @@ impl HitboxId {
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
         window.mouse_hit_test.ids.contains(&self)
+    }
+}
+
+/// The hitbox that has captured the pointer.
+#[derive(Clone, Copy)]
+struct PointerCapture {
+    /// The ID passed to [`Window::capture_pointer`]. Listeners may hold on to it for the whole
+    /// capture, so it stays hovered after the element gets a new hitbox.
+    requested: HitboxId,
+    /// The same element's hitbox in the rendered frame.
+    current: HitboxId,
+}
+
+impl PointerCapture {
+    fn new(hitbox_id: HitboxId) -> Self {
+        Self {
+            requested: hitbox_id,
+            current: hitbox_id,
+        }
+    }
+
+    fn contains(self, hitbox_id: HitboxId) -> bool {
+        let Self { requested, current } = self;
+        hitbox_id == requested || hitbox_id == current
     }
 }
 
@@ -1309,7 +1339,7 @@ pub struct Window {
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
-    captured_hitbox: Option<HitboxId>,
+    pointer_capture: Option<PointerCapture>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2503,7 +2533,7 @@ impl Window {
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
-            captured_hitbox: None,
+            pointer_capture: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -3841,18 +3871,31 @@ impl Window {
     /// even when the pointer moves outside the element's bounds.
     ///
     /// The capture is automatically released on mouse up.
+    ///
+    /// Redrawing an element gives it a new hitbox. The capture moves to the new one when GPUI can
+    /// tell that it belongs to the same element. That is the case for the hitbox of an
+    /// [`Interactivity`](crate::Interactivity) with an element ID, and for a hitbox that is the
+    /// only one inserted with [`Self::insert_hitbox`] directly under its closest element ID. To
+    /// capture one of several hitboxes that share an element ID, give each an ID of its own:
+    ///
+    /// ```ignore
+    /// window.with_id("handle", |window| {
+    ///     window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    /// })
+    /// ```
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
-        self.captured_hitbox = Some(hitbox_id);
+        self.pointer_capture = Some(PointerCapture::new(hitbox_id));
     }
 
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
-        self.captured_hitbox = None;
+        self.pointer_capture = None;
     }
 
-    /// Returns the hitbox that has captured the pointer, if any.
+    /// Returns the hitbox that has captured the pointer, if any. This can differ from the ID
+    /// passed to [`Self::capture_pointer`] once the element has been redrawn.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
-        self.captured_hitbox
+        self.pointer_capture.map(|capture| capture.current)
     }
 
     /// Captures the current long press for the given entity.
@@ -3938,6 +3981,10 @@ impl Window {
             self.rendered_frame.inspector_hitboxes.clear();
         }
 
+        let captured = self.captured_hitbox().and_then(|hitbox_id| {
+            let owner = self.rendered_frame.records.sole_hitbox_owner(hitbox_id)?;
+            Some((hitbox_id, owner))
+        });
         let full_refresh = self.refreshing;
         let prev_root = self.rendered_frame.records.begin_frame();
         self.rendered_frame.active_deferred_draws.clear();
@@ -3961,7 +4008,7 @@ impl Window {
         } else if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
         }
-        self.draw_roots(cx);
+        self.draw_roots(captured, cx);
 
         self.sweep_freed_records(prev_root);
 
@@ -4202,7 +4249,18 @@ impl Window {
         self.refresh();
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
+    /// Moves the pointer capture from `previous` to the hitbox that the same owner inserted in the
+    /// frame being drawn. Does nothing if the capture changed during prepaint.
+    fn carry_pointer_capture(&mut self, previous: HitboxId, owner: HitboxOwner) {
+        if let Some(capture) = &mut self.pointer_capture
+            && capture.current == previous
+            && let Some(hitbox_id) = self.rendered_frame.records.sole_hitbox_owned_by(owner)
+        {
+            capture.current = hitbox_id;
+        }
+    }
+
+    fn draw_roots(&mut self, captured: Option<(HitboxId, HitboxOwner)>, cx: &mut App) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -4277,6 +4335,9 @@ impl Window {
         }
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
+        if let Some((hitbox_id, owner)) = captured {
+            self.carry_pointer_capture(hitbox_id, owner);
+        }
         self.rendered_frame.records.prepare_native_view_hitboxes();
         self.mouse_hit_test = self.pointer_hit_test();
 
@@ -6232,6 +6293,32 @@ impl Window {
     ///
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
+        let owner = HitboxOwner::Within(self.element_id_stack.hash());
+        self.insert_owned_hitbox(owner, bounds, behavior)
+    }
+
+    /// Inserts the hitbox for an element's own interactivity.
+    pub(crate) fn insert_element_hitbox(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        bounds: Bounds<Pixels>,
+        behavior: HitboxBehavior,
+    ) -> Hitbox {
+        match global_id {
+            Some(global_id) => {
+                let owner = HitboxOwner::Element(global_id.path_hash());
+                self.insert_owned_hitbox(owner, bounds, behavior)
+            }
+            None => self.insert_hitbox(bounds, behavior),
+        }
+    }
+
+    fn insert_owned_hitbox(
+        &mut self,
+        owner: HitboxOwner,
+        bounds: Bounds<Pixels>,
+        behavior: HitboxBehavior,
+    ) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
@@ -6247,7 +6334,10 @@ impl Window {
             .records
             .current()
             .hitboxes
-            .push(hitbox.clone());
+            .push(OwnedHitbox {
+                hitbox: hitbox.clone(),
+                owner,
+            });
         hitbox
     }
 
@@ -7021,8 +7111,8 @@ impl Window {
         }
 
         // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
-            self.captured_hitbox = None;
+        if event.is::<MouseUpEvent>() && self.pointer_capture.is_some() {
+            self.pointer_capture = None;
         }
 
         // These run after the listeners so that a drag they start or a pointer capture they change
@@ -9046,6 +9136,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 mod tests {
     use std::{
         cell::{Cell, RefCell},
+        mem,
         path::PathBuf,
         rc::Rc,
         time::Duration,
@@ -9053,12 +9144,12 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
-        Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
+        AnyElement, AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
+        ContentMask, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        HitboxBehavior, InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+        Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        ParentElement, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
         StatefulInteractiveElement as _, StyleRefinement, Styled, TestAppContext, ThermalState,
         TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
@@ -14143,6 +14234,181 @@ mod tests {
                 cx.update(|window, _| window.tooltip_bounds.as_ref().unwrap().bounds),
                 Bounds::new(expected_origin, tooltip_size)
             );
+        }
+    }
+
+    type HeardMoves = Rc<RefCell<Vec<&'static str>>>;
+
+    struct CaptureView {
+        render: Box<dyn Fn(usize) -> AnyElement>,
+        redraws: usize,
+    }
+
+    impl Render for CaptureView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.render)(self.redraws)
+        }
+    }
+
+    /// Captures the pointer when pressed, and records the moves it hears while hovered.
+    fn capturing_canvas(
+        name: &'static str,
+        hitbox_element_id: Option<&'static str>,
+        heard: &HeardMoves,
+    ) -> AnyElement {
+        let heard = heard.clone();
+        canvas(
+            move |bounds, window, _| {
+                let insert =
+                    |window: &mut Window| window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                match hitbox_element_id {
+                    Some(id) => window.with_id(id, insert),
+                    None => insert(window),
+                }
+            },
+            move |_, hitbox, window, _| {
+                let id = hitbox.id;
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                    if phase.bubble() && id.is_hovered(window) {
+                        window.capture_pointer(id);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+                    if phase.bubble() && id.is_hovered(window) {
+                        heard.borrow_mut().push(name);
+                    }
+                });
+            },
+        )
+        .size(px(20.))
+        .into_any_element()
+    }
+
+    /// Presses at the top left of the window, then drags outside of every element with a redraw
+    /// before each of two moves, and releases. Returns who heard the two moves.
+    fn drag_outside_across_redraws(
+        cx: &mut TestAppContext,
+        heard: &HeardMoves,
+        render: impl Fn(usize) -> AnyElement + 'static,
+    ) -> Vec<&'static str> {
+        let (view, mut cx) = cx.add_window_view(|_, _| CaptureView {
+            render: Box::new(render),
+            redraws: 0,
+        });
+        let outside = point(px(300.), px(300.));
+        cx.run_until_parked_with_frame();
+        cx.simulate_mouse_down(point(px(5.), px(5.)), MouseButton::Left, Default::default());
+        let pressed = cx
+            .update(|window, _| window.captured_hitbox())
+            .expect("the press captures the pointer");
+        heard.borrow_mut().clear();
+
+        for redraw in 1..=2 {
+            view.update(&mut cx, |view, cx| {
+                view.redraws = redraw;
+                cx.notify();
+            });
+            cx.run_until_parked_with_frame();
+            cx.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+            cx.update(|window, _| {
+                assert!(
+                    pressed.is_hovered(window),
+                    "the ID passed to `capture_pointer` stays hovered"
+                );
+            });
+        }
+        let during_capture = mem::take(&mut *heard.borrow_mut());
+
+        cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(outside, None, Default::default());
+        assert_eq!(*heard.borrow(), Vec::<&str>::new(), "released on mouse up");
+        cx.update(|window, _| {
+            assert!(window.captured_hitbox().is_none());
+            assert!(!pressed.is_hovered(window));
+        });
+        during_capture
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_a_custom_hitbox_across_redraws(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |_| {
+            // The slider's own hitbox doesn't make the canvas ambiguous.
+            div()
+                .id("slider")
+                .size(px(20.))
+                .on_mouse_move(|_, _, _| {})
+                .child(capturing_canvas("handle", None, &render_heard))
+                .into_any_element()
+        });
+        assert_eq!(moves, ["handle", "handle"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_an_element_with_an_id_across_redraws(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |_| {
+            let heard = render_heard.clone();
+            div()
+                .id("handle")
+                .size(px(20.))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    let handle = window.mouse_hit_test.ids[0];
+                    window.capture_pointer(handle);
+                })
+                .on_mouse_move(move |_, _, _| heard.borrow_mut().push("handle"))
+                // Hitboxes of anonymous children don't make the parent ambiguous.
+                .child(div().mt(px(10.)).size(px(5.)).on_mouse_move(|_, _, _| {}))
+                .child(div().size(px(5.)).on_mouse_move(|_, _, _| {}))
+                .into_any_element()
+        });
+        assert_eq!(moves, ["handle", "handle"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_the_element_id_when_siblings_change(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |redraws| {
+            let first = capturing_canvas("first", Some("first"), &render_heard);
+            let second = capturing_canvas("second", Some("second"), &render_heard);
+            match redraws {
+                0 => div().children([first, second]),
+                1 => div().children([second, first]),
+                _ => div().child(first),
+            }
+            .into_any_element()
+        });
+        assert_eq!(moves, ["first", "first"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_is_not_handed_to_an_anonymous_sibling(cx: &mut TestAppContext) {
+        // The captured canvas is the first one in the initial frame.
+        let frames: [[&[&'static str]; 3]; 3] = [
+            [&["captured", "other"], &["other"], &["other"]],
+            [&["captured"], &["other", "captured"], &["other"]],
+            [
+                &["captured", "other"],
+                &["other", "captured"],
+                &["captured", "other"],
+            ],
+        ];
+        for frames in frames {
+            let heard = HeardMoves::default();
+            let render_heard = heard.clone();
+            let moves = drag_outside_across_redraws(cx, &heard, move |redraws| {
+                div()
+                    .children(
+                        frames[redraws]
+                            .iter()
+                            .map(|name| capturing_canvas(name, None, &render_heard)),
+                    )
+                    .into_any_element()
+            });
+            assert_eq!(moves, Vec::<&str>::new(), "{frames:?}");
         }
     }
 }

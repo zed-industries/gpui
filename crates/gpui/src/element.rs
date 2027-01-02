@@ -279,6 +279,10 @@ impl GlobalElementId {
         }
     }
 
+    pub(crate) fn path_hash(&self) -> PathHash {
+        self.hash
+    }
+
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
         accesskit::NodeId(self.hash.0)
     }

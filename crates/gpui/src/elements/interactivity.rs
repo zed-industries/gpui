@@ -2198,7 +2198,11 @@ impl Interactivity {
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                Some(window.insert_element_hitbox(
+                                    global_id,
+                                    bounds,
+                                    self.hitbox_behavior,
+                                ))
                             } else {
                                 None
                             };

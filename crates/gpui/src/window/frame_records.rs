@@ -123,10 +123,26 @@ struct TimedRedraw {
     view: Option<EntityId>,
 }
 
+/// Identifies what inserted a hitbox by element ID, since a [`HitboxId`] only lasts until the
+/// element is next prepainted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitboxOwner {
+    /// The element with this ID path, for its own interactivity.
+    Element(PathHash),
+    /// Anything else inserting a hitbox while this was the ID path, such as a canvas somewhere
+    /// inside the element with that path. Several hitboxes can share this owner.
+    Within(PathHash),
+}
+
+pub(crate) struct OwnedHitbox {
+    pub(crate) hitbox: Hitbox,
+    pub(crate) owner: HitboxOwner,
+}
+
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
-    pub(crate) hitboxes: Vec<Hitbox>,
+    pub(crate) hitboxes: Vec<OwnedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     pub(crate) painted_hovers: Vec<PaintedHover>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
@@ -1063,13 +1079,40 @@ impl FrameRecords {
 
     /// Visits every hitbox under `self.root` from last inserted (topmost) to first.
     pub(crate) fn hitboxes_rev<'a>(&'a self, mut visit: impl FnMut(&'a Hitbox) -> ControlFlow<()>) {
-        let _ = self.walk_hitboxes_rev(self.root, &mut visit);
+        let _ = self.walk_hitboxes_rev(self.root, &mut |owned| visit(&owned.hitbox));
+    }
+
+    /// What inserted the hitbox, if no other hitbox has the same owner.
+    pub(crate) fn sole_hitbox_owner(&self, id: HitboxId) -> Option<HitboxOwner> {
+        let mut owner = None;
+        let _ = self.walk_hitboxes_rev(self.root, &mut |owned| {
+            if owned.hitbox.id == id {
+                owner = Some(owned.owner);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        owner.filter(|owner| self.sole_hitbox_owned_by(*owner).is_some())
+    }
+
+    /// The hitbox inserted by `owner`, unless it inserted several.
+    pub(crate) fn sole_hitbox_owned_by(&self, owner: HitboxOwner) -> Option<HitboxId> {
+        let mut sole = None;
+        let walk = self.walk_hitboxes_rev(self.root, &mut |owned| {
+            if owned.owner == owner && sole.replace(owned.hitbox.id).is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        sole.filter(|_| walk.is_continue())
     }
 
     fn walk_hitboxes_rev<'a>(
         &'a self,
         id: FrameRecordId,
-        visit: &mut impl FnMut(&'a Hitbox) -> ControlFlow<()>,
+        visit: &mut impl FnMut(&'a OwnedHitbox) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
             return ControlFlow::Continue(());
@@ -1322,6 +1365,7 @@ impl FrameRecords {
                 .records
                 .get_mut(record_id)
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
+                .map(|owned| &mut owned.hitbox)
             {
                 hitbox.behavior = if seen.insert(native_id) {
                     crate::HitboxBehavior::BlockMouse
@@ -1351,6 +1395,7 @@ impl FrameRecords {
                 .records
                 .get_mut(record_id)
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
+                .map(|owned| &mut owned.hitbox)
             {
                 let behavior = if kept.contains(&hitbox.id) {
                     crate::HitboxBehavior::BlockMouse
