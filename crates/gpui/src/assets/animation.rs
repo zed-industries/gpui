@@ -1,13 +1,22 @@
 use crate::{BackgroundExecutor, DevicePixels, ImageFrame, Priority, Size, WindowId};
 use anyhow::{Result, ensure};
 use gpui_scheduler::Instant;
-use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     mem,
     sync::{Arc, Weak},
     time::Duration,
 };
+
+// The browser's main thread can't park while a worker holds the lock.
+cfg_select! {
+    target_family = "wasm" => {
+        use spin::Mutex;
+    }
+    _ => {
+        use parking_lot::Mutex;
+    }
+}
 
 const MAX_BUFFERED_BYTES: usize = 20 * 1024 * 1024;
 const MAX_BUFFERED_FRAMES: usize = 4;
@@ -302,7 +311,10 @@ async fn release_when_unused(playback: Weak<Mutex<Playback>>, executor: Backgrou
         let remaining = RELEASE_DELAY.saturating_sub(unused);
         wait = match &active.decoder {
             Decoder::Ready(_) | Decoder::Finished if remaining.is_zero() => {
-                playback.active = None;
+                let released = playback.active.take();
+                // Unlock first, because the main thread may wait for the lock.
+                drop(playback);
+                drop(released);
                 return;
             }
             Decoder::Ready(_) | Decoder::Finished => remaining,
@@ -459,6 +471,50 @@ mod tests {
                 cx.advance_clock(DELAY);
             }
         }
+    }
+
+    /// The main thread waits for the lock while painting, so nothing slow may happen under it.
+    #[crate::test]
+    fn released_decoders_are_dropped_outside_the_lock(cx: &mut TestAppContext) {
+        struct DropProbe {
+            playback: Arc<OnceLock<Weak<Mutex<Playback>>>>,
+            dropped_unlocked: Arc<OnceLock<bool>>,
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                if let Some(playback) = self.playback.get() {
+                    let playback = playback.upgrade().unwrap();
+                    let unlocked = playback.try_lock().is_some();
+                    self.dropped_unlocked.set(unlocked).unwrap();
+                }
+            }
+        }
+
+        let playback = Arc::new(OnceLock::new());
+        let dropped_unlocked = Arc::new(OnceLock::new());
+        let image = RenderImage::from_animation(0, {
+            let (playback, dropped_unlocked) = (playback.clone(), dropped_unlocked.clone());
+            move || {
+                let probe = DropProbe {
+                    playback: playback.clone(),
+                    dropped_unlocked: dropped_unlocked.clone(),
+                };
+                Ok(std::iter::repeat_with(move || {
+                    let _probe = &probe;
+                    Ok(frame(0, DELAY))
+                }))
+            }
+        })
+        .unwrap();
+        playback
+            .set(Arc::downgrade(&image.stream().unwrap().playback))
+            .unwrap();
+        advance(&image, cx, PlaybackMode::Playing);
+        assert_eq!(dropped_unlocked.get(), None);
+        cx.advance_clock(RELEASE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(dropped_unlocked.get(), Some(&true));
     }
 
     #[crate::test]
