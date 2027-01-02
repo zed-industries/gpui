@@ -136,6 +136,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
+        let mut still_painted = false;
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
@@ -144,6 +145,7 @@ impl WindowImageAtlasCache {
             let key = ImageTileKey::Frame(params);
             if rendered_painted.contains(&key) || records.contains_painted_image(key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
+                    still_painted = true;
                     tile.drop_requested = true;
                 }
             } else {
@@ -157,6 +159,7 @@ impl WindowImageAtlasCache {
                     return true;
                 }
                 if rendered_painted.contains(key) || records.contains_painted_image(*key) {
+                    still_painted = true;
                     tile.drop_requested = true;
                     return true;
                 }
@@ -164,7 +167,11 @@ impl WindowImageAtlasCache {
                 false
             });
         }
-        self.prune_dead_live_images();
+        // A bulk drop would otherwise scan the live image map once per
+        // image. Frame completion and reaping handle other dead images.
+        if !still_painted {
+            self.live_images.remove(&data.id);
+        }
     }
 
     pub(super) fn finish_frame(
@@ -636,6 +643,39 @@ mod tests {
         drop(image);
         cx.update(|_, _| {});
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+    }
+
+    #[gpui::test]
+    fn test_drop_inactive_image_forgets_tracking_until_repaint(cx: &mut TestAppContext) {
+        let image = make_test_render_image(1, 8, 8);
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(image.clone()),
+            frame_index: Default::default(),
+            cached_child: None,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&image));
+            window.drop_image(image.clone()).unwrap();
+            assert!(!window.has_image_atlas_entry(&image));
+            assert!(!window.image_atlas_cache.live_images.contains_key(&image.id));
+        });
+
+        // The caller still owns the image and can paint it again.
+        view.update(cx, |view, cx| {
+            view.image = Some(image.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_atlas_entry(&image));
+            assert!(window.image_atlas_cache.live_images.contains_key(&image.id));
+        });
     }
 
     #[gpui::test]
