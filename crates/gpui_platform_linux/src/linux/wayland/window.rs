@@ -105,6 +105,42 @@ struct InProgressConfigure {
     resizing: bool,
     visibility: WindowVisibility,
     tiling: Tiling,
+    activated: bool,
+}
+
+/// Whether a window is the active one. It becomes that with the keyboard, and
+/// stays it for as long as the compositor says that it is activated: some
+/// take the keyboard from a window while it is dragged.
+#[derive(Debug, Default)]
+struct Activation {
+    keyboard: bool,
+    activated: bool,
+    active: bool,
+}
+
+impl Activation {
+    /// The keyboard came to the window or left it. Returns whether the window
+    /// is active if that is to be reported: when it changed, and when the
+    /// keyboard is back, since the modifiers that are held and the state of the
+    /// input method may have changed in the meantime.
+    fn set_keyboard(&mut self, keyboard: bool) -> Option<bool> {
+        let came = keyboard && !self.keyboard;
+        self.keyboard = keyboard;
+        let changed = self.update();
+        if came { Some(true) } else { changed }
+    }
+
+    /// The compositor says whether the window is activated. Returns whether the
+    /// window is active if that changed.
+    fn set_activated(&mut self, activated: bool) -> Option<bool> {
+        self.activated = activated;
+        self.update()
+    }
+
+    fn update(&mut self) -> Option<bool> {
+        let active = self.keyboard || (self.active && self.activated);
+        (std::mem::replace(&mut self.active, active) != active).then_some(active)
+    }
 }
 
 pub(super) struct WaylandWindowState {
@@ -141,7 +177,7 @@ pub(super) struct WaylandWindowState {
     window_bounds: Bounds<Pixels>,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
-    active: bool,
+    activation: Activation,
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
@@ -709,7 +745,7 @@ impl WaylandWindowState {
             client,
             appearance,
             handle,
-            active: false,
+            activation: Activation::default(),
             hovered: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
@@ -1122,7 +1158,7 @@ impl WaylandWindowStatePtr {
 
     fn update_ime_state(&self) {
         let mut state = self.state.borrow_mut();
-        if !state.active {
+        if !state.activation.keyboard {
             return;
         }
         let client = state.client.clone();
@@ -1194,7 +1230,11 @@ impl WaylandWindowStatePtr {
                         }
                     }
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
+                    let activation_changed = state.activation.set_activated(configure.activated);
                     drop(state);
+                    if let Some(active) = activation_changed {
+                        self.active_status_changed(active);
+                    }
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
@@ -1370,6 +1410,7 @@ impl WaylandWindowStatePtr {
                     resizing: false,
                     visibility: WindowVisibility::Visible,
                     tiling: Tiling::default(),
+                    activated: false,
                 });
                 drop(state);
 
@@ -1405,6 +1446,7 @@ impl WaylandWindowStatePtr {
                     resizing: false,
                     visibility: WindowVisibility::Visible,
                     tiling: Tiling::default(),
+                    activated: false,
                 });
 
                 false
@@ -1619,11 +1661,15 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    /// The keyboard came to the window or left it.
     pub(crate) fn set_focused(&self, focus: bool) {
-        if self.state.borrow().active == focus {
-            return;
+        let changed = self.state.borrow_mut().activation.set_keyboard(focus);
+        if let Some(active) = changed {
+            self.active_status_changed(active);
         }
-        self.state.borrow_mut().active = focus;
+    }
+
+    fn active_status_changed(&self, focus: bool) {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1924,7 +1970,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn request_attention(&self) {
         let state = self.borrow();
-        if state.active {
+        if state.activation.active {
             return;
         }
         // A token asked for with no press's serial, as `activate` does when there was
@@ -1944,7 +1990,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.borrow().active
+        self.borrow().activation.active
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -2303,7 +2349,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.borrow();
-        if !state.active {
+        if !state.activation.keyboard {
             return;
         }
         state.client.update_ime_position(bounds);
@@ -2571,9 +2617,11 @@ impl InProgressConfigure {
             resizing: false,
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
+            activated: false,
         };
         for state in extract_states::<xdg_toplevel::State>(states) {
             match state {
+                xdg_toplevel::State::Activated => configure.activated = true,
                 xdg_toplevel::State::Maximized => configure.maximized = true,
                 xdg_toplevel::State::Fullscreen => configure.fullscreen = true,
                 xdg_toplevel::State::Resizing => configure.resizing = true,
@@ -2808,5 +2856,50 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn a_toplevel_configure_says_whether_the_window_is_activated() {
+        let activated = (xdg_toplevel::State::Activated as u32).to_ne_bytes();
+        assert!(InProgressConfigure::toplevel(800, 600, &activated).activated);
+        assert!(!InProgressConfigure::toplevel(800, 600, &[]).activated);
+    }
+
+    #[test]
+    fn a_dragged_window_stays_active_without_the_keyboard() {
+        let mut window = Activation::default();
+        assert_eq!(
+            window.set_activated(true),
+            None,
+            "the keyboard is yet to come"
+        );
+        assert_eq!(window.set_keyboard(true), Some(true));
+        // The compositor takes the keyboard for the drag, and gives it back.
+        assert_eq!(window.set_keyboard(false), None);
+        assert!(window.active);
+        assert_eq!(
+            window.set_keyboard(true),
+            Some(true),
+            "the modifiers are to be read again"
+        );
+        assert_eq!(window.set_keyboard(true), None);
+        // Another window is activated.
+        assert_eq!(window.set_keyboard(false), None);
+        assert_eq!(window.set_activated(false), Some(false));
+    }
+
+    #[test]
+    fn a_window_that_is_not_activated_is_active_while_it_has_the_keyboard() {
+        // As a layer surface, or if the compositor says it in the other order.
+        let mut window = Activation::default();
+        assert_eq!(window.set_keyboard(true), Some(true));
+        assert_eq!(window.set_activated(false), None);
+        assert_eq!(window.set_keyboard(false), Some(false));
+        assert_eq!(window.set_activated(true), None);
     }
 }
