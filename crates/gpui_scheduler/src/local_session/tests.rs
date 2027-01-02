@@ -1,11 +1,14 @@
 mod model;
 
 use super::*;
-use crate::{Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime};
-use futures::{FutureExt, channel::oneshot};
+use crate::{
+    Clock, DedicatedExecutor, FallibleTask, Task, TestRuntime, TestScheduler, TestSchedulerConfig,
+};
+use futures::{FutureExt, StreamExt as _, channel::oneshot};
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     panic::{self, AssertUnwindSafe},
     task::Poll,
     time::Duration,
@@ -16,6 +19,8 @@ assert_not_impl_any!(LocalSession: Send, Sync);
 assert_not_impl_any!(LocalSession<Coalesced>: Send, Sync);
 assert_not_impl_any!(SessionState: Send, Sync);
 assert_not_impl_any!(LocalExecutor: Send, Sync);
+assert_not_impl_any!(crate::yielding::YieldWhenDue: Send, Sync);
+assert_not_impl_any!(crate::Cooperative<futures::stream::Empty<()>>: Send, Sync);
 assert_impl_all!(SessionSeed: Send);
 assert_impl_all!(SessionSeed<Coalesced>: Send);
 assert_impl_all!(DedicatedExecutor: Send, Sync);
@@ -3487,4 +3492,369 @@ fn tasks_describes_each_task_until_it_leaves_the_session() {
 
     assert!(session.turn());
     assert_eq!(statuses(&session), []);
+}
+
+#[test]
+fn yield_now_lets_queued_tasks_run_first() {
+    let session = LocalSession::new(scheduler(), |_| {});
+    let executor = session.executor();
+    let order = Rc::new(RefCell::new(Vec::new()));
+    executor
+        .spawn({
+            let order = order.clone();
+            async move {
+                order.borrow_mut().push("before");
+                crate::yield_now().await;
+                order.borrow_mut().push("after");
+            }
+        })
+        .detach();
+    executor
+        .spawn({
+            let order = order.clone();
+            async move { order.borrow_mut().push("other") }
+        })
+        .detach();
+    while session.turn() {}
+    assert_eq!(*order.borrow(), ["before", "other", "after"]);
+}
+
+const POLL_BUDGET: Duration = Duration::from_millis(4);
+
+/// Tasks only yield on it when they have to.
+fn scheduler_without_random_yields() -> Arc<TestScheduler> {
+    let config = TestSchedulerConfig {
+        randomize_order: false,
+        ..Default::default()
+    };
+    TestRuntime::new(config).scheduler().clone()
+}
+
+/// Handles ten items that take a quarter of the budget each and returns how
+/// many were handled after each turn.
+fn handled_after_each_turn<Fut: Future<Output = ()> + 'static>(
+    consume: impl FnOnce(LocalExecutor, Box<dyn FnMut()>) -> Fut,
+) -> Vec<usize> {
+    let scheduler = scheduler_without_random_yields();
+    let clock = scheduler.clock();
+    let session = LocalSession::new(scheduler, |_| {});
+    let handled = Rc::new(Cell::new(0));
+    let handle = Box::new({
+        let handled = handled.clone();
+        move || {
+            handled.set(handled.get() + 1);
+            clock.advance(POLL_BUDGET / 4);
+        }
+    });
+    let executor = session.executor();
+    executor.spawn(consume(executor.clone(), handle)).detach();
+    let mut after_turns = Vec::new();
+    while session.turn() {
+        after_turns.push(handled.get());
+    }
+    after_turns
+}
+
+#[test]
+fn loops_that_yield_if_needed_yield_once_per_budget() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        for _ in 0..10 {
+            executor.yield_if_needed(POLL_BUDGET).await;
+            handle();
+        }
+    });
+    assert_eq!(after_turns, [4, 8, 10]);
+}
+
+#[test]
+fn cooperative_streams_yield_once_per_budget() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let mut items = executor.cooperative(futures::stream::iter(0..10), POLL_BUDGET);
+        while let Some(_) = items.next().await {
+            handle();
+        }
+    });
+    assert_eq!(after_turns, [4, 8, 10]);
+}
+
+#[test]
+fn cooperative_streams_in_one_task_all_make_progress() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let busy = async {
+            let mut items = executor.cooperative(futures::stream::iter(0..20), POLL_BUDGET);
+            while let Some(_) = items.next().await {
+                handle();
+            }
+        };
+        let finished_first = Cell::new(false);
+        let other = async {
+            let mut items = executor.cooperative(futures::stream::iter(0..1), POLL_BUDGET);
+            while let Some(_) = items.next().await {}
+            finished_first.set(true);
+        };
+        futures::join!(
+            async {
+                busy.await;
+                assert!(finished_first.get(), "the busy stream starved the other");
+            },
+            other
+        );
+    });
+    assert_eq!(after_turns.last(), Some(&20));
+}
+
+#[test]
+fn cooperative_streams_finish_in_block_on() {
+    let scheduler = scheduler_without_random_yields();
+    let clock = scheduler.clock();
+    let session = LocalSession::new(scheduler, |_| {});
+    let executor = session.executor();
+    let handled = executor.block_on(async {
+        executor
+            .cooperative(futures::stream::iter(0..10), POLL_BUDGET)
+            .inspect(|_| clock.advance(POLL_BUDGET))
+            .count()
+            .await
+    });
+    assert_eq!(handled, 10);
+}
+
+#[test]
+fn a_nested_turn_has_its_own_poll_budget() {
+    let scheduler = scheduler_without_random_yields();
+    let clock = scheduler.clock();
+    let session = Rc::new(LocalSession::new(scheduler, |_| {}));
+    let executor = session.executor();
+    let nested_finished = Rc::new(Cell::new(false));
+    let outer = executor.spawn({
+        let executor = executor.clone();
+        let session = Rc::downgrade(&session);
+        let nested_finished = nested_finished.clone();
+        async move {
+            executor.yield_if_needed(POLL_BUDGET).await;
+            clock.advance(POLL_BUDGET);
+            session.upgrade().unwrap().turn();
+            assert!(nested_finished.get(), "charged for the outer poll's time");
+            executor.yield_if_needed(POLL_BUDGET).await;
+        }
+    });
+    executor
+        .spawn({
+            let executor = executor.clone();
+            async move {
+                executor.yield_if_needed(POLL_BUDGET).await;
+                nested_finished.set(true);
+            }
+        })
+        .detach();
+    session.turn();
+    assert!(!outer.is_ready(), "the outer poll forgot its time");
+    session.turn();
+    assert!(outer.is_ready());
+}
+
+#[test]
+fn budgets_in_one_poll_are_measured_from_the_same_start() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let long = executor.yield_if_needed(POLL_BUDGET);
+        let short = executor.yield_if_needed(POLL_BUDGET / 2);
+        executor.yield_if_needed(POLL_BUDGET).await;
+        handle();
+        handle();
+        long.await;
+        handle();
+        short.await;
+        handle();
+    });
+    assert_eq!(after_turns, [3, 4]);
+}
+
+#[test]
+fn a_budget_of_zero_always_yields() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let mut items = executor.cooperative(futures::stream::iter(0..3), Duration::ZERO);
+        while let Some(_) = items.next().await {
+            handle();
+        }
+    });
+    assert_eq!(after_turns, [0, 1, 2, 3, 3]);
+}
+
+#[test]
+fn cooperative_streams_keep_their_length_and_can_be_selected() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let items = |count| futures::stream::iter(0..count).fuse();
+        let mut short: crate::Cooperative<_> = executor.cooperative(items(2), POLL_BUDGET);
+        let mut long = executor.cooperative(items(4), POLL_BUDGET);
+        assert_eq!(futures::Stream::size_hint(&short), (2, Some(2)));
+        loop {
+            futures::select! {
+                _ = short.select_next_some() => handle(),
+                _ = long.select_next_some() => handle(),
+                complete => break,
+            }
+        }
+    });
+    assert_eq!(after_turns.last(), Some(&6));
+}
+
+#[test]
+fn selected_cooperative_streams_with_different_budgets_yield() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let items = || futures::stream::iter(0..20).fuse();
+        let mut short = executor.cooperative(items(), POLL_BUDGET / 2);
+        let mut long = executor.cooperative(items(), POLL_BUDGET);
+        loop {
+            futures::select! {
+                _ = short.select_next_some() => handle(),
+                _ = long.select_next_some() => handle(),
+                complete => break,
+            }
+        }
+    });
+    assert!(after_turns[0] < 40, "{after_turns:?}");
+    assert_eq!(after_turns.last(), Some(&40));
+}
+
+#[test]
+fn loops_over_several_streams_can_keep_to_one_budget() {
+    fn items() -> impl futures::stream::FusedStream + Unpin {
+        futures::stream::iter(0..10).fuse()
+    }
+    let checked = handled_after_each_turn(async |executor, mut handle| {
+        let (mut left, mut right) = (items(), items());
+        loop {
+            executor.yield_if_needed(POLL_BUDGET).await;
+            futures::select! {
+                _ = left.select_next_some() => handle(),
+                _ = right.select_next_some() => handle(),
+                complete => break,
+            }
+        }
+    });
+    let merged = handled_after_each_turn(async |executor, mut handle| {
+        let merged = futures::stream::select(items(), items());
+        let mut merged = executor.cooperative(merged, POLL_BUDGET);
+        while let Some(_) = merged.next().await {
+            handle();
+        }
+    });
+    for after_turns in [checked, merged] {
+        assert_eq!(after_turns[..5], [4, 8, 12, 16, 20]);
+    }
+}
+
+#[test]
+fn block_on_is_not_charged_for_the_time_of_an_earlier_one() {
+    let scheduler = scheduler_without_random_yields();
+    let clock = scheduler.clock();
+    let session = LocalSession::new(scheduler, |_| {});
+    let executor = session.executor();
+    executor.block_on(async {
+        executor.yield_if_needed(POLL_BUDGET).await;
+        clock.advance(POLL_BUDGET);
+        let check = executor.yield_if_needed(POLL_BUDGET).now_or_never();
+        assert!(check.is_none(), "not charged for its own time");
+    });
+    let result = executor.block_with_timeout(Duration::ZERO, executor.yield_if_needed(POLL_BUDGET));
+    assert!(result.is_ok(), "charged for the time since the first");
+}
+
+#[test]
+fn block_on_leaves_the_time_of_the_poll_around_it() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        executor.yield_if_needed(POLL_BUDGET).await;
+        for _ in 0..4 {
+            handle();
+        }
+        executor.block_on(async {
+            let check = executor.yield_if_needed(POLL_BUDGET).now_or_never();
+            assert!(check.is_some(), "charged for the outer poll's time");
+            executor.yield_if_needed(Duration::ZERO).await;
+        });
+        executor.yield_if_needed(POLL_BUDGET).await;
+        handle();
+    });
+    assert_eq!(after_turns, [4, 5]);
+}
+
+#[test]
+fn a_panicking_nested_turn_leaves_the_time_of_the_poll_around_it() {
+    let scheduler = scheduler_without_random_yields();
+    let clock = scheduler.clock();
+    let session = Rc::new(LocalSession::new(scheduler, |_| {}));
+    let executor = session.executor();
+    let outer = executor.spawn({
+        let executor = executor.clone();
+        let session = Rc::downgrade(&session);
+        async move {
+            executor.yield_if_needed(POLL_BUDGET).await;
+            clock.advance(POLL_BUDGET);
+            let session = session.upgrade().unwrap();
+            panic::catch_unwind(AssertUnwindSafe(|| session.turn())).unwrap_err();
+            executor.yield_if_needed(POLL_BUDGET).await;
+        }
+    });
+    executor
+        .spawn({
+            let executor = executor.clone();
+            async move {
+                executor.yield_if_needed(POLL_BUDGET).await;
+                panic!("nested");
+            }
+        })
+        .detach();
+    session.turn();
+    assert!(!outer.is_ready(), "the outer poll forgot its time");
+}
+
+/// Blocking on another executor doesn't start new polls that the session knows of.
+#[test]
+fn cooperative_streams_finish_in_a_foreign_block_on() {
+    let after_turns = handled_after_each_turn(async |executor, mut handle| {
+        let mut items = executor.cooperative(futures::stream::iter(0..10), POLL_BUDGET);
+        futures::executor::block_on(async {
+            while let Some(_) = items.next().await {
+                handle();
+            }
+        });
+    });
+    assert_eq!(after_turns, [10]);
+}
+
+#[test]
+fn nothing_yields_outside_of_the_sessions_polls() {
+    let scheduler = scheduler_without_random_yields();
+    let session = LocalSession::new(scheduler, |_| {});
+    let executor = session.executor();
+    let check = executor.yield_if_needed(Duration::ZERO).now_or_never();
+    assert!(check.is_some());
+}
+
+/// The clock stands still, so these loops would never end if only time counted.
+#[test]
+fn checks_also_yield_at_random_in_tests() {
+    let mut checks_until_stopped = BTreeSet::new();
+    TestRuntime::many(20, async |scheduler| {
+        let executor = scheduler.foreground();
+        let stop = Rc::new(Cell::new(false));
+        let looping = executor.spawn({
+            let executor = executor.clone();
+            let stop = stop.clone();
+            async move {
+                let mut items = executor.cooperative(futures::stream::repeat(()), POLL_BUDGET);
+                let mut checks = 0;
+                while !stop.get() {
+                    assert!(checks < 1000, "the loop never yielded");
+                    items.next().await;
+                    executor.yield_if_needed(POLL_BUDGET).await;
+                    checks += 1;
+                }
+                checks
+            }
+        });
+        executor.spawn(async move { stop.set(true) }).detach();
+        checks_until_stopped.insert(looping.await);
+    });
+    assert!(checks_until_stopped.len() > 1, "always yielded alike");
 }

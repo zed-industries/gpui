@@ -116,9 +116,9 @@ pub use gpui_macros::{
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use gpui_scheduler::calculate_seeds;
 pub use gpui_scheduler::{
-    Coalesced, DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant, LocalDispatch,
-    LocalExecutor as SchedulerLocalExecutor, NextIdleTurn, NotifyMode, PerTurn, Priority,
-    RunnableMeta, Task, ThreadPriority, Timer, TurnKind, WakeStatus,
+    Coalesced, Cooperative, DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
+    LocalDispatch, LocalExecutor as SchedulerLocalExecutor, NextIdleTurn, NotifyMode, PerTurn,
+    Priority, RunnableMeta, Task, ThreadPriority, Timer, TurnKind, WakeStatus, yield_now,
 };
 pub use gpui_shared_string::SharedString;
 pub use gpui_util::arc_cow::ArcCow;

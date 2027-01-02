@@ -14,6 +14,7 @@ mod test_clock;
 mod test_scheduler;
 #[cfg(test)]
 mod tests;
+mod yielding;
 
 pub use async_task::Runnable;
 pub use web_time::{Instant, SystemTime};
@@ -40,6 +41,7 @@ pub use task_inspection::{TaskId, TaskSnapshot, TaskStatus};
 pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_scheduler::{SharedRng, TestDriver, TestRuntime, TestScheduler, TestSchedulerConfig};
+pub use yielding::{Cooperative, yield_now};
 
 use futures::channel::oneshot;
 use std::{
