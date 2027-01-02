@@ -63,9 +63,12 @@ struct StateInner {
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
     scroll_anchor: Option<ScrollAnchor>,
+    /// The offset shown at the top of the viewport by the last layout or scroll event. Unlike
+    /// the anchor, it names an item even when the list is at its end. Navigating clears it, so
+    /// the next scroll event starts from the anchor instead.
+    visible_scroll_top: Option<ListOffset>,
     alignment: ListAlignment,
     overdraw: Pixels,
-    reset: bool,
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
@@ -203,6 +206,15 @@ pub enum ListHorizontalSizingBehavior {
     Unconstrained,
 }
 
+/// The pixel range that a scroll event can move the top of the viewport through.
+struct ScrollRange {
+    start: ListOffset,
+    top: Pixels,
+    max: Pixels,
+    /// Whether `max` shows the end of the measured items.
+    ends_list: bool,
+}
+
 struct LayoutItemsResponse {
     max_item_width: Pixels,
     items: SumTree<ListItem>,
@@ -316,10 +328,10 @@ impl ListState {
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
             scroll_anchor: None,
+            visible_scroll_top: None,
             alignment,
             overdraw,
             scroll_handler: None,
-            reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
@@ -390,7 +402,6 @@ impl ListState {
 
     fn reset_with_size_hint(&self, count: usize, size_hint: Option<Size<Pixels>>) {
         let mut state = self.0.borrow_mut();
-        state.reset = true;
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
         state.scrollbar_drag_start_height = None;
@@ -525,15 +536,13 @@ impl ListState {
                 anchor.pending = None;
             }
             if old_range.contains(&anchor.position.item_ix) {
-                anchor.position = ListOffset {
-                    item_ix: old_range.start,
-                    offset_in_item: px(0.),
-                };
                 anchor.pending = None;
-            } else if old_range.end <= anchor.position.item_ix {
-                anchor.position.item_ix = anchor.position.item_ix - old_range.len() + spliced_count;
             }
+            anchor.position = anchor.position.after_splice(&old_range, spliced_count);
         }
+        state.visible_scroll_top = state
+            .visible_scroll_top
+            .map(|scroll_top| scroll_top.after_splice(&old_range, spliced_count));
     }
 
     /// Set a handler that will be called when the list is scrolled.
@@ -901,37 +910,46 @@ impl StateInner {
 
     fn scroll(
         &mut self,
-        scroll_top: &mut ListOffset,
         height: Pixels,
         delta: Pixels,
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Drop scroll events after a reset, since we can't calculate
-        // the new logical scroll top without the item heights
-        if self.reset || delta == px(0.) {
+        if delta == px(0.) {
             return;
         }
+        let Some(ScrollRange {
+            start,
+            top,
+            max,
+            ends_list,
+        }) = self.scroll_range(height)
+        else {
+            return;
+        };
 
-        let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
-        *scroll_top = self.list_offset_at_y(new_scroll_top);
-
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        let new_top = (top - delta).clamp(px(0.), max);
+        // Unmeasured items take up no height, so looking up an unchanged top could skip them.
+        let scroll_top = if new_top == self.scroll_top(&start) {
+            start
+        } else {
+            self.list_offset_at_y(new_top)
+        };
+        let at_end = new_top == max && (ends_list || self.scroll_anchor.is_none());
+        if self.alignment == ListAlignment::Bottom && at_end {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(*scroll_top));
+            self.set_scroll_anchor(Some(scroll_top));
         }
+        self.visible_scroll_top = Some(scroll_top);
 
         if delta > px(0.) {
             self.follow_state.stop_following();
         }
 
         if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            let visible_range = Self::visible_range(&self.items, height, &scroll_top);
             handler(
                 &ListScrollEvent {
                     visible_range,
@@ -948,6 +966,52 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    /// Returns where a scroll event starts and how far down it can go, or `None` if that
+    /// depends on items whose heights are unknown until the next layout.
+    fn scroll_range(&self, height: Pixels) -> Option<ScrollRange> {
+        let padding = self.last_padding.unwrap_or_default();
+        let summary = self.items.summary();
+        let max = (summary.height + padding.top + padding.bottom - height).max(px(0.));
+        let start = self
+            .visible_scroll_top
+            .unwrap_or_else(|| self.logical_scroll_top());
+
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        if start.item_ix >= summary.count {
+            // The viewport ends at the last item, so its top depends on every item in view.
+            cursor.seek(&Height(max), Bias::Left);
+            let visible: ListItemSummary = cursor.summary(&Count(summary.count), Bias::Right);
+            return (!visible.has_unknown_height).then_some(ScrollRange {
+                start,
+                top: max,
+                max,
+                ends_list: true,
+            });
+        }
+
+        cursor.seek(&Count(start.item_ix), Bias::Right);
+        cursor.item()?.size_hint()?;
+        let top = cursor.start().height + start.offset_in_item;
+        let bottom = Height(top + height - padding.top);
+        let visible: ListItemSummary = cursor.summary(&bottom, Bias::Left);
+        Some(if visible.has_unknown_height {
+            // Items in view that count as empty make `max` too small to pull the top up to.
+            ScrollRange {
+                start,
+                top,
+                max: max.max(top),
+                ends_list: false,
+            }
+        } else {
+            ScrollRange {
+                start,
+                top: top.min(max),
+                max,
+                ends_list: true,
+            }
+        })
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1006,6 +1070,7 @@ impl StateInner {
     }
 
     fn set_scroll_anchor(&mut self, position: Option<ListOffset>) {
+        self.visible_scroll_top = None;
         let Some(position) = position else {
             self.scroll_anchor = None;
             return;
@@ -1498,6 +1563,30 @@ pub struct ListOffset {
     pub offset_in_item: Pixels,
 }
 
+impl ListOffset {
+    /// Keeps pointing at the same item after `count` items replace `old_range`, or at the
+    /// start of the replacements if the item was replaced.
+    fn after_splice(self, old_range: &Range<usize>, count: usize) -> Self {
+        let Self {
+            item_ix,
+            offset_in_item,
+        } = self;
+        if old_range.contains(&item_ix) {
+            Self {
+                item_ix: old_range.start,
+                offset_in_item: px(0.),
+            }
+        } else if old_range.end <= item_ix {
+            Self {
+                item_ix: item_ix - old_range.len() + count,
+                offset_in_item,
+            }
+        } else {
+            self
+        }
+    }
+}
+
 impl Element for List {
     type RequestLayoutState = ();
     type PrepaintState = ListPrepaintState;
@@ -1591,7 +1680,6 @@ impl Element for List {
         cx: &mut App,
     ) -> ListPrepaintState {
         let state = &mut *self.state.0.borrow_mut();
-        state.reset = false;
 
         let mut style = Style::default();
         style.refine(&self.style);
@@ -1644,6 +1732,7 @@ impl Element for List {
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
+        state.visible_scroll_top = Some(layout.scroll_top);
         ListPrepaintState { hitbox, layout }
     }
 
@@ -1667,12 +1756,10 @@ impl Element for List {
         let list_state = self.state.clone();
         let height = bounds.size.height;
         let viewport_size = bounds.size;
-        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 list_state.0.borrow_mut().scroll(
-                    &mut scroll_top,
                     height,
                     event.delta.pixel_delta(px(20.), viewport_size).y,
                     current_view,
@@ -1777,9 +1864,9 @@ mod test {
 
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
-        InteractiveElement, IntoElement, ListOffset, ListSizingBehavior, ListState, ParentElement,
-        Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, canvas, div, list,
-        point, px, size,
+        InteractiveElement, IntoElement, ListAlignment, ListOffset, ListSizingBehavior, ListState,
+        ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, canvas,
+        div, list, point, px, size,
     };
 
     #[gpui::test]
@@ -2230,6 +2317,232 @@ mod test {
             });
             cx.simulate_scroll(point(px(1.), px(1.)), point(px(0.), px(-scroll_down)));
             assert_eq!(*events.borrow(), [(expected, item_count)]);
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_start_from_navigation_before_paint(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let navigations: [(&str, fn(&ListState), ListOffset); 6] = [
+            (
+                "scroll_to",
+                |state| state.scroll_to(list_offset(10, 0.)),
+                list_offset(10, 5.),
+            ),
+            (
+                "scroll_by",
+                |state| state.scroll_by(px(-100.)),
+                list_offset(45, 5.),
+            ),
+            (
+                "scroll_to_reveal_item",
+                |state| state.scroll_to_reveal_item(60),
+                list_offset(56, 5.),
+            ),
+            (
+                "set_offset_from_scrollbar",
+                |state| state.set_offset_from_scrollbar(point(px(0.), px(-400.))),
+                list_offset(20, 5.),
+            ),
+            (
+                "prepend",
+                |state| state.splice(0..0, 3),
+                list_offset(53, 5.),
+            ),
+            (
+                "remove above",
+                |state| state.splice(0..3, 0),
+                list_offset(47, 5.),
+            ),
+        ];
+        for (name, navigate, expected) in navigations {
+            let state = ListState::new(100, ListAlignment::Top, px(20.)).measure_all();
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx)
+            };
+            state.scroll_to(list_offset(50, 0.));
+            draw(cx);
+
+            navigate(&state);
+            for _ in 0..5 {
+                scroll_wheel(-1., cx);
+            }
+            assert_eq!(state.logical_scroll_top(), expected, "{name}");
+            draw(cx);
+            assert_eq!(state.logical_scroll_top(), expected, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_wait_for_unmeasured_destination(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let changes: [(&str, fn(&ListState), ListOffset); 5] = [
+            (
+                "replace all",
+                |state| state.splice(0..100, 100),
+                list_offset(0, 0.),
+            ),
+            (
+                "replace top item",
+                |state| state.splice(2..3, 1),
+                list_offset(2, 0.),
+            ),
+            (
+                "scroll_to",
+                |state| state.scroll_to(list_offset(80, 0.)),
+                list_offset(80, 0.),
+            ),
+            (
+                "scroll_to_end",
+                |state| state.scroll_to_end(),
+                list_offset(100, 0.),
+            ),
+            ("reset", |state| state.reset(100), list_offset(0, 0.)),
+        ];
+        for (name, change, expected) in changes {
+            for delta in [-1., 1.] {
+                let state = ListState::new(100, ListAlignment::Top, px(40.));
+                let draw = |cx: &mut VisualTestContext| {
+                    draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx)
+                };
+                draw(cx);
+                scroll_wheel(-40., cx);
+                draw(cx);
+                assert_eq!(state.logical_scroll_top(), list_offset(2, 0.));
+
+                change(&state);
+                scroll_wheel(delta, cx);
+                assert_eq!(state.logical_scroll_top(), expected, "{name}, {delta}");
+
+                draw(cx);
+                let before = state.scroll_px_offset_for_scrollbar().y;
+                scroll_wheel(5., cx);
+                let moved = state.scroll_px_offset_for_scrollbar().y - before;
+                let at_top = before == px(0.);
+                assert_eq!(moved, px(if at_top { 0. } else { 5. }), "{name}, {delta}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_replacing_items_keeps_tail_following_when_scrolled_before_paint(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = &mut cx.add_empty_window();
+        for alignment in [ListAlignment::Top, ListAlignment::Bottom] {
+            for range in [0..10, 9..10] {
+                let state = ListState::new(10, alignment, px(20.));
+                state.set_follow_mode(FollowMode::Tail);
+                let draw = |cx: &mut VisualTestContext| {
+                    draw_list(&state, 100., |_| div().h(px(200.)).into_any(), cx)
+                };
+                draw(cx);
+
+                state.splice(range.clone(), range.len());
+                scroll_wheel(1., cx);
+                assert!(state.is_following_tail(), "{alignment:?}, {range:?}");
+
+                draw(cx);
+                scroll_wheel(1., cx);
+                assert!(!state.is_following_tail(), "{alignment:?}, {range:?}");
+                assert_eq!(state.logical_scroll_top(), list_offset(9, 99.));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_keep_position_above_unmeasured_items(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let changes: [(&str, fn(&ListState)); 2] = [
+            ("replace visible", |state| state.splice(7..10, 3)),
+            ("append", |state| state.splice(10..10, 3)),
+        ];
+        for alignment in [ListAlignment::Top, ListAlignment::Bottom] {
+            for (name, change) in changes {
+                let state = ListState::new(10, alignment, px(20.));
+                let draw = |cx: &mut VisualTestContext| {
+                    draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx)
+                };
+                state.scroll_to_end();
+                draw(cx);
+
+                change(&state);
+                scroll_wheel(5., cx);
+                assert_eq!(
+                    state.logical_scroll_top(),
+                    list_offset(4, 15.),
+                    "{alignment:?}, {name}"
+                );
+                draw(cx);
+                assert_eq!(
+                    state.logical_scroll_top(),
+                    list_offset(4, 15.),
+                    "{alignment:?}, {name}"
+                );
+
+                state.splice(6..8, 2);
+                scroll_wheel(-1., cx);
+                let offset = state.logical_scroll_top();
+                assert_eq!(offset.item_ix, 4, "{alignment:?}, {name}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_reversing_at_bottom_after_append_before_paint(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, ListAlignment::Bottom, px(20.));
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+        state.splice(10..10, 1);
+        scroll_wheel(-5., cx);
+        scroll_wheel(5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(4, 15.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_start_from_end_after_navigating_past_it(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, ListAlignment::Top, px(20.)).measure_all();
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+        state.scroll_to(list_offset(9, 0.));
+        scroll_wheel(5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(4, 15.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_events_keep_empty_top_item_above_unmeasured_items(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        for delta in [-1., 1.] {
+            let state = ListState::new(10, ListAlignment::Top, px(20.));
+            draw_list(
+                &state,
+                100.,
+                |ix| div().h(px(if ix == 0 { 0. } else { 20. })).into_any(),
+                cx,
+            );
+            state.splice(1..10, 9);
+            scroll_wheel(delta, cx);
+            assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+        }
+    }
+
+    #[gpui::test]
+    fn test_scrolling_down_at_bottom_stays_at_end_while_items_change(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let changes: [(fn(&ListState), usize); 2] = [
+            (|state| state.splice(9..10, 1), 10),
+            (|state| state.splice(10..10, 1), 11),
+        ];
+        for (change, item_count) in changes {
+            let state = ListState::new(10, ListAlignment::Bottom, px(20.));
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx)
+            };
+            draw(cx);
+            change(&state);
+            scroll_wheel(-5., cx);
+            draw(cx);
+            assert_eq!(state.logical_scroll_top(), list_offset(item_count, 0.));
         }
     }
 
@@ -4455,6 +4768,14 @@ mod test {
         .h(px(height))
         .w_full()
         .into_any()
+    }
+
+    fn scroll_wheel(delta_y: f32, cx: &mut VisualTestContext) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+            ..Default::default()
+        });
     }
 
     fn item_readiness(state: &ListState, ready: bool) -> Rc<Cell<bool>> {
