@@ -1279,8 +1279,37 @@ impl StateInner {
         }
 
         let measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
+        let was_following = follow_state.is_following();
         if !preserve_anchor || (!provisional && at_bottom) {
             follow_state.start_following();
+        }
+        // `at_bottom` tolerates the end sitting up to 1px below the viewport.
+        // Lay out flush with the end now, as following will next frame.
+        if preserve_anchor && !was_following && follow_state.is_following() {
+            let laid_out_height = padding.top
+                + padding.bottom
+                + item_layouts
+                    .iter()
+                    .map(|layout| layout.size.height)
+                    .sum::<Pixels>();
+            scroll_top.offset_in_item +=
+                (laid_out_height - scroll_top.offset_in_item - available_height).max(px(0.));
+            while let Some(first) = item_layouts.front()
+                && scroll_top.offset_in_item >= first.size.height
+            {
+                scroll_top.offset_in_item -= first.size.height;
+                scroll_top.item_ix += 1;
+                let (_, _, item) =
+                    self.items
+                        .find::<Count, _>((), &Count(first.index), Bias::Right);
+                if item.is_some_and(|item| item.contains_focused(window, cx)) {
+                    rendered_focused_item = false;
+                }
+                item_layouts.pop_front();
+            }
+            if let Some(anchor) = scroll_anchor.as_mut() {
+                anchor.position = scroll_top;
+            }
         }
         let items = replace_item_range(&self.items, measured_range, measured_items);
 
@@ -1799,6 +1828,86 @@ mod test {
         state.scroll_to(list_offset(16, 0.));
         draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resumes_at_the_end_in_the_same_frame(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        // The second case resumes across a row boundary.
+        for (scroll, last_height, resumed_top) in [(-40., 10.5, (5, 10.5)), (-0.5, 50., (6, 0.))] {
+            let state = ListState::new(10, crate::ListAlignment::Top, px(500.));
+            state.set_follow_mode(FollowMode::Tail);
+            let painted = Rc::new(RefCell::new(Vec::new()));
+            let last = Rc::new(Cell::new(50.));
+            let draw = |cx: &mut VisualTestContext| {
+                painted.borrow_mut().clear();
+                let (sink, last) = (painted.clone(), last.clone());
+                draw_list(
+                    &state,
+                    200.,
+                    move |index| {
+                        let height = if index == 9 { last.get() } else { 50. };
+                        painted_item(index, height, &sink)
+                    },
+                    cx,
+                );
+                painted.borrow().clone()
+            };
+
+            draw(cx);
+            state.scroll_by(px(scroll));
+            last.set(last_height);
+            state.remeasure_items(9..10);
+
+            let resumed = draw(cx);
+            assert!(state.is_following_tail());
+            assert_eq!(resumed.last().unwrap().2, px(200.));
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(resumed_top.0, resumed_top.1)
+            );
+            assert_eq!(draw(cx), resumed);
+        }
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resume_keeps_dropped_focused_row_rendered(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(500.));
+        state.set_follow_mode(FollowMode::Tail);
+        let focus_handle = cx.update(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            handle
+        });
+        state.splice_focusable(
+            0..10,
+            (0..10).map(|ix| (ix == 5).then(|| focus_handle.clone())),
+        );
+        let draw = |cx: &mut VisualTestContext| {
+            let focus_handle = focus_handle.clone();
+            draw_list(
+                &state,
+                200.,
+                move |index| {
+                    let row = div().h(px(50.)).w_full();
+                    if index == 5 {
+                        row.track_focus(&focus_handle).into_any()
+                    } else {
+                        row.into_any()
+                    }
+                },
+                cx,
+            );
+        };
+
+        draw(cx);
+        state.scroll_by(px(-0.5));
+        draw(cx);
+
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), list_offset(6, 0.));
+        cx.update(|window, _| assert!(focus_handle.is_rendered(window)));
     }
 
     #[gpui::test]
