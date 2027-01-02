@@ -6,6 +6,37 @@ use crate::{
 use gpui::{AsyncApp, Bounds, EmptyView, Pixels, WindowBounds, WindowHandle};
 use libtest_mimic::Completion;
 
+#[test(window_manager)]
+async fn always_on_top_preserves_bounds(cx: &mut AsyncApp) {
+    let handle = open_managed_window(cx).await;
+    let compositor = cx.update(|cx| cx.compositor_name());
+    let state = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, _| {
+                (window.is_always_on_top(), window.bounds())
+            })
+            .unwrap()
+    };
+    let (pinned, bounds) = state(cx);
+    assert!(!pinned);
+    for requested in [true, false] {
+        handle
+            .update(cx, |_, window, _| window.set_always_on_top(requested))
+            .unwrap();
+        // X11 reports the new state asynchronously, without a bounds change.
+        while compositor == "X11" && state(cx).0 != requested {
+            let (send, frame) = futures::channel::oneshot::channel();
+            handle
+                .update(cx, |_, window, _| {
+                    window.on_next_frame(move |_, _| send.send(()).unwrap())
+                })
+                .unwrap();
+            frame.await.unwrap();
+        }
+        assert_eq!(state(cx), (requested && compositor != "Wayland", bounds));
+    }
+}
+
 // AppKit requires completion notifications before reversing a transition.
 #[cfg(not(target_os = "macos"))]
 #[test(window_manager)]

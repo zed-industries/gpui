@@ -168,10 +168,88 @@ async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
         .unwrap()
 }
 
+#[test]
+async fn pinning_a_fixed_size_window_does_not_enable_fullscreen(cx: &mut AsyncApp) {
+    use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
+
+    for options in [
+        WindowOptions {
+            is_resizable: false,
+            ..crate::desktop::window_options()
+        },
+        WindowOptions {
+            titlebar: None,
+            ..crate::desktop::window_options()
+        },
+    ] {
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        handle
+            .update(cx, |_, window, _| {
+                let native = native_view(window).window().unwrap();
+                assert!(!native.styleMask().contains(NSWindowStyleMask::Resizable));
+                for pinned in [true, false] {
+                    window.set_always_on_top(pinned);
+                    assert_eq!(window.is_always_on_top(), pinned);
+                    assert!(
+                        !native
+                            .collectionBehavior()
+                            .contains(NSWindowCollectionBehavior::FullScreenPrimary)
+                    );
+                }
+            })
+            .unwrap();
+    }
+}
+
 #[test(window_manager)]
-async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
+async fn pinning_in_simple_fullscreen_uses_the_windowed_style(cx: &mut AsyncApp) {
+    use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
+
     let handle = open_window(true, cx).await;
-    let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let initial_options = app.presentationOptions();
+    let native = handle
+        .update(cx, |_, window, _| {
+            window.toggle_simple_fullscreen();
+            native_view(window).window().unwrap()
+        })
+        .unwrap();
+    // Simple fullscreen queues its style and presentation changes on the foreground executor.
+    cx.foreground_executor().spawn(async {}).await;
+    let fullscreen_style = native.styleMask();
+    let states = handle
+        .update(cx, |_, window, _| {
+            let states = [true, false].map(|pinned| {
+                window.set_always_on_top(pinned);
+                let primary = native
+                    .collectionBehavior()
+                    .contains(NSWindowCollectionBehavior::FullScreenPrimary);
+                (window.is_always_on_top(), primary)
+            });
+            window.toggle_simple_fullscreen();
+            states
+        })
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+
+    assert!(!fullscreen_style.contains(NSWindowStyleMask::Resizable));
+    assert_eq!(states, [(true, true), (false, false)]);
+    assert!(native.styleMask().contains(NSWindowStyleMask::Resizable));
+    assert_eq!(app.presentationOptions(), initial_options);
+}
+
+#[test(window_manager)]
+async fn fullscreen_restores_windowed_bounds_and_level(cx: &mut AsyncApp) {
+    let handle = open_window(true, cx).await;
+    let initial = handle
+        .update(cx, |_, window, _| {
+            window.set_always_on_top(true);
+            window.bounds()
+        })
+        .unwrap();
     // SAFETY: Both notification names are available on every supported macOS.
     let (enter, exit) = unsafe {
         (
@@ -199,6 +277,7 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| {
             assert!(!window.is_fullscreen());
+            assert!(window.is_always_on_top());
             // AppKit may reposition the restored window against the menu bar.
             assert_eq!(window.bounds().size, initial.size);
             assert_eq!(
