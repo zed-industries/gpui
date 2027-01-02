@@ -739,6 +739,13 @@ impl WaylandWindowState {
         }
     }
 
+    /// Whether the window takes its scale from the outputs it is on. Their scales are integers, so
+    /// we use `WpFractionalScale` or `PreferredBufferScale` instead if either is available.
+    fn scales_with_outputs(&self) -> bool {
+        self.globals.fractional_scale_manager.is_none()
+            && self.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE
+    }
+
     pub(super) fn primary_output_scale(&mut self) -> i32 {
         let mut scale = 1;
         // Keep the display the surface last left only while it is on no
@@ -952,6 +959,11 @@ impl WaylandWindowStatePtr {
     #[cfg(test)]
     pub(super) fn fractional_scale(&self) -> Option<wp_fractional_scale_v1::WpFractionalScaleV1> {
         self.state.borrow().fractional_scale.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn scale(&self) -> f32 {
+        self.state.borrow().scale
     }
 
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
@@ -1440,8 +1452,7 @@ impl WaylandWindowStatePtr {
                     state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
                 state.update_subpixel_layout();
 
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+                if state.scales_with_outputs() {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
@@ -1462,8 +1473,7 @@ impl WaylandWindowStatePtr {
                     state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
                 state.update_subpixel_layout();
 
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+                if state.scales_with_outputs() {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);

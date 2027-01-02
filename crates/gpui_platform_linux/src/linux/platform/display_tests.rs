@@ -49,6 +49,7 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     #[cfg(feature = "wayland")]
     if compositor == "Wayland" {
         check_fractional_scale_destroyed(platform, cx).await;
+        check_outputs_keep_fractional_scale(platform, cx).await;
     }
 
     let (events, mut received) = mpsc::unbounded();
@@ -130,6 +131,30 @@ async fn check_fractional_scale_destroyed(platform: &LinuxPlatform, cx: &mut Asy
     let Some(scales) = scales else { return };
     assert_eq!(scales.len(), 1);
     assert!(!scales[0].is_alive());
+}
+
+// Outputs only have integer scales. Compositors with wl_compositor 6 send the integer scale in
+// its own event, so only versions 4 and 5 exercise the scale GPUI takes from the outputs.
+#[cfg(feature = "wayland")]
+async fn check_outputs_keep_fractional_scale(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    let handle = open_window(cx, point(px(40.), px(40.)), |_| {
+        CountRenders(Rc::new(Cell::new(0)))
+    })
+    .await;
+    let scales = {
+        let connection = platform.connection.borrow();
+        let super::DisplayConnection::Wayland(connection) = &*connection else {
+            panic!("expected a Wayland connection");
+        };
+        connection.scales_across_outputs(1.25)
+    };
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    // Sway 1.7, which CI runs on pull requests, doesn't support the protocol.
+    let Some(scales) = scales else { return };
+    assert!(scales.len() > 1, "no outputs");
+    assert!(scales.iter().all(|scale| *scale == 1.25), "{scales:?}");
 }
 
 #[cfg(feature = "x11")]

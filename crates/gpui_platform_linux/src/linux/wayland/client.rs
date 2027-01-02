@@ -1045,6 +1045,38 @@ impl WaylandConnection {
             .filter_map(WaylandWindowStatePtr::fractional_scale);
         Some(scales.collect())
     }
+
+    /// Sends the only open window a preferred fractional scale, then moves it onto and off every
+    /// output. Returns its scale after each event, or `None` if the compositor doesn't support
+    /// fractional scales.
+    pub(crate) fn scales_across_outputs(&self, preferred: f32) -> Option<Vec<f32>> {
+        let (window, wl_outputs, outputs) = {
+            let state = self.0.borrow();
+            state.globals.fractional_scale_manager.as_ref()?;
+            assert_eq!(state.windows.len(), 1);
+            (
+                state.windows.values().next()?.clone(),
+                state.wl_outputs.values().cloned().collect::<Vec<_>>(),
+                state.outputs.clone(),
+            )
+        };
+        window.handle_fractional_scale_event(wp_fractional_scale_v1::Event::PreferredScale {
+            scale: (preferred * 120.0) as u32,
+        });
+        let mut scales = vec![window.scale()];
+        for output in wl_outputs {
+            for event in [
+                wl_surface::Event::Enter {
+                    output: output.clone(),
+                },
+                wl_surface::Event::Leave { output },
+            ] {
+                window.handle_surface_event(event, outputs.clone());
+                scales.push(window.scale());
+            }
+        }
+        Some(scales)
+    }
 }
 
 impl Drop for WaylandConnection {
