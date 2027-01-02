@@ -53,8 +53,9 @@ loops that drain turns after a single edge-triggered wake can use
 `LocalSession<Coalesced>` has no idle lane: it ignores `WhenIdle` timeouts and
 gives idle work one turn for every three normal turns while both are queued.
 A task that wakes itself while it is polled gets no further turn until your event
-loop has had a pass. `rearm_wake()` returns `WakeStatus::Yielded` when only such
-tasks are left: call `rearm_or_wake()` and return to the event loop. If you take
+loop has had a pass or something else wakes it. `rearm_wake()` returns
+`WakeStatus::Yielded` when only such tasks, and idle work waiting for them, are
+left: call `rearm_or_wake()` and return to the event loop. If you take
 turns without either call, call `session.resume_yielded()` once per pass.
 
 Dropping or calling `session.close()` cancels all remaining local tasks on that

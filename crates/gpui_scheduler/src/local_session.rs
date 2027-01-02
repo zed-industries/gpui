@@ -437,8 +437,10 @@ impl LocalSession<Coalesced> {
     ///
     /// A task that wakes itself while it is being polled yields to the event
     /// loop: [`Self::turn`] doesn't take it again until [`Self::rearm_wake`]
-    /// returns [`WakeStatus::Yielded`], or [`Self::rearm_or_wake`] or
-    /// [`Self::resume_yielded`] is called.
+    /// returns [`WakeStatus::Yielded`], [`Self::rearm_or_wake`] or
+    /// [`Self::resume_yielded`] is called, or something else wakes the task.
+    /// Idle work waits for a few turns of a yielding normal task too, so turns
+    /// can run out with both of them queued.
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,

@@ -41,8 +41,6 @@ enum Lane {
     Idle {
         deadline: Option<Instant>,
     },
-    /// Out of reach for turns until [`TurnQueue::resume_yielded`].
-    Yielded,
 }
 
 impl Lane {
@@ -114,8 +112,8 @@ pub enum WakeStatus {
     Rearmed,
     /// Turns remain queued, so the wake stays coalesced and the caller must keep draining or repost.
     MoreWork,
-    /// Only tasks that yielded remain, and they are queued again. The caller should return to its
-    /// event loop and take them in another slice, which [`LocalSession::rearm_or_wake`] requests.
+    /// Only tasks that yielded and idle work waiting for them remain, and turns can take them
+    /// again. The caller should return to its event loop and take them in another slice, which [`LocalSession::rearm_or_wake`] requests.
     /// Without an event loop to return to, this is the same as [`Self::MoreWork`].
     Yielded,
 }
@@ -197,9 +195,11 @@ struct TurnQueue {
     idle_untimed: VecDeque<(u64, TaskRef)>,
     idle_timed_by_deadline: BTreeMap<(Instant, u64), TaskRef>,
     idle_timed_by_order: BTreeMap<u64, Instant>,
-    /// Tasks that no turn takes until [`Self::resume_yielded`] queues them in
-    /// their lane.
-    yielded: Vec<TaskRef>,
+    /// Tasks of the normal lane that no turn takes until [`Self::resume_yielded`]
+    /// or [`Self::end_yield`] queues them there. Idle work still waits for them.
+    yielded_normal: Vec<TaskRef>,
+    /// The same for tasks of the idle lane.
+    yielded_idle: Vec<TaskRef>,
     next_order: u64,
     /// Normal turns [`Self::pop_low_lane`] took in a row while idle work waited.
     normal_streak: u32,
@@ -210,8 +210,18 @@ struct TurnQueue {
 const NORMAL_TURNS_PER_IDLE_TURN: u32 = Priority::Medium.weight() / Priority::Low.weight();
 
 impl TurnQueue {
+    /// Queues a task in its lane, or sets it aside if it yielded. The caller
+    /// holds the lock that [`Self::end_yield`] needs, so a wake that ends the
+    /// yield either did so before this looks or finds the task afterwards.
     #[inline]
     fn push_back(&mut self, task: TaskRef, lane: Lane) {
+        if task.is_yielded() {
+            match lane {
+                Lane::Normal => self.yielded_normal.push(task),
+                Lane::Idle { deadline: _ } => self.yielded_idle.push(task),
+            }
+            return;
+        }
         let order = self.next_order;
         self.next_order += 1;
         match lane {
@@ -228,7 +238,6 @@ impl TurnQueue {
                 self.idle_timed_by_deadline.insert((deadline, order), task);
                 self.idle_timed_by_order.insert(order, deadline);
             }
-            Lane::Yielded => self.yielded.push(task),
         }
     }
 
@@ -294,7 +303,8 @@ impl TurnQueue {
     }
 
     /// Takes normal work ahead of idle work, except that idle work gets one
-    /// turn after every [`NORMAL_TURNS_PER_IDLE_TURN`] normal turns it waited for.
+    /// turn after every [`NORMAL_TURNS_PER_IDLE_TURN`] normal turns it waited
+    /// for. Until then it also waits for normal work that yielded.
     #[inline]
     fn pop_low_lane(&mut self) -> Option<TaskRef> {
         debug_assert!(self.idle_timed_by_deadline.is_empty());
@@ -304,6 +314,9 @@ impl TurnQueue {
         if !self.normal.is_empty() && self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN {
             self.normal_streak += 1;
             return self.normal.pop_front().map(|(_, task)| task);
+        }
+        if self.idle_waits_for_yielded() {
+            return None;
         }
         self.normal_streak = 0;
         self.idle_untimed.pop_front().map(|(_, task)| task)
@@ -344,6 +357,15 @@ impl TurnQueue {
         }
     }
 
+    /// Whether idle work is held back for normal work that yielded, as it would
+    /// be if that work were still queued.
+    #[inline]
+    fn idle_waits_for_yielded(&self) -> bool {
+        self.normal.is_empty()
+            && !self.yielded_normal.is_empty()
+            && self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN
+    }
+
     /// Queues every yielded task behind the others in its lane.
     fn resume_yielded(&mut self) {
         let Self {
@@ -351,11 +373,13 @@ impl TurnQueue {
             idle_untimed,
             idle_timed_by_deadline: _,
             idle_timed_by_order: _,
-            yielded,
+            yielded_normal,
+            yielded_idle,
             next_order,
             normal_streak,
         } = self;
-        for task in yielded.drain(..) {
+        for task in yielded_normal.drain(..).chain(yielded_idle.drain(..)) {
+            task.end_yield();
             let order = *next_order;
             *next_order += 1;
             match task.dispatch() {
@@ -367,27 +391,51 @@ impl TurnQueue {
         }
     }
 
+    /// Queues a yielded task behind the others in its lane, after a wake
+    /// cleared the task's mark.
+    ///
+    /// There is nothing to do if the task is not set aside. Its push then saw
+    /// that the mark is gone, or [`Self::resume_yielded`] came first. If the
+    /// task has since run and yielded anew, which this wake was too early to
+    /// end, it is marked again and [`Self::push_back`] sets it aside again.
+    fn end_yield(&mut self, raw: NonNull<TaskHeader>) {
+        let position = |yielded: &[TaskRef]| yielded.iter().position(|task| task.ptr_eq(raw));
+        let task = if let Some(index) = position(&self.yielded_normal) {
+            self.yielded_normal.remove(index)
+        } else if let Some(index) = position(&self.yielded_idle) {
+            self.yielded_idle.remove(index)
+        } else {
+            return;
+        };
+        let lane = Lane::untimed(task.dispatch());
+        self.push_back(task, lane);
+    }
+
     /// Counts yielded tasks too.
     #[inline]
     fn len(&self) -> usize {
         self.normal.len()
             + self.idle_untimed.len()
             + self.idle_timed_by_deadline.len()
-            + self.yielded.len()
+            + self.yielded_normal.len()
+            + self.yielded_idle.len()
     }
 
     /// Whether not even a yielded task is queued.
     #[inline]
     fn is_empty(&self) -> bool {
-        !self.has_turn() && self.yielded.is_empty()
+        self.normal.is_empty()
+            && self.idle_untimed.is_empty()
+            && self.idle_timed_by_deadline.is_empty()
+            && self.yielded_normal.is_empty()
+            && self.yielded_idle.is_empty()
     }
 
-    /// Whether a turn would find a task.
+    /// Whether [`Self::pop_low_lane`] would find a task.
     #[inline]
-    fn has_turn(&self) -> bool {
-        !self.normal.is_empty()
-            || !self.idle_untimed.is_empty()
-            || !self.idle_timed_by_deadline.is_empty()
+    fn has_low_lane_turn(&self) -> bool {
+        debug_assert!(self.idle_timed_by_deadline.is_empty());
+        !self.normal.is_empty() || (!self.idle_untimed.is_empty() && !self.idle_waits_for_yielded())
     }
 
     #[inline]
@@ -551,9 +599,6 @@ impl Inbox {
                 let lane = Lane::from_dispatch(dispatch, || clock.now());
                 (dispatch, lane)
             }
-            TurnPolicy::Coalesced(YieldsTo::EventLoop) if task.is_polled_by_caller() => {
-                (LocalDispatch::Normal, Lane::Yielded)
-            }
             TurnPolicy::Coalesced(YieldsTo::EventLoop | YieldsTo::Queue) => {
                 (LocalDispatch::Normal, Lane::untimed(task.dispatch()))
             }
@@ -565,7 +610,7 @@ impl Inbox {
             // found nothing to promote, so look again now that the lock
             // orders this push after it.
             let (dispatch, lane) = match lane {
-                Lane::Normal | Lane::Yielded => (dispatch, lane),
+                Lane::Normal => (dispatch, lane),
                 Lane::Idle { deadline: _ } => {
                     if task.needs_normal_teardown() {
                         (LocalDispatch::Normal, Lane::Normal)
@@ -605,6 +650,22 @@ impl Inbox {
             Ok(call) => call.fire(self),
             Err(task) => drop(task),
         }
+    }
+
+    /// Whether a task that is queued from within its own poll waits for the
+    /// event loop.
+    #[inline]
+    pub(super) fn yields_to_event_loop(&self) -> bool {
+        match &self.policy {
+            TurnPolicy::Coalesced(YieldsTo::EventLoop) => true,
+            TurnPolicy::Coalesced(YieldsTo::Queue) | TurnPolicy::PerTurn(_) => false,
+        }
+    }
+
+    /// Lets turns take a yielded task after something else woke it. That needs
+    /// no wake of its own, as the one for the queued task is still in flight.
+    pub(super) fn end_yield(&self, raw: NonNull<TaskHeader>) {
+        self.queue.lock().messages.end_yield(raw);
     }
 
     /// Moves an already-queued idle task to the normal lane so cancellation
@@ -744,7 +805,7 @@ impl Inbox {
                         };
                         *phase = Phase::WakePending(wake);
                     }
-                    if messages.has_turn() {
+                    if messages.has_low_lane_turn() {
                         return RearmWake::MoreWork;
                     }
                     messages.resume_yielded();

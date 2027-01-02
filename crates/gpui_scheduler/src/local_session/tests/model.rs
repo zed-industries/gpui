@@ -213,7 +213,10 @@ enum Lane {
         deadline: Option<Duration>,
     },
     /// The task queued itself while it was polled, so turns skip it for now.
-    Yielded,
+    Yielded {
+        /// Whether it is normal work, which idle work still waits for.
+        normal: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -424,18 +427,35 @@ impl Model {
 
     /// Queues a task behind the others and requests a turn for it.
     fn enqueue(&mut self, id: TaskId) {
+        if self.request_turn_for(id) {
+            self.push_in_lane(id);
+        }
+    }
+
+    /// Queues a task that woke itself while it was polled. It waits for the
+    /// event loop if there is one.
+    fn enqueue_from_own_poll(&mut self, id: TaskId) {
+        if !self.yields_to_event_loop() {
+            self.enqueue(id);
+        } else if self.request_turn_for(id) {
+            let normal = match self.dispatch(id) {
+                LocalDispatch::Normal => true,
+                LocalDispatch::WhenIdle { timeout: _ } => false,
+            };
+            self.queue.push_back((id, Lane::Yielded { normal }));
+        }
+    }
+
+    /// Returns whether the task can be queued.
+    fn request_turn_for(&mut self, id: TaskId) -> bool {
         if self.phase == Phase::Closed {
             // Only reached for a task that is being polled, which notices
             // that the session closed when that poll returns.
-            return;
+            return false;
         }
         self.request_turn(self.dispatch(id));
         self.tasks[id].queued = true;
-        if self.yields_to_event_loop() && self.polled.last() == Some(&id) {
-            self.queue.push_back((id, Lane::Yielded));
-        } else {
-            self.push_in_lane(id);
-        }
+        true
     }
 
     /// Only the session of an event loop's owner keeps its tasks from holding
@@ -479,44 +499,52 @@ impl Model {
 
     /// Queues the tasks that yielded behind the others.
     fn resume_yielded(&mut self) {
-        let (yielded, queue) = mem::take(&mut self.queue)
-            .into_iter()
-            .partition::<VecDeque<_>, _>(|(_, lane)| match lane {
-                Lane::Yielded => true,
-                Lane::Normal | Lane::Idle { deadline: _ } => false,
-            });
-        self.queue = queue;
-        for (id, _) in yielded {
-            self.push_in_lane(id);
+        for normal_lane in [true, false] {
+            let (yielded, queue) = mem::take(&mut self.queue)
+                .into_iter()
+                .partition::<VecDeque<_>, _>(|(_, lane)| match lane {
+                    Lane::Yielded { normal } => *normal == normal_lane,
+                    Lane::Normal | Lane::Idle { deadline: _ } => false,
+                });
+            self.queue = queue;
+            for (id, _) in yielded {
+                self.push_in_lane(id);
+            }
         }
-    }
-
-    fn has_turn(&self) -> bool {
-        self.first_in_lane(true).is_some() || self.first_in_lane(false).is_some()
     }
 
     fn first_in_lane(&self, normal: bool) -> Option<usize> {
         self.queue.iter().position(|(_, lane)| match lane {
             Lane::Normal => normal,
             Lane::Idle { deadline: _ } => !normal,
-            Lane::Yielded => false,
+            Lane::Yielded { normal: _ } => false,
+        })
+    }
+
+    fn has_yielded_normal(&self) -> bool {
+        self.queue.iter().any(|(_, lane)| match lane {
+            Lane::Yielded { normal } => *normal,
+            Lane::Normal | Lane::Idle { deadline: _ } => false,
         })
     }
 
     /// A coalesced session takes normal work first, but lets idle work in
-    /// after every few normal turns it waited for.
+    /// after every few normal turns it waited for. Returns the task's index and
+    /// the streak of normal turns after it.
+    fn next_coalesced(&self) -> Option<(usize, u32)> {
+        let streak = self.normal_streak;
+        let idle_is_due = streak >= NORMAL_TURNS_PER_IDLE_TURN;
+        match (self.first_in_lane(true), self.first_in_lane(false)) {
+            (normal, None) => Some((normal?, streak)),
+            (Some(normal), Some(_)) if !idle_is_due => Some((normal, streak + 1)),
+            (None, Some(_)) if !idle_is_due && self.has_yielded_normal() => None,
+            (_, Some(idle)) => Some((idle, 0)),
+        }
+    }
+
     fn pop_coalesced(&mut self) -> Option<(TaskId, Lane)> {
-        let index = match (self.first_in_lane(true), self.first_in_lane(false)) {
-            (normal, None) => normal?,
-            (Some(normal), Some(_)) if self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN => {
-                self.normal_streak += 1;
-                normal
-            }
-            (_, Some(idle)) => {
-                self.normal_streak = 0;
-                idle
-            }
-        };
+        let (index, streak) = self.next_coalesced()?;
+        self.normal_streak = streak;
         self.queue.remove(index)
     }
 
@@ -527,12 +555,12 @@ impl Model {
             PopKind::Normal => lanes
                 .filter_map(|(index, lane)| match lane {
                     Lane::Normal => Some(index),
-                    Lane::Idle { deadline: _ } | Lane::Yielded => None,
+                    Lane::Idle { deadline: _ } | Lane::Yielded { normal: _ } => None,
                 })
                 .next()?,
             PopKind::Idle => {
                 let idle = lanes.filter_map(|(index, lane)| match lane {
-                    Lane::Normal | Lane::Yielded => None,
+                    Lane::Normal | Lane::Yielded { normal: _ } => None,
                     Lane::Idle { deadline } => Some((index, deadline)),
                 });
                 // The earliest deadline that has passed, then the one queued first.
@@ -703,7 +731,7 @@ impl Model {
         }
         let status = match self.phase {
             Phase::Open => {
-                if self.has_turn() {
+                if self.next_coalesced().is_some() {
                     self.wake_armed = false;
                     WakeStatus::MoreWork
                 } else if !self.queue.is_empty() {
@@ -827,8 +855,25 @@ impl Model {
 
     fn wake(&mut self, id: TaskId) {
         let task = &self.tasks[id];
-        if task.is_live() && !task.queued {
-            self.enqueue(id);
+        if !task.is_live() {
+            return;
+        }
+        match (task.queued, self.polled.last() == Some(&id)) {
+            (false, true) => self.enqueue_from_own_poll(id),
+            (false, false) => self.enqueue(id),
+            (true, true) => {}
+            // Something else wants the task to run, so it no longer waits for
+            // the event loop.
+            (true, false) => {
+                let yielded = self.queue.iter().position(|(queued, lane)| match lane {
+                    Lane::Yielded { normal: _ } => *queued == id,
+                    Lane::Normal | Lane::Idle { deadline: _ } => false,
+                });
+                if let Some(index) = yielded {
+                    self.queue.remove(index);
+                    self.push_in_lane(id);
+                }
+            }
         }
     }
 
@@ -1606,7 +1651,7 @@ fn verify(model: &mut Model, env: &Env) -> Result<(), TestCaseError> {
                         .queue
                         .iter()
                         .filter_map(|(_, lane)| match lane {
-                            Lane::Normal | Lane::Yielded => None,
+                            Lane::Normal | Lane::Yielded { normal: _ } => None,
                             Lane::Idle { deadline } => Some(*deadline),
                         })
                         .collect();

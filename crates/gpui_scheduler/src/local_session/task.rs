@@ -55,6 +55,10 @@ const REGISTERING: u64 = 1 << 9;
 /// Catch the task's panics on the session's thread and deliver them to its awaiter. See
 /// [`PanicTarget::Awaiter`].
 const PANIC_TO_AWAITER: u64 = 1 << 10;
+/// The task was queued by its own poll, in a session whose tasks yield to the event loop, and
+/// nothing else has woken it since. Only set together with [`QUEUED`]. [`Inbox`] sets such a task
+/// aside until the event loop has had a pass.
+const YIELDED: u64 = 1 << 11;
 
 /// Upper 52 bits count live reachability handles (`SessionTask` + `Waker`s + queued/running turn).
 /// Allocation lifetime is `(state & REF_MASK) != 0 || (state & SESSION_OWNED) != 0`.
@@ -365,11 +369,19 @@ impl TaskRef {
         self.0 == raw
     }
 
-    /// Whether the calling thread is inside a poll of this task's future, and
-    /// not in another task's poll nested in it.
+    /// Whether the task waits for the event loop to have a pass. Another
+    /// thread's wake can end that at any time.
     #[inline]
-    pub(super) fn is_polled_by_caller(&self) -> bool {
-        POLLED.get() == Some(self.0)
+    pub(super) fn is_yielded(&self) -> bool {
+        // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
+        unsafe { self.0.as_ref() }.state.load(Acquire) & YIELDED != 0
+    }
+
+    /// Marks the task as no longer waiting for the event loop.
+    #[inline]
+    pub(super) fn end_yield(&self) {
+        // SAFETY: `self` owns 1 `REF_ONE` keeping `TaskHeader` alive.
+        unsafe { self.0.as_ref() }.state.fetch_and(!YIELDED, AcqRel);
     }
 
     /// Whether the task was cancelled with its future still to drop, which
@@ -596,7 +608,25 @@ unsafe fn release_ref_slow(raw: NonNull<TaskHeader>) {
     }
 }
 
+/// Whether the calling thread is inside a poll of `raw`'s future, and not in another task's poll
+/// nested in it.
+#[inline]
+fn is_polled_by_caller(raw: NonNull<TaskHeader>) -> bool {
+    POLLED.get() == Some(raw)
+}
+
+/// The bits that queue a task when the calling thread wakes it.
+#[inline]
+fn queued_by_caller(raw: NonNull<TaskHeader>, inbox: &Inbox) -> u64 {
+    if inbox.yields_to_event_loop() && is_polled_by_caller(raw) {
+        QUEUED | YIELDED
+    } else {
+        QUEUED
+    }
+}
+
 /// Schedules `raw` for a turn if not already queued or finished, without consuming the caller's ref.
+/// A yielded task that something other than its own poll wakes stops waiting for the event loop.
 ///
 /// # Safety
 ///
@@ -609,6 +639,22 @@ unsafe fn schedule_by_ref(raw: NonNull<TaskHeader>) {
     loop {
         if current & (CLOSING_STAGE | FUTURE_GONE) != 0 {
             return;
+        }
+        if current & YIELDED != 0 && !is_polled_by_caller(raw) {
+            // This modifies `state`, so it synchronizes with the queued poll like the CAS below.
+            match header
+                .state
+                .compare_exchange_weak(current, current & !YIELDED, AcqRel, Acquire)
+            {
+                Ok(_) => {
+                    header.inbox.end_yield(raw);
+                    return;
+                }
+                Err(actual) => {
+                    current = actual;
+                    continue;
+                }
+            }
         }
         if current & QUEUED != 0 {
             // Load-bearing no-op RMW: a plain `Acquire` load does not enter `state`'s
@@ -628,7 +674,7 @@ unsafe fn schedule_by_ref(raw: NonNull<TaskHeader>) {
             }
         }
         debug_assert!((current & REF_MASK) < REF_MASK);
-        let next = (current | QUEUED) + REF_ONE;
+        let next = (current | queued_by_caller(raw, &header.inbox)) + REF_ONE;
         match header
             .state
             .compare_exchange_weak(current, next, AcqRel, Acquire)
@@ -659,6 +705,15 @@ unsafe fn schedule_consuming_ref(raw: NonNull<TaskHeader>) {
             unsafe { release_ref(raw) };
             return;
         }
+        if current & YIELDED != 0 && !is_polled_by_caller(raw) {
+            // SAFETY: The caller's `REF_ONE` outlives the borrow and is then transferred to
+            // `release_ref`.
+            unsafe {
+                schedule_by_ref(raw);
+                release_ref(raw);
+            }
+            return;
+        }
         if current & QUEUED != 0 {
             debug_assert!((current & REF_MASK) >= 2 * REF_ONE);
             match header
@@ -672,7 +727,7 @@ unsafe fn schedule_consuming_ref(raw: NonNull<TaskHeader>) {
                 }
             }
         }
-        let next = current | QUEUED;
+        let next = current | queued_by_caller(raw, &header.inbox);
         let inbox = header.inbox.clone();
         match header
             .state
@@ -956,7 +1011,8 @@ where
         match current_poll {
             PollState::Idle => {}
             PollState::Running | PollState::RunningWoken => {
-                header.state.fetch_and(!QUEUED, AcqRel);
+                let state = header.state.fetch_and(!QUEUED, AcqRel);
+                debug_assert_eq!(state & YIELDED, 0);
                 // SAFETY: `raw` belongs to `session`.
                 unsafe { header.set_poll_state(session, PollState::RunningWoken) };
                 return;
@@ -965,6 +1021,7 @@ where
 
         let state = if header.state.load(Relaxed) & UNSTARTED == 0 {
             let state = header.state.fetch_and(!QUEUED, AcqRel);
+            debug_assert_eq!(state & YIELDED, 0);
             if state & (CLOSING_STAGE | FUTURE_GONE) != 0 {
                 return;
             }
@@ -1208,7 +1265,7 @@ where
                 Err(actual) => current = actual,
             }
         }
-        header.state.fetch_and(!QUEUED, AcqRel);
+        header.state.fetch_and(!(QUEUED | YIELDED), AcqRel);
         // SAFETY: Transfers `TaskRef`'s `REF_ONE` to `release_ref`.
         unsafe { release_ref(raw) };
     }

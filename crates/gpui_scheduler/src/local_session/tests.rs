@@ -3030,6 +3030,164 @@ fn a_wake_from_another_thread_during_a_poll_is_not_a_yield() {
 }
 
 #[test]
+fn a_yielding_task_stays_ahead_of_idle_work() {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let executor = session.executor();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    executor.spawn(yielding(&log, "normal", 6)).detach();
+    for _ in 0..4 {
+        executor
+            .spawn_when_idle(None, yielding(&log, "idle", 0))
+            .detach();
+    }
+
+    // What each pass of the event loop ran.
+    let mut passes = Vec::new();
+    loop {
+        while session.turn() {}
+        passes.push(log.take());
+        match session.rearm_wake() {
+            WakeStatus::Yielded => {}
+            WakeStatus::Rearmed => break,
+            WakeStatus::MoreWork => panic!("no turn takes the work that is left"),
+        }
+    }
+    assert_eq!(
+        passes,
+        [
+            vec!["normal"],
+            vec!["normal"],
+            vec!["normal", "idle"],
+            vec!["normal"],
+            vec!["normal"],
+            vec!["normal", "idle"],
+            vec!["normal", "idle", "idle"],
+        ]
+    );
+}
+
+/// Polls a task that wakes itself and hands `wake` a waker, which the task's
+/// second poll expects to have been used by the time no turn is left.
+fn assert_wake_ends_yield(wake: impl FnOnce(&LocalSession<Coalesced>, std::task::Waker)) {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let (sender, wakers) = flume::unbounded();
+    let polls = Rc::new(Cell::new(0));
+    let task = session.executor().spawn(std::future::poll_fn({
+        let polls = polls.clone();
+        move |cx| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 2 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            sender.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        }
+    }));
+    assert!(session.turn());
+    assert!(!session.turn());
+    wake(&session, wakers.recv().unwrap());
+    while session.turn() {}
+    assert_eq!(polls.get(), 2);
+    assert!(task.is_ready());
+    assert_eq!(session.pending_turns(), 0);
+    assert_eq!(session.rearm_wake(), WakeStatus::Rearmed);
+}
+
+#[test]
+fn a_yielding_task_runs_as_soon_as_something_else_wakes_it() {
+    assert_wake_ends_yield(|_, waker| waker.wake());
+    assert_wake_ends_yield(|_, waker| waker.wake_by_ref());
+    assert_wake_ends_yield(|_, waker| std::thread::spawn(|| waker.wake()).join().unwrap());
+    assert_wake_ends_yield(|session, waker| {
+        session.executor().spawn(async { waker.wake() }).detach();
+    });
+}
+
+#[test]
+fn a_yielding_task_runs_again_when_another_thread_wakes_it_during_the_poll() {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let mut polls = 0;
+    let task = session.executor().spawn(std::future::poll_fn(move |cx| {
+        polls += 1;
+        if polls == 2 {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        let waker = cx.waker().clone();
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        Poll::Pending
+    }));
+    while session.turn() {}
+    assert!(task.is_ready());
+}
+
+#[test]
+fn a_task_that_wakes_itself_repeatedly_still_yields() {
+    let session = LocalSession::with_wake(scheduler(), || {});
+    let polls = Rc::new(Cell::new(0));
+    let _task = session.executor().spawn(std::future::poll_fn({
+        let polls = polls.clone();
+        move |cx| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 2 {
+                return Poll::Ready(());
+            }
+            let owned = cx.waker().clone();
+            cx.waker().wake_by_ref();
+            cx.waker().wake_by_ref();
+            owned.wake();
+            Poll::Pending
+        }
+    }));
+    while session.turn() {}
+    assert_eq!(polls.get(), 1);
+    assert_eq!(session.rearm_wake(), WakeStatus::Yielded);
+    while session.turn() {}
+    assert_eq!(polls.get(), 2);
+}
+
+#[test]
+fn wakes_from_another_thread_race_with_yields() {
+    const YIELDS: usize = if cfg!(miri) { 50 } else { 20_000 };
+
+    let (wake, woken) = flume::unbounded();
+    let session = LocalSession::with_wake(scheduler(), move || wake.send(()).unwrap());
+    let (sender, wakers) = flume::bounded::<std::task::Waker>(1);
+    let waking = std::thread::spawn(move || {
+        for waker in wakers {
+            waker.wake_by_ref();
+            waker.wake();
+        }
+    });
+    let mut yields = 0;
+    let task = session.executor().spawn(std::future::poll_fn(move |cx| {
+        if yields == YIELDS {
+            return Poll::Ready(());
+        }
+        yields += 1;
+        sender.try_send(cx.waker().clone()).ok();
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }));
+    loop {
+        woken.recv().unwrap();
+        loop {
+            while session.turn() {}
+            match session.rearm_wake() {
+                WakeStatus::Yielded | WakeStatus::MoreWork => {}
+                WakeStatus::Rearmed => break,
+            }
+        }
+        if task.is_ready() {
+            break;
+        }
+    }
+    drop(session);
+    waking.join().unwrap();
+}
+
+#[test]
 fn a_task_that_runs_a_nested_turn_can_still_yield() {
     let session = Rc::new(LocalSession::with_wake(scheduler(), || {}));
     let executor = session.executor();
