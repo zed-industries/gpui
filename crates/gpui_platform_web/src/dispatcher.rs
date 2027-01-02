@@ -4,13 +4,13 @@ use futures::task::AtomicWaker;
 use gpui::{
     ForegroundExecutor, ForegroundSession, LocalDispatch, NextIdleTurn, PlatformDispatcher,
     Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant, ThreadPriority,
-    TurnKind,
+    TurnKind, scheduler::TimerGuard,
 };
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::rc::{Rc, Weak as RcWeak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak as ArcWeak};
 use std::task::Poll;
 use std::time::Duration;
@@ -45,10 +45,12 @@ fn wait_async_supported() -> bool {
 
 enum MainThreadItem {
     Runnable(RunnableVariant),
-    Delayed {
+    StartTimer {
+        timer: Arc<TimerState>,
         runnable: RunnableVariant,
         millis: i32,
     },
+    ClearTimer(TimerId),
     ForegroundTurn {
         slot: Arc<WebSessionSlot>,
         dispatch: LocalDispatch,
@@ -599,22 +601,29 @@ impl PlatformDispatcher for WebDispatcher {
         }
     }
 
-    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) -> TimerGuard {
         let millis = duration.as_millis().min(i32::MAX as u128) as i32;
+        let timer = Arc::new(TimerState {
+            id: TimerId::next(),
+            settled: AtomicBool::new(false),
+        });
         if self.on_main_thread() {
-            let callback = Closure::once_into_js(move || {
-                runnable.run();
-            });
-            browser_window()
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    callback.unchecked_ref(),
-                    millis,
-                )
-                .ok();
+            start_timer(&browser_window(), timer.clone(), runnable, millis);
         } else {
-            self.main_thread_mailbox
-                .post(Priority::High, MainThreadItem::Delayed { runnable, millis });
+            self.main_thread_mailbox.post(
+                TIMER_MAILBOX_PRIORITY,
+                MainThreadItem::StartTimer {
+                    timer: timer.clone(),
+                    runnable,
+                    millis,
+                },
+            );
         }
+        TimerGuard::new(WebTimer {
+            state: timer,
+            main_thread_id: self.main_thread_id,
+            mailbox: Arc::downgrade(&self.main_thread_mailbox),
+        })
     }
 
     fn spawn_dedicated_thread(
@@ -653,6 +662,103 @@ impl PlatformDispatcher for WebDispatcher {
     }
 }
 
+/// Workers start and clear timers at the same priority, so that the main thread
+/// handles the two in order.
+const TIMER_MAILBOX_PRIORITY: Priority = Priority::High;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TimerId(u64);
+
+impl TimerId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+struct TimerState {
+    id: TimerId,
+    /// Set by whichever comes first, the timer firing or its cancellation.
+    settled: AtomicBool,
+}
+
+/// Clears a browser timer when dropped, unless it has fired.
+struct WebTimer {
+    state: Arc<TimerState>,
+    main_thread_id: std::thread::ThreadId,
+    mailbox: ArcWeak<MainThreadMailbox>,
+}
+
+impl Drop for WebTimer {
+    fn drop(&mut self) {
+        if self.state.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if std::thread::current().id() == self.main_thread_id {
+            // If a worker asked for the timer and the main thread hasn't started
+            // it yet, `start_timer` finds it settled.
+            if let Some(window) = web_sys::window() {
+                clear_timer(&window, self.state.id);
+            }
+        } else if let Some(mailbox) = self.mailbox.upgrade() {
+            mailbox.post(
+                TIMER_MAILBOX_PRIORITY,
+                MainThreadItem::ClearTimer(self.state.id),
+            );
+        }
+    }
+}
+
+/// A timer the browser holds a callback for, which owns the timer's runnable.
+struct StartedTimer {
+    handle: i32,
+    _callback: Closure<dyn FnMut()>,
+}
+
+fn start_timer(
+    window: &web_sys::Window,
+    timer: Arc<TimerState>,
+    runnable: RunnableVariant,
+    millis: i32,
+) {
+    if timer.settled.load(Ordering::Relaxed) {
+        return;
+    }
+    let id = timer.id;
+    let callback: Closure<dyn FnMut()> = Closure::once(move || {
+        // wasm-bindgen keeps the running callback until it returns.
+        let _started = STARTED_TIMERS.with_borrow_mut(|timers| timers.remove(&id));
+        if !timer.settled.swap(true, Ordering::Relaxed) {
+            runnable.run();
+        }
+    });
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        millis,
+    ) {
+        Ok(handle) => {
+            let started = StartedTimer {
+                handle,
+                _callback: callback,
+            };
+            STARTED_TIMERS.with_borrow_mut(|timers| timers.insert(id, started));
+        }
+        Err(error) => {
+            log::error!("setTimeout failed: {error:?}");
+            // Dropping the runnable would complete the timer right away.
+            callback.forget();
+        }
+    }
+}
+
+fn clear_timer(window: &web_sys::Window, id: TimerId) {
+    // The callback is dropped after the borrow, as that drops the runnable.
+    let started = STARTED_TIMERS.with_borrow_mut(|timers| timers.remove(&id));
+    if let Some(started) = started {
+        window.clear_timeout_with_handle(started.handle);
+    }
+}
+
 fn browser_window() -> web_sys::Window {
     web_sys::window().expect("must be running in a browser window context")
 }
@@ -662,17 +768,12 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
         MainThreadItem::Runnable(runnable) => {
             runnable.run();
         }
-        MainThreadItem::Delayed { runnable, millis } => {
-            let callback = Closure::once_into_js(move || {
-                runnable.run();
-            });
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    callback.unchecked_ref(),
-                    millis,
-                )
-                .ok();
-        }
+        MainThreadItem::StartTimer {
+            timer,
+            runnable,
+            millis,
+        } => start_timer(window, timer, runnable, millis),
+        MainThreadItem::ClearTimer(id) => clear_timer(window, id),
         // A turn requested by a worker has already waited for the mailbox to
         // drain, so take it here instead of behind another timer, which the
         // browser also throttles in a hidden tab.
@@ -684,6 +785,8 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
 }
 
 thread_local! {
+    /// Timers of the browser window thread that have neither fired nor been cleared.
+    static STARTED_TIMERS: RefCell<HashMap<TimerId, StartedTimer>> = RefCell::new(HashMap::new());
     /// The deadline of the idle callback currently running; read by
     /// [`PlatformDispatcher::idle_time_remaining`] from inside the runnable.
     static IDLE_DEADLINE: RefCell<Option<web_sys::IdleDeadline>> = const { RefCell::new(None) };

@@ -79,6 +79,7 @@ mod debug_overlay;
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
 pub mod queue;
+mod timer_queue;
 
 #[cfg(any(test, feature = "bench-support"))]
 pub mod randomized_element_tree;
@@ -340,6 +341,8 @@ pub use text_system::{
     WrappedLineLayout, font, font_name_with_fallbacks, font_name_with_fallbacks_shared,
     underline_y_offset,
 };
+#[doc(hidden)]
+pub use timer_queue::TimerQueue;
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
 #[doc(hidden)]

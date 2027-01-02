@@ -17,9 +17,10 @@ use windows::Win32::{
     Media::{timeBeginPeriod, timeEndPeriod},
     System::Threading::{
         CloseThreadpoolTimer, CreateThreadpoolTimer, GetCurrentThread, PTP_CALLBACK_INSTANCE,
-        PTP_TIMER, SetThreadPriority, SetThreadpoolTimer, THREAD_PRIORITY_TIME_CRITICAL,
-        TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
-        TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback,
+        PTP_TIMER, SetThreadPriority, SetThreadpoolTimer, SetThreadpoolTimerEx,
+        THREAD_PRIORITY_TIME_CRITICAL, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY,
+        TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+        TrySubmitThreadpoolCallback,
     },
     UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage},
 };
@@ -28,7 +29,8 @@ use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
     Coalesced, ForegroundExecutor, ForegroundSession, PlatformDispatcher, Priority,
-    RunnableVariant, SliceTurn, ThreadPriority, scheduler::ParkGuard,
+    RunnableVariant, SliceTurn, ThreadPriority,
+    scheduler::{ParkGuard, TimerGuard},
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
@@ -201,24 +203,6 @@ impl WindowsDispatcher {
         }
     }
 
-    fn dispatch_on_threadpool_after(&self, runnable: RunnableVariant, duration: Duration) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-
-        unsafe {
-            if let Ok(timer) = CreateThreadpoolTimer(Some(run_timer_callback), Some(context), None)
-            {
-                // Negative FILETIME expresses a relative delay in 100ns ticks
-                let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
-                let due = (-ticks) as u64;
-                let due_time = FILETIME {
-                    dwLowDateTime: due as u32,
-                    dwHighDateTime: (due >> 32) as u32,
-                };
-                SetThreadpoolTimer(timer, Some(&due_time), 0, None);
-            }
-        }
-    }
-
     #[inline(always)]
     fn execute_runnable(runnable: RunnableVariant) {
         gpui::profiler::update_running_task(runnable.metadata());
@@ -243,8 +227,11 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool(priority, runnable);
     }
 
-    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        self.dispatch_on_threadpool_after(runnable, duration);
+    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) -> TimerGuard {
+        match ThreadpoolTimer::start(duration, runnable).log_err() {
+            Some(timer) => TimerGuard::new(timer),
+            None => TimerGuard::new(()),
+        }
     }
 
     fn spawn_dedicated_thread(
@@ -299,12 +286,61 @@ unsafe extern "system" fn run_work_callback(
     WindowsDispatcher::execute_runnable(runnable);
 }
 
+/// Runs a runnable on the thread pool once, unless it is dropped before that.
+struct ThreadpoolTimer {
+    timer: PTP_TIMER,
+    /// The runnable, which belongs to the timer's callback unless the timer is
+    /// stopped before it queues that.
+    runnable: NonNull<()>,
+}
+
+// SAFETY: Thread pool timers can be used from any thread, and the runnable is `Send`.
+unsafe impl Send for ThreadpoolTimer {}
+// SAFETY: A shared reference gives no access to either field.
+unsafe impl Sync for ThreadpoolTimer {}
+
+impl ThreadpoolTimer {
+    fn start(duration: Duration, runnable: RunnableVariant) -> windows::core::Result<Self> {
+        // Leaked if there is no timer. Dropping the runnable would complete the timer right away.
+        let runnable = runnable.into_raw();
+        let context = runnable.as_ptr().cast::<c_void>();
+        // SAFETY: `run_timer_callback` takes the runnable that `context` points to, and runs at
+        // most once, as the timer isn't periodic and is only set once.
+        let timer =
+            unsafe { CreateThreadpoolTimer(Some(run_timer_callback), Some(context), None) }?;
+        // Negative FILETIME expresses a relative delay in 100ns ticks
+        let ticks = (duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        let due = (-ticks) as u64;
+        let due_time = FILETIME {
+            dwLowDateTime: due as u32,
+            dwHighDateTime: (due >> 32) as u32,
+        };
+        // SAFETY: `timer` was just created, and `due_time` is only read during the call.
+        unsafe { SetThreadpoolTimer(timer, Some(&due_time), 0, None) };
+        Ok(Self { timer, runnable })
+    }
+}
+
+impl Drop for ThreadpoolTimer {
+    fn drop(&mut self) {
+        // SAFETY: Only this closes the timer. Without a due time, the call stops it, and returns
+        // whether it was still set. If not, its callback has been queued and takes the runnable.
+        let stopped = unsafe { SetThreadpoolTimerEx(self.timer, None, 0, None) }.as_bool();
+        if stopped {
+            // SAFETY: `start` got the pointer from `into_raw`, and no callback will take it.
+            drop(unsafe { RunnableVariant::from_raw(self.runnable) });
+        }
+        // SAFETY: Nothing uses the timer after this. If its callback is queued or running, the
+        // system frees the timer once that is done. This may itself run inside the callback.
+        unsafe { CloseThreadpoolTimer(self.timer) };
+    }
+}
+
 unsafe extern "system" fn run_timer_callback(
     _instance: PTP_CALLBACK_INSTANCE,
     context: *mut c_void,
-    timer: PTP_TIMER,
+    _timer: PTP_TIMER,
 ) {
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
     WindowsDispatcher::execute_runnable(runnable);
-    unsafe { CloseThreadpoolTimer(timer) };
 }

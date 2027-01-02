@@ -1,0 +1,1 @@
+gpui: Dropping a timer, such as one created with `cx.background_executor().timer(duration)`, now cancels it. Before, it kept its memory until the duration had passed and then woke the platform for nothing, for example for each timeout that wasn't reached.

@@ -82,6 +82,10 @@ parking needs a platform guard such as raised timer resolution.
 place of `TimerResolutionGuard`: wrap the old guard in `Some(ParkGuard::new(guard))`
 and return `None` where the default resolution is enough. The guard is now held
 for a whole timed `block_on`, not for each park.
+`PlatformDispatcher::dispatch_after` returns a `TimerGuard`, whose destructor
+should cancel the timer: wrap a handle that does so in `TimerGuard::new(handle)`,
+or return `TimerGuard::new(())` if your platform can't cancel timers.
+`Scheduler::timer` can attach such a guard with `Timer::cancel_on_drop(guard)`.
 `gpui_scheduler` now re-exports only `Runnable` from `async_task` and replaces
 `Timer::new` with `Timer::runnable()` (creating a timer paired with its
 completion `Runnable<RunnableMeta>`), and `RunnableMeta` and `SpawnTime` expose

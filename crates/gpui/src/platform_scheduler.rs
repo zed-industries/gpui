@@ -344,8 +344,7 @@ impl Scheduler for PlatformScheduler {
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
         let (timer, runnable) = Timer::runnable();
-        self.dispatcher.dispatch_after(duration, runnable);
-        timer
+        timer.cancel_on_drop(self.dispatcher.dispatch_after(duration, runnable))
     }
 
     fn clock(&self) -> Arc<dyn Clock> {
@@ -382,12 +381,14 @@ mod tests {
     use super::*;
     use crate::RunnableVariant;
     use futures::channel::oneshot;
-    use gpui_scheduler::{BackgroundExecutor, ThreadPriority};
+    use gpui_scheduler::{BackgroundExecutor, ThreadPriority, TimerGuard};
 
     #[derive(Default)]
     struct SmokeDispatcher {
         expected_priority: ThreadPriority,
         delayed_start: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+        timers: Arc<parking_lot::Mutex<Vec<(usize, Option<RunnableVariant>)>>>,
+        next_timer: std::sync::atomic::AtomicUsize,
         timer_resolution_acquires: std::sync::atomic::AtomicUsize,
         timer_resolution_releases: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -410,8 +411,15 @@ mod tests {
         fn idle_time_remaining(&self) -> Option<Duration> {
             Some(Duration::from_millis(5))
         }
-        fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
-            panic!("SmokeDispatcher does not implement timers");
+        fn dispatch_after(&self, _duration: Duration, runnable: RunnableVariant) -> TimerGuard {
+            let id = self
+                .next_timer
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.timers.lock().push((id, Some(runnable)));
+            let timers = self.timers.clone();
+            TimerGuard::new(std::mem::DropGuard::new((timers, id), |(timers, id)| {
+                timers.lock().retain(|(timer, _)| *timer != id);
+            }))
         }
         fn spawn_dedicated_thread(
             &self,
@@ -497,6 +505,43 @@ mod tests {
         let (thread, child) = futures::executor::block_on(task);
         assert_ne!(thread, std::thread::current().id());
         assert_eq!(child, thread);
+    }
+
+    #[test]
+    fn a_timer_cancels_its_platform_timer_when_dropped_or_completed() {
+        use futures::{FutureExt as _, task::ArcWake};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        struct Woken(AtomicBool);
+        impl ArcWake for Woken {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.store(true, SeqCst);
+            }
+        }
+
+        let dispatcher = Arc::new(SmokeDispatcher::default());
+        let background =
+            BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher.clone())));
+        let delay = Duration::from_secs(1);
+        let pending = || dispatcher.timers.lock().len();
+
+        let mut dropped = background.timer(delay);
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = futures::task::waker(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(dropped.poll_unpin(&mut cx).is_pending());
+        assert_eq!(pending(), 1);
+        drop(dropped);
+        assert_eq!(pending(), 0);
+        assert!(!woken.0.load(SeqCst), "nothing waits for a dropped timer");
+
+        let mut completed = background.timer(delay);
+        let runnable = dispatcher.timers.lock()[0].1.take().unwrap();
+        runnable.run();
+        assert_eq!(pending(), 1);
+        assert_eq!((&mut completed).now_or_never(), Some(()));
+        assert_eq!(pending(), 0, "a completed timer needs no platform timer");
+        assert_eq!(completed.now_or_never(), Some(()));
     }
 
     #[test]
@@ -913,7 +958,13 @@ mod tests {
                 true
             }
             fn dispatch(&self, _runnable: RunnableVariant, _priority: Priority) {}
-            fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {}
+            fn dispatch_after(
+                &self,
+                _duration: Duration,
+                _runnable: RunnableVariant,
+            ) -> TimerGuard {
+                TimerGuard::new(())
+            }
             fn spawn_dedicated_thread(
                 &self,
                 _name: String,

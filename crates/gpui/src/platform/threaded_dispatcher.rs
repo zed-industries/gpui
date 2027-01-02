@@ -1,9 +1,4 @@
-use std::{
-    collections::BinaryHeap,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, thread, time::Duration};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -13,7 +8,9 @@ use crate::{
     BackgroundExecutor, Coalesced, ForegroundSession, PlatformDispatcher, Priority,
     RunnableVariant, ThreadPriority, WakeStatus, profiler,
     queue::{PriorityQueueReceiver, PriorityQueueSender},
+    timer_queue::TimerQueue,
 };
+use gpui_scheduler::TimerGuard;
 
 const MIN_THREADS: usize = 2;
 
@@ -31,7 +28,7 @@ const MIN_THREADS: usize = 2;
 /// executes with production concurrency.
 pub struct ThreadedDispatcher {
     background_sender: PriorityQueueSender<RunnableVariant>,
-    timers: Arc<TimerQueue>,
+    timers: TimerQueue,
     idle: Arc<IdleTracker>,
     main_thread_id: thread::ThreadId,
 }
@@ -72,49 +69,6 @@ impl IdleTracker {
     }
 }
 
-struct TimerQueue {
-    state: Mutex<TimerQueueState>,
-    condvar: Condvar,
-}
-
-struct TimerQueueState {
-    heap: BinaryHeap<TimerEntry>,
-    next_seq: u64,
-}
-
-struct TimerEntry {
-    due: Instant,
-    seq: u64,
-    runnable: RunnableVariant,
-}
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reversed so that the entry with the earliest due time (breaking ties
-        // by insertion order) is at the top of the max-heap.
-        let Self {
-            due,
-            seq,
-            runnable: _,
-        } = self;
-        other.due.cmp(due).then_with(|| other.seq.cmp(seq))
-    }
-}
-
 impl Default for ThreadedDispatcher {
     fn default() -> Self {
         Self::new()
@@ -149,53 +103,23 @@ impl ThreadedDispatcher {
         }
         drop(background_receiver);
 
-        let timers = Arc::new(TimerQueue {
-            state: Mutex::new(TimerQueueState {
-                heap: BinaryHeap::new(),
-                next_seq: 0,
-            }),
-            condvar: Condvar::new(),
-        });
-        {
-            let timers = timers.clone();
+        let timers = TimerQueue::new("ThreadedDispatcherTimer", {
             let idle = idle.clone();
-            thread::Builder::new()
-                .name("ThreadedDispatcherTimer".to_owned())
-                .spawn(move || {
-                    let mut state = timers.state.lock();
-                    loop {
-                        let Some(entry) = state.heap.peek() else {
-                            timers.condvar.wait(&mut state);
-                            continue;
-                        };
-                        let due = entry.due;
-                        if due > Instant::now() {
-                            timers.condvar.wait_until(&mut state, due);
-                            continue;
-                        }
-                        let Some(entry) = state.heap.pop() else {
-                            continue;
-                        };
-                        // Count the firing timer as in-flight before releasing
-                        // the lock so it can spawn follow-up work that
-                        // `run_until_idle` will wait for. Lock order is always
-                        // timer state, then in-flight count; `run_until_idle`
-                        // never takes them in the opposite order.
-                        idle.increment();
-                        drop(state);
-
-                        {
-                            let _decrement = idle.decrement_on_drop();
-                            profiler::update_running_task(entry.runnable.metadata());
-                            entry.runnable.run();
-                            profiler::save_task_timing();
-                        }
-
-                        state = timers.state.lock();
-                    }
-                })
-                .expect("failed to spawn threaded dispatcher timer");
-        }
+            move |runnable| {
+                // Count the firing timer as in-flight before it leaves the queue,
+                // so that `run_until_idle` waits for the follow-up work it spawns.
+                // The timer queue's lock is always taken before the in-flight
+                // count's. `run_until_idle` never takes them in the opposite order.
+                idle.increment();
+                let idle = idle.clone();
+                move || {
+                    let _decrement = idle.decrement_on_drop();
+                    profiler::update_running_task(runnable.metadata());
+                    runnable.run();
+                    profiler::save_task_timing();
+                }
+            }
+        });
 
         Self {
             background_sender,
@@ -258,7 +182,7 @@ impl ThreadedDispatcher {
 
             // Checked before taking the in-flight lock; the timer thread
             // locks them in the opposite order, so nesting would deadlock.
-            if self.has_due_timer() {
+            if self.timers.has_due_timer() {
                 // Poll briefly: a firing timer leaves the heap just before it
                 // registers as in-flight.
                 let mut inflight = self.idle.inflight.lock();
@@ -384,22 +308,14 @@ impl ThreadedDispatcher {
     /// awaiting the timer. Call [`Self::run_until_idle`] after this method to
     /// drain any work that cancellation unblocks.
     pub fn cancel_pending_timers(&self) -> usize {
-        let timers = {
-            let mut state = self.timers.state.lock();
-            let timers: Vec<_> = state.heap.drain().collect();
-            self.timers.condvar.notify_all();
-            timers
-        };
-        let canceled = timers.len();
-        drop(timers);
-        canceled
+        self.timers.clear()
     }
 
     /// Describes the dispatcher's idle-tracking state, for diagnosing
     /// workloads that fail to reach quiescence.
     pub fn debug_state(&self) -> String {
         let inflight = *self.idle.inflight.lock();
-        let timers = self.timers.state.lock().heap.len();
+        let timers = self.timers.len();
         format!("ThreadedDispatcher {{ inflight: {inflight}, pending_timers: {timers} }}")
     }
 
@@ -408,15 +324,9 @@ impl ThreadedDispatcher {
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn is_idle(&self, session: &ForegroundSession<Coalesced>) -> bool {
-        !session.has_pending_turns() && !self.has_due_timer() && *self.idle.inflight.lock() == 0
-    }
-
-    fn has_due_timer(&self) -> bool {
-        let state = self.timers.state.lock();
-        state
-            .heap
-            .peek()
-            .is_some_and(|entry| entry.due <= Instant::now())
+        !session.has_pending_turns()
+            && !self.timers.has_due_timer()
+            && *self.idle.inflight.lock() == 0
     }
 }
 
@@ -444,16 +354,8 @@ impl PlatformDispatcher for ThreadedDispatcher {
         .detach();
     }
 
-    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        let mut state = self.timers.state.lock();
-        let seq = state.next_seq;
-        state.next_seq += 1;
-        state.heap.push(TimerEntry {
-            due: Instant::now() + duration,
-            seq,
-            runnable,
-        });
-        self.timers.condvar.notify_one();
+    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) -> TimerGuard {
+        self.timers.schedule(duration, runnable)
     }
 
     fn spawn_dedicated_thread(
@@ -521,7 +423,7 @@ mod tests {
             "a timer that is not due yet should not count as pending work"
         );
         drop(timer);
-        dispatcher.cancel_pending_timers();
+        assert_eq!(dispatcher.cancel_pending_timers(), 0);
         dispatcher.run_until_idle(&session);
         assert!(dispatcher.is_idle(&session));
     }
@@ -533,13 +435,13 @@ mod tests {
         let foreground = session.executor();
         let background = foreground.background_executor();
 
-        let never = background.timer(Duration::MAX);
+        let mut never = background.timer(Duration::MAX);
         let soon = background.timer(Duration::from_millis(10));
         assert!(
             foreground.block_with_timeout(Duration::MAX, soon).is_ok(),
             "the block should end when the short timer completes"
         );
-        assert!(never.now_or_never().is_none());
+        assert!((&mut never).now_or_never().is_none());
         assert_eq!(dispatcher.cancel_pending_timers(), 1);
     }
 

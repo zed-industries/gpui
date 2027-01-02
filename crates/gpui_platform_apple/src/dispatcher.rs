@@ -8,10 +8,14 @@ use core_foundation_sys::{
         kCFRunLoopCommonModes, kCFRunLoopEntry,
     },
 };
-use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
+use dispatch2::{
+    _dispatch_source_type_timer, DispatchObject as _, DispatchQueue, DispatchQueueGlobalPriority,
+    DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
+};
 use gpui::{
     ActivityGuard, BackgroundExecutor, Coalesced, ForegroundExecutor, ForegroundSession,
     PlatformDispatcher, Priority, RunnableVariant, SliceTurn, ThreadPriority,
+    scheduler::TimerGuard,
 };
 use gpui_util::ResultExt;
 use mach2::{
@@ -295,15 +299,8 @@ impl PlatformDispatcher for AppleDispatcher {
         }
     }
 
-    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
-            DispatchQueueGlobalPriority::High,
-        ));
-        let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
-        unsafe {
-            DispatchQueue::exec_after_f(when, &queue, context, trampoline);
-        }
+    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) -> TimerGuard {
+        TimerGuard::new(OneShotTimer::start(duration, runnable))
     }
 
     fn spawn_dedicated_thread(
@@ -327,6 +324,71 @@ impl PlatformDispatcher for AppleDispatcher {
         })?;
         Ok(())
     }
+}
+
+/// The longest that the system may delay a timer to save power by firing it
+/// together with others. `dispatch_after` would allow a tenth of the timer's
+/// duration, which makes a timer of a few seconds late enough to notice.
+const MAX_TIMER_LEEWAY: Duration = Duration::from_millis(5);
+
+/// Runs a runnable once, unless it is dropped before that.
+struct OneShotTimer(DispatchRetained<DispatchSource>);
+
+/// What the handlers of a [`OneShotTimer`] share. It is empty once the timer fired.
+type TimerContext = Cell<Option<RunnableVariant>>;
+
+impl OneShotTimer {
+    fn start(duration: Duration, runnable: RunnableVariant) -> Self {
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+            DispatchQueueGlobalPriority::High,
+        ));
+        // SAFETY: The static is one of the system's source types, which are only ever passed by
+        // address. Timers use neither the handle nor the mask.
+        let source = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_timer).cast_mut(),
+                0,
+                0,
+                Some(&queue),
+            )
+        };
+        let context: *mut TimerContext = Box::into_raw(Box::new(Cell::new(Some(runnable))));
+        // SAFETY: The handlers below are the only users of the context. `release_timer` frees it
+        // after the source's last event.
+        unsafe { source.set_context(context.cast()) };
+        source.set_event_handler_f(fire_timer);
+        source.set_cancel_handler_f(release_timer);
+        source.set_timer(
+            DispatchTime::NOW.time(duration.as_nanos() as i64),
+            DispatchTime::FOREVER.0,
+            (duration / 10).min(MAX_TIMER_LEEWAY).as_nanos() as u64,
+        );
+        source.activate();
+        Self(source)
+    }
+}
+
+impl Drop for OneShotTimer {
+    fn drop(&mut self) {
+        // Also needed after the timer fired, to run `release_timer`.
+        self.0.cancel();
+    }
+}
+
+extern "C" fn fire_timer(context: *mut c_void) {
+    // SAFETY: `OneShotTimer::start` set the context, and `release_timer` hasn't freed it, as a
+    // source runs its cancel handler after all of its events. It runs one handler at a time, so
+    // nothing else accesses the cell.
+    let context = unsafe { &*context.cast::<TimerContext>() };
+    if let Some(runnable) = context.take() {
+        run_profiled(runnable);
+    }
+}
+
+extern "C" fn release_timer(context: *mut c_void) {
+    // SAFETY: `OneShotTimer::start` leaked the box. A source runs its cancel handler once, after
+    // its last event, so nothing else uses the context from here on.
+    drop(unsafe { Box::from_raw(context.cast::<TimerContext>()) });
 }
 
 pub struct AppleActivity {
@@ -507,9 +569,12 @@ extern "C" fn observe_run_loop_entry(
 }
 
 extern "C" fn trampoline(context: *mut c_void) {
-    // SAFETY: `context` came from `RunnableVariant::into_raw` in `dispatch` or `dispatch_after`.
+    // SAFETY: `context` came from `RunnableVariant::into_raw` in `dispatch`.
     let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
+    run_profiled(runnable);
+}
 
+fn run_profiled(runnable: RunnableVariant) {
     gpui::profiler::update_running_task(runnable.metadata());
     runnable.run();
     gpui::profiler::save_task_timing();
@@ -518,6 +583,28 @@ extern "C" fn trampoline(context: *mut c_void) {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use gpui::Timer;
+
+    #[test]
+    fn dropping_the_guard_releases_the_runnable_before_the_timer_is_due() {
+        let (timer, runnable) = Timer::runnable();
+        let guard = AppleDispatcher::new().dispatch_after(Duration::from_secs(60 * 60), runnable);
+        drop(guard);
+        // A timer also completes when its runnable is dropped.
+        futures::executor::block_on(timer);
+    }
+
+    #[test]
+    fn a_timer_can_be_cancelled_while_it_fires() {
+        let dispatcher = AppleDispatcher::new();
+        for _ in 0..1000 {
+            let (timer, runnable) = Timer::runnable();
+            let guard = dispatcher.dispatch_after(Duration::from_nanos(1), runnable);
+            std::thread::yield_now();
+            drop(guard);
+            futures::executor::block_on(timer);
+        }
+    }
 
     #[test]
     fn dedicated_thread_sets_user_interactive_qos() {

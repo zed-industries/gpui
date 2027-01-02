@@ -93,7 +93,7 @@ use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
 use futures::channel::oneshot;
-use gpui_scheduler::{Instant, ParkGuard, Runnable, RunnableMeta};
+use gpui_scheduler::{Instant, ParkGuard, Runnable, RunnableMeta, TimerGuard};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
@@ -1801,7 +1801,10 @@ pub trait PlatformDispatcher: Send + Sync {
         }
     }
 
-    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
+    /// Runs `runnable` after `duration`, unless the returned guard is dropped
+    /// before that. Then the runnable is dropped soon, without waiting for
+    /// `duration` to pass.
+    fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) -> TimerGuard;
 
     fn idle_time_remaining(&self) -> Option<Duration> {
         None

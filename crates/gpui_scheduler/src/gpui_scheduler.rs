@@ -50,11 +50,12 @@ pub use yielding::{Cooperative, yield_now};
 use futures::channel::oneshot;
 use std::{
     any::Any,
+    fmt,
     future::Future,
     panic::Location,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -272,28 +273,74 @@ pub struct DedicatedOptions {
 /// but it overflows an [`Instant`] and the nanosecond counts some platforms take.
 pub(crate) const MAX_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
+/// Opaque RAII guard for a timer of the platform, which cancels the timer when
+/// dropped unless it has already fired.
+///
+/// [`Timer::cancel_on_drop`] ties it to a [`Timer`].
+#[must_use = "dropping the guard cancels the timer"]
+pub struct TimerGuard {
+    _guard: Box<dyn Any + Send + Sync>,
+}
+
+impl TimerGuard {
+    /// Wraps `guard`, whose destructor cancels the timer. It can run on any
+    /// thread, including the one on which the timer is firing at the time.
+    pub fn new(guard: impl Any + Send + Sync) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl fmt::Debug for TimerGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TimerGuard").finish_non_exhaustive()
+    }
+}
+
 /// A delay registered when the timer is created, not when it is first polled.
-pub struct Timer(Option<oneshot::Receiver<()>>);
+///
+/// Dropping it cancels the timer.
+pub struct Timer {
+    /// `None` if there was nothing to wait for.
+    completion: Option<oneshot::Receiver<()>>,
+    /// Dropped after `completion`, so that cancelling doesn't wake the task that
+    /// waited for it.
+    guard: Option<TimerGuard>,
+}
 
 impl Timer {
     #[track_caller]
     fn after(scheduler: &dyn Scheduler, duration: Duration) -> Self {
         if duration.is_zero() {
-            return Self(None);
+            return Self {
+                completion: None,
+                guard: None,
+            };
         }
         scheduler.timer(duration.min(MAX_DELAY))
     }
 
     /// Creates a timer that completes when the sender signals or is dropped.
     pub(crate) fn new(rx: oneshot::Receiver<()>) -> Self {
-        Self(Some(rx))
+        Self {
+            completion: Some(rx),
+            guard: None,
+        }
+    }
+
+    /// Drops `guard` once this timer has completed or is dropped itself.
+    pub fn cancel_on_drop(mut self, guard: TimerGuard) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     /// Creates a timer and a [`Runnable`] that completes it when run or dropped.
     ///
     /// Captures the caller's location and current [`Instant`] in the runnable's
     /// [`RunnableMeta`], for [`Scheduler::timer`] implementations that dispatch
-    /// delayed work as [`Runnable`]s.
+    /// delayed work as [`Runnable`]s. Use [`Self::cancel_on_drop`] to take the
+    /// runnable back from the platform when the timer is no longer needed.
     #[track_caller]
     pub fn runnable() -> (Self, Runnable<RunnableMeta>) {
         let (tx, rx) = oneshot::channel();
@@ -314,9 +361,11 @@ impl Future for Timer {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
-        let Some(receiver) = &mut self.0 else {
+        let Some(completion) = &mut self.completion else {
             return Poll::Ready(());
         };
-        Pin::new(receiver).poll(cx).map(|_| ())
+        let _completed = ready!(Pin::new(completion).poll(cx));
+        self.guard = None;
+        Poll::Ready(())
     }
 }
