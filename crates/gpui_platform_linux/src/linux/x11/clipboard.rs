@@ -437,7 +437,6 @@ impl Inner {
                         reader,
                         target_format,
                         &mut using_incr,
-                        &mut incr_data,
                         event,
                     )?;
                     match result {
@@ -549,7 +548,6 @@ impl Inner {
         reader: &XContext,
         target_format: u32,
         using_incr: &mut bool,
-        incr_data: &mut Vec<u8>,
         event: SelectionNotifyEvent,
     ) -> Result<ReadSelNotifyResult> {
         // The property being set to NONE means that the `convert_selection`
@@ -577,7 +575,7 @@ impl Inner {
         // is provided.
         let property_type = AtomEnum::ANY;
         // request the selection
-        let mut reply = reader
+        let reply = reader
             .conn
             .get_property(
                 true,
@@ -597,7 +595,10 @@ impl Inner {
             // indicating that we are ready to receive the data by deleting the
             // property, however deleting only works if the type matches the
             // property type. But the type didn't match in the previous call.
-            reply = reader
+            //
+            // The reply holds a lower bound on the size of the data. Don't allocate that much up
+            // front, because it can be any number that the other app chooses.
+            reader
                 .conn
                 .get_property(
                     true,
@@ -612,13 +613,6 @@ impl Inner {
                 .map_err(into_unknown)?;
             log::trace!("Receiving INCR segments");
             *using_incr = true;
-            if reply.value_len == 4 {
-                let min_data_len = reply
-                    .value32()
-                    .and_then(|mut vals| vals.next())
-                    .unwrap_or(0);
-                incr_data.reserve(min_data_len as usize);
-            }
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
             Ok(ReadSelNotifyResult::GotData(ClipboardData {

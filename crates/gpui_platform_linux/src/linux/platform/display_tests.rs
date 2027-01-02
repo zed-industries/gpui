@@ -85,6 +85,8 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         check_pixels(cx).await;
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_malformed_edge_constraints(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_xdnd(handle, &mut received, cx).await;
@@ -212,6 +214,39 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+// Any client can set a property on the window, in any format.
+#[cfg(feature = "x11")]
+async fn check_malformed_edge_constraints(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{AtomEnum, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atoms = crate::linux::XcbAtoms::new(&connection)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let window = x11_window(handle, cx).parse().unwrap();
+    connection
+        .change_property8(
+            PropMode::REPLACE,
+            window,
+            atoms._GTK_EDGE_CONSTRAINTS,
+            AtomEnum::CARDINAL,
+            &[1],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    // GPUI reads the property before these later events.
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";
