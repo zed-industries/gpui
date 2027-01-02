@@ -1,0 +1,1 @@
+gpui_platform_windows: Transparent windows on Windows no longer show a tinted glass gradient in the system accent color behind their content, and switching a window from blurred to transparent now removes the blur.
