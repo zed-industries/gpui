@@ -451,7 +451,9 @@ impl HttpClient for FakeHttpClient {
         &self,
         req: Request<AsyncBody>,
     ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
-        ((self.handler.lock().as_ref().unwrap())(req)) as _
+        // Release the lock first: the handler may replace itself or send another request.
+        let handler = self.handler.lock().as_ref().unwrap().clone();
+        handler(req)
     }
 
     fn user_agent(&self) -> Option<&HeaderValue> {
@@ -502,5 +504,25 @@ mod tests {
             assert_eq!(value.as_deref(), Some(expected));
         }
         assert!(no_proxy_from_env(|_| Some(String::new())).is_none());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn fake_handler_can_replace_itself_and_send() {
+        let client = FakeHttpClient::with_404_response();
+        let inner = Arc::downgrade(&client);
+        client.as_fake().replace_handler(move |_, request| {
+            let client = inner.upgrade().unwrap();
+            // Fail instead of deadlocking below.
+            assert!(!client.as_fake().handler.is_locked());
+            client
+                .as_fake()
+                .replace_handler(|_, _| async { Ok(Response::new(AsyncBody::empty())) });
+            client.send(request)
+        });
+
+        let request = Request::new(AsyncBody::empty());
+        let response = futures::executor::block_on(client.send(request)).unwrap();
+        assert_eq!(response.status(), 200);
     }
 }
