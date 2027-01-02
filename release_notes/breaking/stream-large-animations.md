@@ -24,9 +24,9 @@ match image.frames() {
 }
 ```
 
-If a custom element plays frames itself with `Window::paint_image`, it can only show the first frame of these images. Use `img` instead, or keep every frame.
+If a custom element plays frames itself with `Window::paint_image`, it can only show the first frame of these images. If it loops over `frame_count`, it still compiles but stands still. To only play the animation, give the element an `img` with an `id` as a child, and lay it out and paint it there. To choose which frame to show, for example to scrub or step through them, keep every frame.
 
-To keep every frame in memory as before, wrap the built-in decoder and pass the wrapper to `Application::with_image_decoder`. A single large GIF can then use several gigabytes.
+To keep every frame in memory as before, wrap the built-in decoder. A single large GIF can then use several gigabytes.
 
 ```rust
 struct KeepEveryFrame;
@@ -54,3 +54,12 @@ impl ImageDecoder for KeepEveryFrame {
     }
 }
 ```
+
+To do this for one image, decode it with the wrapper and pass the result to `Window::paint_image`:
+
+```rust
+let image = Image::from_bytes(ImageFormat::GIF, bytes);
+let image = image.to_image_data_with(cx.svg_renderer(), &KeepEveryFrame)?;
+```
+
+To do this for every image, pass `Arc::new(KeepEveryFrame)` to `Application::with_image_decoder`.
