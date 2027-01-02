@@ -71,7 +71,7 @@ use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 use gpui_util::{
-    ResultExt,
+    ResultExt, canonical_float_bits,
     collections::{FxHashMap, FxHashSet},
     measure, post_inc,
 };
@@ -1095,11 +1095,11 @@ pub(crate) struct GlyphPaintState {
 /// The resolved rendering parameters shared by a span of glyphs with one font and color.
 pub(crate) struct PreparedGlyphRun {
     content_mask: ContentMask<ScaledPixels>,
-    font_id: FontId,
-    font_size: Pixels,
     subpixel_rendering: bool,
     color: Hsla,
-    dilation: u8,
+    cache_run_key: GlyphRunKey,
+    cache_run_index: usize,
+    cache_generation: u64,
 }
 
 /// The radius of a shadow's corner whose edges are `spread` outside the element's, as in
@@ -1122,11 +1122,155 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const MAX_GLYPH_RUNS: usize = 64;
+const GLYPH_RUN_L1_SLOTS: usize = 8;
+const GLYPH_L1_SLOTS: usize = 512;
+const EMPTY_GLYPH_L1_KEY: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
     tile: Option<AtlasTile>,
+}
+
+/// The subset of [`RenderGlyphParams`] shared by every glyph in a single shaped run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct GlyphRunKey {
+    font_id: FontId,
+    font_size: Pixels,
+    scale_factor_bits: u32,
+    is_emoji: bool,
+    subpixel_rendering: bool,
+    dilation: u8,
+}
+
+impl GlyphRunKey {
+    #[inline]
+    fn new(
+        font_id: FontId,
+        font_size: Pixels,
+        scale_factor: f32,
+        is_emoji: bool,
+        subpixel_rendering: bool,
+        dilation: u8,
+    ) -> Self {
+        Self {
+            font_id,
+            font_size,
+            scale_factor_bits: canonical_float_bits(scale_factor),
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        }
+    }
+
+    #[inline]
+    fn from_params(params: &RenderGlyphParams) -> Self {
+        let RenderGlyphParams {
+            font_id,
+            glyph_id: _,
+            font_size,
+            subpixel_variant: _,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        } = *params;
+        Self::new(
+            font_id,
+            font_size,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        )
+    }
+
+    #[inline]
+    fn to_params(
+        self,
+        scale_factor: f32,
+        glyph_id: GlyphId,
+        subpixel_variant: Point<u8>,
+    ) -> RenderGlyphParams {
+        let Self {
+            font_id,
+            font_size,
+            scale_factor_bits: _,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        } = self;
+        RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        }
+    }
+
+    #[inline]
+    fn l1_slot(self) -> usize {
+        let size_hash = (self.font_size.0.to_bits().wrapping_mul(0x9e37_79b1) >> 24) as usize;
+        let mixed = self.font_id.0
+            ^ size_hash
+            ^ (self.dilation as usize)
+            ^ (usize::from(self.subpixel_rendering) << 1)
+            ^ (usize::from(self.is_emoji) << 2);
+        mixed & (GLYPH_RUN_L1_SLOTS - 1)
+    }
+}
+
+#[inline]
+fn pack_glyph_key(glyph_id: GlyphId, subpixel_variant: Point<u8>) -> u64 {
+    ((glyph_id.0 as u64) << 16) | ((subpixel_variant.x as u64) << 8) | (subpixel_variant.y as u64)
+}
+
+#[inline]
+fn glyph_l1_slot(glyph_id: GlyphId, subpixel_variant: Point<u8>) -> usize {
+    (((glyph_id.0 as usize) << 2)
+        ^ (subpixel_variant.x as usize)
+        ^ ((subpixel_variant.y as usize) << 1))
+        & (GLYPH_L1_SLOTS - 1)
+}
+
+#[derive(Clone, Copy)]
+struct GlyphL1Slot {
+    key: u64,
+    glyph: CachedGlyph,
+}
+
+impl Default for GlyphL1Slot {
+    fn default() -> Self {
+        Self {
+            key: EMPTY_GLYPH_L1_KEY,
+            glyph: CachedGlyph {
+                raster_bounds: Bounds::default(),
+                tile: None,
+            },
+        }
+    }
+}
+
+struct GlyphRunCache {
+    l1: Box<[GlyphL1Slot; GLYPH_L1_SLOTS]>,
+    entries: FxHashMap<u64, CachedGlyph>,
+}
+
+impl Default for GlyphRunCache {
+    fn default() -> Self {
+        Self {
+            l1: vec![GlyphL1Slot::default(); GLYPH_L1_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+            entries: FxHashMap::default(),
+        }
+    }
 }
 
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
@@ -1135,18 +1279,66 @@ struct CachedGlyph {
 /// changes or when [`PlatformAtlas::take_glyphs_invalidated`] reports that the
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
-    entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    runs: Vec<GlyphRunCache>,
+    run_indices: FxHashMap<GlyphRunKey, usize>,
+    run_l1: [Option<(GlyphRunKey, usize)>; GLYPH_RUN_L1_SLOTS],
+    entry_count: usize,
+    generation: u64,
 }
 
 impl WindowGlyphCache {
     fn new() -> Self {
         Self {
-            entries: FxHashMap::default(),
+            runs: Vec::new(),
+            run_indices: FxHashMap::default(),
+            run_l1: [None; GLYPH_RUN_L1_SLOTS],
+            entry_count: 0,
+            generation: 0,
         }
     }
 
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let actual: usize = self.runs.iter().map(|run| run.entries.len()).sum();
+        debug_assert_eq!(actual, self.entry_count);
+        actual
+    }
+
     fn clear(&mut self) {
-        self.entries.clear();
+        self.runs.clear();
+        self.run_indices.clear();
+        self.run_l1 = [None; GLYPH_RUN_L1_SLOTS];
+        self.entry_count = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[inline]
+    fn run_index(&mut self, key: GlyphRunKey) -> (usize, u64) {
+        let slot = key.l1_slot();
+        if let Some((cached_key, index)) = self.run_l1[slot]
+            && cached_key == key
+        {
+            return (index, self.generation);
+        }
+        self.run_index_slow(key, slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_index_slow(&mut self, key: GlyphRunKey, slot: usize) -> (usize, u64) {
+        let index = if let Some(&index) = self.run_indices.get(&key) {
+            index
+        } else {
+            if self.runs.len() >= MAX_GLYPH_RUNS {
+                self.clear();
+            }
+            let index = self.runs.len();
+            self.runs.push(GlyphRunCache::default());
+            self.run_indices.insert(key, index);
+            index
+        };
+        self.run_l1[slot] = Some((key, index));
+        (index, self.generation)
     }
 
     /// Resolve visible ink at the snapped baseline. Before the tile exists, allow
@@ -1160,34 +1352,122 @@ impl WindowGlyphCache {
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
-        let entry = match self.entries.get_mut(&params) {
-            Some(entry) => entry,
-            None => {
-                if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
-                    self.entries.clear();
+        let run_key = GlyphRunKey::from_params(&params);
+        let (run_index, generation) = self.run_index(run_key);
+        self.resolve_glyph_in_run(
+            run_index,
+            generation,
+            run_key,
+            params.scale_factor,
+            params.glyph_id,
+            params.subpixel_variant,
+            origin,
+            mask,
+            text_system,
+            sprite_atlas,
+        )
+    }
+
+    #[inline]
+    fn resolve_glyph_in_run(
+        &mut self,
+        run_index: usize,
+        run_generation: u64,
+        run_key: GlyphRunKey,
+        scale_factor: f32,
+        glyph_id: GlyphId,
+        subpixel_variant: Point<u8>,
+        origin: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let key = pack_glyph_key(glyph_id, subpixel_variant);
+        if self.generation == run_generation {
+            let slot = self.runs[run_index].l1[glyph_l1_slot(glyph_id, subpixel_variant)];
+            if slot.key == key {
+                if let Some(tile) = slot.glyph.tile {
+                    let origin = origin + slot.glyph.raster_bounds.origin.map(Into::into);
+                    let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
+                    return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
                 }
-                self.entries.entry(params.clone()).or_insert(CachedGlyph {
-                    raster_bounds: text_system.raster_bounds(&params)?,
-                    tile: None,
-                })
+                if slot.glyph.raster_bounds.is_zero() {
+                    return Ok(None);
+                }
             }
-        };
+        }
+
+        self.resolve_glyph_slow(
+            run_key,
+            scale_factor,
+            glyph_id,
+            subpixel_variant,
+            key,
+            origin,
+            mask,
+            text_system,
+            sprite_atlas,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_glyph_slow(
+        &mut self,
+        run_key: GlyphRunKey,
+        scale_factor: f32,
+        glyph_id: GlyphId,
+        subpixel_variant: Point<u8>,
+        key: u64,
+        origin: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let (mut run_index, _) = self.run_index(run_key);
+        let l1_slot = glyph_l1_slot(glyph_id, subpixel_variant);
+
+        if !self.runs[run_index].entries.contains_key(&key) {
+            let params = run_key.to_params(scale_factor, glyph_id, subpixel_variant);
+            let raster_bounds = text_system.raster_bounds(&params)?;
+            if self.entry_count >= MAX_GLYPH_CACHE_ENTRIES {
+                self.clear();
+                run_index = self.run_index(run_key).0;
+            }
+            self.runs[run_index].entries.insert(
+                key,
+                CachedGlyph {
+                    raster_bounds,
+                    tile: None,
+                },
+            );
+            self.entry_count += 1;
+        }
+
+        let run = &mut self.runs[run_index];
+        let entry = run
+            .entries
+            .get_mut(&key)
+            .expect("glyph entry just populated");
         let raster_bounds = entry.raster_bounds;
         let origin = origin + raster_bounds.origin.map(Into::into);
         if let Some(tile) = entry.tile {
+            run.l1[l1_slot] = GlyphL1Slot { key, glyph: *entry };
             let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
             return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
         }
 
         if raster_bounds.is_zero() {
+            run.l1[l1_slot] = GlyphL1Slot { key, glyph: *entry };
             return Ok(None);
         }
         let mut size = raster_bounds.size.map(ScaledPixels::from);
-        size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
-        size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
+        size.width += ScaledPixels(f32::from(subpixel_variant.x != 0));
+        size.height += ScaledPixels(f32::from(subpixel_variant.y != 0));
         if !Bounds::new(origin, size).intersects(&mask) {
             return Ok(None);
         }
+        let params = run_key.to_params(scale_factor, glyph_id, subpixel_variant);
         let tile = sprite_atlas
             .get_or_insert_with(params.clone().into(), &mut || {
                 let (size, bytes) =
@@ -1196,6 +1476,7 @@ impl WindowGlyphCache {
             })?
             .context("missing atlas tile for glyph")?;
         entry.tile = Some(tile);
+        run.l1[l1_slot] = GlyphL1Slot { key, glyph: *entry };
         Ok(Some((
             Bounds::new(origin, tile.bounds.size.map(Into::into)),
             tile,
@@ -5508,7 +5789,7 @@ impl Window {
     }
 
     pub(crate) fn prepare_glyph_run(
-        &self,
+        &mut self,
         state: &mut GlyphPaintState,
         font_id: FontId,
         font_size: Pixels,
@@ -5529,13 +5810,22 @@ impl Window {
             state.dilation = self.text_system().glyph_dilation_for_color(color);
             state.color = color.opacity(self.element_opacity);
         }
-        PreparedGlyphRun {
-            content_mask: state.content_mask,
+        let cache_run_key = GlyphRunKey::new(
             font_id,
             font_size,
+            self.scale_factor,
+            false,
+            state.subpixel_rendering,
+            state.dilation,
+        );
+        let (cache_run_index, cache_generation) = self.glyph_cache.run_index(cache_run_key);
+        PreparedGlyphRun {
+            content_mask: state.content_mask,
             subpixel_rendering: state.subpixel_rendering,
             color: state.color,
-            dilation: state.dilation,
+            cache_run_key,
+            cache_run_index,
+            cache_generation,
         }
     }
 
@@ -5560,19 +5850,14 @@ impl Window {
             ((quantized_origin.x - integer_origin.x.0) * SUBPIXEL_VARIANTS_X as f32) as u8,
             ((quantized_origin.y - integer_origin.y.0) * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
-        let params = RenderGlyphParams {
-            font_id: state.font_id,
-            glyph_id,
-            font_size: state.font_size,
-            subpixel_variant,
-            scale_factor,
-            is_emoji: false,
-            subpixel_rendering: state.subpixel_rendering,
-            dilation: state.dilation,
-        };
 
-        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
-            params,
+        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph_in_run(
+            state.cache_run_index,
+            state.cache_generation,
+            state.cache_run_key,
+            scale_factor,
+            glyph_id,
+            subpixel_variant,
             integer_origin,
             state.content_mask.bounds,
             &self.text_system,
@@ -10125,7 +10410,176 @@ mod tests {
             };
             resolve(&mut cache, params, origin);
         }
-        assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+        assert!(cache.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn glyph_cache_isolates_runs_l1_collisions_and_generations() {
+        use crate::{
+            FontId, GlyphId, HeadlessAtlas, RenderGlyphParams, TextSystem, WindowTextSystem,
+            text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::sync::{Arc, atomic::Ordering};
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let atlas = HeadlessAtlas::default();
+        let mut cache = super::WindowGlyphCache::new();
+        let origin = Point::default();
+        let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
+
+        let base = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(42),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        // Same L1 slot as GlyphId(42): ((42 + 128) << 2) & 511 == (42 << 2) & 511.
+        let colliding = RenderGlyphParams {
+            glyph_id: GlyphId(42 + (super::GLYPH_L1_SLOTS as u32 / 4)),
+            ..base
+        };
+        let high_id = RenderGlyphParams {
+            glyph_id: GlyphId(30_000),
+            ..base
+        };
+        let subpixel_x1 = RenderGlyphParams {
+            subpixel_variant: Point::new(1, 0),
+            ..base
+        };
+        let subpixel_y1 = RenderGlyphParams {
+            subpixel_variant: Point::new(0, 1),
+            ..base
+        };
+        let dilated = RenderGlyphParams {
+            dilation: 2,
+            ..base
+        };
+        let emoji = RenderGlyphParams {
+            is_emoji: true,
+            ..base
+        };
+        let scaled = RenderGlyphParams {
+            scale_factor: 1.0,
+            ..base
+        };
+        let subpixel_mode = RenderGlyphParams {
+            subpixel_rendering: true,
+            ..base
+        };
+
+        let (_, base_tile) = cache
+            .resolve_glyph(base.clone(), origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, colliding_tile) = cache
+            .resolve_glyph(colliding.clone(), origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, high_tile) = cache
+            .resolve_glyph(high_id, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, subpixel_x_tile) = cache
+            .resolve_glyph(subpixel_x1, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, subpixel_y_tile) = cache
+            .resolve_glyph(subpixel_y1, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, dilated_tile) = cache
+            .resolve_glyph(dilated, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, emoji_tile) = cache
+            .resolve_glyph(emoji, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, scaled_tile) = cache
+            .resolve_glyph(scaled, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+        let (_, subpixel_mode_tile) = cache
+            .resolve_glyph(subpixel_mode, origin, mask, &text_system, &atlas)
+            .unwrap()
+            .unwrap();
+
+        for other in [
+            colliding_tile,
+            high_tile,
+            subpixel_x_tile,
+            subpixel_y_tile,
+            dilated_tile,
+            emoji_tile,
+            scaled_tile,
+            subpixel_mode_tile,
+        ] {
+            assert_ne!(base_tile.tile_id, other.tile_id);
+        }
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 9);
+
+        // Alternating between colliding L1 entries still hits the backing map without re-rasterizing.
+        for _ in 0..4 {
+            assert_eq!(
+                cache
+                    .resolve_glyph(base.clone(), origin, mask, &text_system, &atlas)
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .tile_id,
+                base_tile.tile_id
+            );
+            assert_eq!(
+                cache
+                    .resolve_glyph(colliding.clone(), origin, mask, &text_system, &atlas)
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .tile_id,
+                colliding_tile.tile_id
+            );
+        }
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 9);
+
+        // Stale run_generation after clear() falls back safely without panicking.
+        let run_key = super::GlyphRunKey::from_params(&base);
+        let (stale_index, stale_gen) = cache.run_index(run_key);
+        cache.clear();
+        let (_, refreshed_tile) = cache
+            .resolve_glyph_in_run(
+                stale_index,
+                stale_gen,
+                run_key,
+                base.scale_factor,
+                base.glyph_id,
+                base.subpixel_variant,
+                origin,
+                mask,
+                &text_system,
+                &atlas,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed_tile.tile_id, base_tile.tile_id);
+
+        // Creating many distinct font sizes caps cached runs at MAX_GLYPH_RUNS.
+        for size_index in 0..(super::MAX_GLYPH_RUNS + 16) {
+            let key = super::GlyphRunKey::new(
+                FontId(1),
+                px(10.0 + size_index as f32 * 0.5),
+                2.0,
+                false,
+                false,
+                0,
+            );
+            let _ = cache.run_index(key);
+        }
+        assert!(cache.runs.len() <= super::MAX_GLYPH_RUNS);
     }
 
     struct EmptyView;
