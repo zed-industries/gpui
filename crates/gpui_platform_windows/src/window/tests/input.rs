@@ -4,7 +4,7 @@ use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
     PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    point, px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -12,10 +12,16 @@ use std::{
     rc::Rc,
 };
 use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
+    Foundation::{LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::ClientToScreen,
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, VK_F8},
+        Input::{
+            Ime::{
+                CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, ImmGetCandidateWindow,
+                ImmGetCompositionWindow, ImmGetContext, ImmReleaseContext,
+            },
+            KeyboardAndMouse::{GetCapture, VK_F8},
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -224,7 +230,10 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 .input_handler
                 .set(Some(PlatformInputHandler::new(
                     cx.clone(),
-                    Box::new(Commit(send)),
+                    Box::new(TestInput {
+                        commits: Some(send),
+                        ..Default::default()
+                    }),
                 )));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
@@ -249,9 +258,83 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct Commit(mpsc::UnboundedSender<String>);
+#[test]
+fn ime_windows_stay_clear_of_the_line_being_composed() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let placements = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let window_scale = inner.state.scale_factor.get();
+            // The last caret has no width, like the one of an empty text field.
+            let placements = [(1.0, 2.), (1.5, 2.), (1.0, 0.)].map(|(scale_factor, width)| {
+                inner.state.scale_factor.set(scale_factor);
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(
+                        cx.clone(),
+                        Box::new(TestInput {
+                            caret: Some(Bounds::new(
+                                point(px(40.), px(60.)),
+                                size(px(width), px(22.)),
+                            )),
+                            ..Default::default()
+                        }),
+                    )));
+                let mut composition = COMPOSITIONFORM::default();
+                let mut candidates = CANDIDATEFORM::default();
+                // SAFETY: The HWND belongs to this UI thread, the message carries no
+                // pointers, and both structs outlive the calls that fill them.
+                unsafe {
+                    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, None, None);
+                    let himc = ImmGetContext(hwnd);
+                    ImmGetCompositionWindow(himc, &mut composition)
+                        .ok()
+                        .unwrap();
+                    ImmGetCandidateWindow(himc, 0, &mut candidates)
+                        .ok()
+                        .unwrap();
+                    ImmReleaseContext(hwnd, himc).ok().unwrap();
+                }
+                (composition, candidates)
+            });
+            inner.state.scale_factor.set(window_scale);
+            placements
+        },
+    )?;
+    let lines = [(40, 60, 42, 82), (60, 90, 63, 123), (40, 60, 41, 82)];
+    for ((composition, candidates), (left, top, right, bottom)) in placements.into_iter().zip(lines)
+    {
+        assert_eq!(composition.dwStyle, CFS_POINT);
+        assert_eq!(composition.ptCurrentPos, POINT { x: left, y: top });
+        assert_eq!(
+            candidates,
+            CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_EXCLUDE,
+                ptCurrentPos: POINT { x: left, y: bottom },
+                rcArea: RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            }
+        );
+    }
+    Ok(())
+}
 
-impl InputHandler for Commit {
+#[derive(Default)]
+struct TestInput {
+    commits: Option<mpsc::UnboundedSender<String>>,
+    caret: Option<Bounds<Pixels>>,
+}
+
+impl InputHandler for TestInput {
     fn replace_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
@@ -259,7 +342,9 @@ impl InputHandler for Commit {
         _: &mut Window,
         _: &mut App,
     ) {
-        let _ = self.0.unbounded_send(text.into());
+        if let Some(commits) = &self.commits {
+            let _ = commits.unbounded_send(text.into());
+        }
     }
     fn selected_text_range(
         &mut self,
@@ -267,7 +352,10 @@ impl InputHandler for Commit {
         _: &mut Window,
         _: &mut App,
     ) -> Option<UTF16Selection> {
-        None
+        self.caret.map(|_| UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
     }
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
         None
@@ -297,7 +385,7 @@ impl InputHandler for Commit {
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        self.caret
     }
     fn character_index_for_point(
         &mut self,

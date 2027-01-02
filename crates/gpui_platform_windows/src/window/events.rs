@@ -757,16 +757,11 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_position(&self) -> Option<Bounds<DevicePixels>> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
             let caret_range = input_handler.selected_text_range(false)?;
             let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            Some(caret_position.to_device_pixels(scale_factor))
         })
     }
 
@@ -777,16 +772,28 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(super) fn update_ime_position(&self, handle: HWND, caret_position: Bounds<DevicePixels>) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
+        let caret = RECT {
+            left: caret_position.left().0,
+            top: caret_position.top().0,
+            // A caret can have no width, and an empty rectangle excludes nothing.
+            right: caret_position.right().0.max(caret_position.left().0 + 1),
+            bottom: caret_position.bottom().0,
+        };
+        // SAFETY: `ctx` holds the window's input context until it is dropped, and both
+        // calls only read the structs they are given.
         unsafe {
             ImmSetCompositionWindow(
                 *ctx,
                 &COMPOSITIONFORM {
                     dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
+                    ptCurrentPos: POINT {
+                        x: caret.left,
+                        y: caret.top,
+                    },
                     ..Default::default()
                 },
             )
@@ -796,8 +803,12 @@ impl WindowsWindowInner {
             ImmSetCandidateWindow(
                 *ctx,
                 &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: POINT {
+                        x: caret.left,
+                        y: caret.bottom,
+                    },
+                    rcArea: caret,
                     ..Default::default()
                 },
             )
