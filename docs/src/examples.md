@@ -72,6 +72,7 @@ cargo run --example uniform_list
 
 - `window`: open normal, dialog, popup, and floating windows.
 - `window_positioning`: change where a window opens.
+- `window_background`: switch between opaque, transparent, and blurred windows.
 - `window_movable`: compare windows with and without a draggable title bar.
 - `window_shadow`: customize a window's shadow.
 - `on_window_close_quit`: quit the app when a window closes.
