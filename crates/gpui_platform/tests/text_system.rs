@@ -689,6 +689,52 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
     Ok(())
 }
 
+/// Wrapped right-to-left paragraphs place the start of the paragraph on the top row and
+/// continuation rows below it, across every platform text backend.
+#[test]
+fn wrapped_rtl_paragraph_orders_rows_top_to_bottom() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(NOTO_ARABIC)])?;
+    let window_text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
+
+    let text = "افتح الملف main.rs ثم احفظه الآن";
+    let run_font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+        ..font("IBM Plex Sans")
+    };
+    let runs = [TextRun {
+        len: text.len(),
+        font: run_font,
+        ..Default::default()
+    }];
+    let unwrapped = window_text_system.shape_line(text.into(), px(16.), &runs, None);
+    let wrap_width = unwrapped.width * 0.45;
+    let lines =
+        window_text_system.shape_text(text.into(), px(16.), &runs, Some(wrap_width), None)?;
+    assert_eq!(lines.len(), 1);
+    let layout = &lines[0];
+    assert!(
+        layout.row_count() >= 2,
+        "expected at least 2 wrapped rows for {text:?} at width {wrap_width:?}, got {}",
+        layout.row_count()
+    );
+
+    let row_min_indices: Vec<usize> = layout
+        .rows()
+        .map(|row| {
+            row.runs()
+                .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+                .min()
+                .expect("wrapped row should contain glyphs")
+        })
+        .collect();
+    assert!(
+        row_min_indices.windows(2).all(|pair| pair[0] < pair[1]),
+        "wrapped RTL rows should progress from start to end of paragraph, got min byte indices {row_min_indices:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_separators_at_line_edges() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;

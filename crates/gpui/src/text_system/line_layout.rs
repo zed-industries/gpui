@@ -441,11 +441,17 @@ impl LineLayout {
         max_lines: Option<usize>,
         scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
-        let plan = self.wrap_plan(text, scratch);
-        self.wrap(&plan, wrap_width, max_lines)
+        let right_to_left = is_rtl_paragraph(text);
+        let plan = self.wrap_plan(text, right_to_left, scratch);
+        self.wrap(&plan, wrap_width, max_lines, right_to_left)
     }
 
-    fn wrap_plan(&self, text: &str, scratch: &mut WrapScratch) -> Box<[Break]> {
+    fn wrap_plan(
+        &self,
+        text: &str,
+        right_to_left: bool,
+        scratch: &mut WrapScratch,
+    ) -> Box<[Break]> {
         let WrapScratch {
             cluster_starts,
             break_indices,
@@ -470,17 +476,25 @@ impl LineLayout {
         break_indices.extend(
             LineWrapper::break_indices(text).filter(|&i| cluster_starts.get(i) == Some(&i)),
         );
-        let mut current_segment: Option<Range<usize>> = None;
         let mut previous = None;
         let mut plan = Vec::with_capacity(self.runs.iter().map(|run| run.glyphs.len()).sum());
         for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
             let index = cluster_starts[glyph.index];
-            if previous.replace(index) == Some(index) {
-                plan.push(Break::Continuation);
-                continue;
+            let choice = if previous.replace(index) == Some(index) {
+                Break::Continuation
+            } else {
+                Break::Emergency
+            };
+            plan.push(choice);
+        }
+
+        let mut current_segment: Option<Range<usize>> = None;
+        let mut mark_preferred = |glyph: &ShapedGlyph, slot: &mut Break| {
+            if *slot == Break::Continuation {
+                return;
             }
+            let index = cluster_starts[glyph.index];
             let byte = text.as_bytes()[index];
-            let mut choice = Break::Emergency;
             if byte != b' '
                 && current_segment
                     .as_ref()
@@ -491,7 +505,7 @@ impl LineLayout {
                 // UAX #9 support.
                 let segment = break_indices.partition_point(|break_index| *break_index <= index);
                 if current_segment.is_some() {
-                    choice = Break::Preferred;
+                    *slot = Break::Preferred;
                 }
                 let start = segment
                     .checked_sub(1)
@@ -501,7 +515,26 @@ impl LineLayout {
                 let end = break_indices.get(segment).copied().unwrap_or(text.len());
                 current_segment = Some(start..end);
             }
-            plan.push(choice);
+        };
+        if right_to_left {
+            for (glyph, slot) in self
+                .runs
+                .iter()
+                .rev()
+                .flat_map(|run| run.glyphs.iter().rev())
+                .zip(plan.iter_mut().rev())
+            {
+                mark_preferred(glyph, slot);
+            }
+        } else {
+            for (glyph, slot) in self
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .zip(plan.iter_mut())
+            {
+                mark_preferred(glyph, slot);
+            }
         }
         plan.into_boxed_slice()
     }
@@ -511,8 +544,63 @@ impl LineLayout {
         plan: &[Break],
         wrap_width: Pixels,
         max_lines: Option<usize>,
+        right_to_left: bool,
     ) -> SmallVec<[WrapBoundary; 1]> {
         use super::line_wrapper::WrapState;
+
+        if right_to_left {
+            let mut boundaries = SmallVec::new();
+            let mut wrapping = WrapState::new(cmp::Reverse(WrapBoundary {
+                run_ix: usize::MAX,
+                glyph_ix: usize::MAX,
+            }));
+            let glyphs = self
+                .runs
+                .iter()
+                .enumerate()
+                .rev()
+                .flat_map(|(run_ix, run)| {
+                    run.glyphs
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .map(move |(glyph_ix, glyph)| {
+                            (WrapBoundary { run_ix, glyph_ix }, glyph.position.x)
+                        })
+                })
+                .zip(plan.iter().rev())
+                .filter_map(|((at, x), &choice)| {
+                    (choice != Break::Continuation).then_some((at, choice, x))
+                });
+            let mut prev_boundary = None;
+            let mut right_x = self.width;
+            for (boundary, choice, left_x) in glyphs {
+                if let Some(split) = prev_boundary {
+                    let rtl_start = self.width - right_x;
+                    let rtl_end = self.width - left_x;
+                    if choice == Break::Preferred {
+                        wrapping.prefer((cmp::Reverse(split), rtl_start));
+                    }
+                    while let Some((cmp::Reverse(split), _)) =
+                        wrapping.next_break((cmp::Reverse(split), rtl_start), rtl_end, wrap_width)
+                    {
+                        // When used line_clamp, we should limit the number of lines.
+                        if let Some(max_lines) = max_lines
+                            && boundaries.len() >= max_lines.saturating_sub(1)
+                        {
+                            boundaries.reverse();
+                            return boundaries;
+                        }
+
+                        boundaries.push(split);
+                    }
+                }
+                prev_boundary = Some(boundary);
+                right_x = left_x;
+            }
+            boundaries.reverse();
+            return boundaries;
+        }
 
         let mut boundaries = SmallVec::new();
         let mut wrapping = WrapState::new(WrapBoundary {
@@ -554,6 +642,10 @@ impl LineLayout {
     }
 }
 
+fn is_rtl_paragraph(text: &str) -> bool {
+    unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl
+}
+
 /// A line of text that has been wrapped to fit a given width
 #[derive(Default, Debug)]
 pub struct WrappedLineLayout {
@@ -565,6 +657,9 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    /// Whether the paragraph's base direction is right-to-left.
+    pub right_to_left: bool,
 }
 
 /// A boundary at which a line was wrapped
@@ -598,11 +693,20 @@ impl<'a> VisualRow<'a> {
     fn rows(
         layout: &'a LineLayout,
         boundaries: &'a [WrapBoundary],
+        right_to_left: bool,
     ) -> impl ExactSizeIterator<Item = Self> {
-        (0..boundaries.len() + 1).map(move |i| Self {
-            layout,
-            start: i.checked_sub(1).map(|previous| boundaries[previous]),
-            end: boundaries.get(i).copied(),
+        let count = boundaries.len() + 1;
+        (0..count).map(move |row_ix| {
+            let i = if right_to_left {
+                count - 1 - row_ix
+            } else {
+                row_ix
+            };
+            Self {
+                layout,
+                start: i.checked_sub(1).map(|previous| boundaries[previous]),
+                end: boundaries.get(i).copied(),
+            }
         })
     }
 
@@ -720,7 +824,11 @@ impl<'a> PlacedRow<'a> {
 impl WrappedLineLayout {
     /// Iterates visual rows, including one row for an empty line.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = VisualRow<'_>> {
-        VisualRow::rows(&self.unwrapped_layout, &self.wrap_boundaries)
+        VisualRow::rows(
+            &self.unwrapped_layout,
+            &self.wrap_boundaries,
+            self.right_to_left,
+        )
     }
 
     /// Returns the number of visual rows.
@@ -821,6 +929,7 @@ impl WrappedLineLayout {
         PlacedLine::new(
             &self.unwrapped_layout,
             &self.wrap_boundaries,
+            self.right_to_left,
             line_height,
             align,
             available_width,
@@ -865,6 +974,7 @@ impl WrappedLineLayout {
 pub struct PlacedLine<'a> {
     pub(super) layout: &'a LineLayout,
     boundaries: &'a [WrapBoundary],
+    right_to_left: bool,
     pub(super) origin: Point<Pixels>,
     pub(super) line_height: Pixels,
     align: TextAlign,
@@ -875,6 +985,7 @@ impl<'a> PlacedLine<'a> {
     pub(super) fn new(
         layout: &'a LineLayout,
         boundaries: &'a [WrapBoundary],
+        right_to_left: bool,
         line_height: Pixels,
         align: TextAlign,
         available_width: Pixels,
@@ -882,6 +993,7 @@ impl<'a> PlacedLine<'a> {
         Self {
             layout,
             boundaries,
+            right_to_left,
             origin: Point::default(),
             line_height,
             align,
@@ -899,7 +1011,7 @@ impl<'a> PlacedLine<'a> {
     }
 
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
-        VisualRow::rows(self.layout, self.boundaries)
+        VisualRow::rows(self.layout, self.boundaries, self.right_to_left)
             .enumerate()
             .map(move |(ix, row)| {
                 let x = match self.align {
@@ -980,12 +1092,18 @@ impl<'a> PlacedLine<'a> {
 
     fn row_position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
         let at = self.layout.glyph_for_index(index);
-        let ix = at.map_or(self.boundaries.len(), |at| {
+        let rtl = self.right_to_left;
+        let slice_ix = at.map_or(if rtl { 0 } else { self.boundaries.len() }, |at| {
             self.boundaries.partition_point(|&boundary| match affinity {
                 WrapAffinity::Upstream => boundary < at,
                 WrapAffinity::Downstream => boundary <= at,
             })
         });
+        let ix = if rtl {
+            self.boundaries.len() - slice_ix
+        } else {
+            slice_ix
+        };
         let placed = self.rows().nth(ix)?;
         let x = match at {
             Some(at) if Some(at) != placed.row.end => placed.glyph_x(self.layout.glyph(at)),
@@ -1065,6 +1183,7 @@ impl CachedLine {
     fn wrap_boundaries(
         &self,
         text: &str,
+        right_to_left: bool,
         width: Pixels,
         max_lines: Option<usize>,
         scratch: &RefCell<WrapScratch>,
@@ -1082,8 +1201,8 @@ impl CachedLine {
         }
         let plan = self
             .plan
-            .get_or_init(|| line.wrap_plan(text, &mut scratch.borrow_mut()));
-        line.wrap(plan, width, max_lines)
+            .get_or_init(|| line.wrap_plan(text, right_to_left, &mut scratch.borrow_mut()));
+        line.wrap(plan, width, max_lines, right_to_left)
     }
 }
 
@@ -1257,13 +1376,21 @@ impl LineLayoutCache {
                 runs,
                 None,
                 |line| {
+                    let right_to_left = is_rtl_paragraph(&text);
                     let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
-                        line.wrap_boundaries(&text, width, max_lines, &self.wrap_scratch)
+                        line.wrap_boundaries(
+                            &text,
+                            right_to_left,
+                            width,
+                            max_lines,
+                            &self.wrap_scratch,
+                        )
                     });
                     Arc::new(WrappedLineLayout {
                         unwrapped_layout: line.layout.clone(),
                         wrap_boundaries,
                         wrap_width,
+                        right_to_left,
                     })
                 },
             );
@@ -1829,6 +1956,7 @@ mod tests {
                 },
             ]),
             wrap_width: Some(px(10.)),
+            right_to_left: false,
         };
         let line_height = px(20.);
         let at_width_in_second_row = point(width - px(20.), line_height + px(1.));
@@ -1878,6 +2006,7 @@ mod tests {
             unwrapped_layout: Arc::new(layout),
             wrap_boundaries,
             wrap_width: Some(px(width)),
+            right_to_left: is_rtl_paragraph(text),
         }
     }
 
@@ -2150,6 +2279,7 @@ mod tests {
                 wrap_boundaries: line.compute_wrap_boundaries(&text, width, None, &mut WrapScratch::default()),
                 unwrapped_layout: Arc::new(line),
                 wrap_width: Some(width),
+                right_to_left: false,
             };
             let mut source_rows = vec![0; cells.len()];
             for (i, &(logical, index)) in order.iter().enumerate() {
@@ -2264,6 +2394,7 @@ mod tests {
                     wrap_boundaries: line.compute_wrap_boundaries(&text, Pixels::ZERO, None, &mut scratch),
                     unwrapped_layout: Arc::new(line),
                     wrap_width: Some(Pixels::ZERO),
+                    right_to_left: false,
                 };
                 prop_assert_eq!(layout.source_breaks().collect_vec(), &breaks[..]);
                 prop_assert_eq!(layout.row_count(), groups.len());
@@ -2317,7 +2448,7 @@ mod tests {
     #[test]
     fn test_wrap_right_to_left_text() {
         for (text, indices, expected_boundaries) in [
-            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![4]),
+            ("אבג דהו", vec![11, 9, 7, 6, 4, 2, 0], vec![3]),
             ("a אבג b", vec![0, 1, 6, 4, 2, 8, 9], vec![2, 6]),
         ] {
             let mut layout = make_layout(
@@ -2511,5 +2642,109 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_wrap_right_to_left_row_order_and_greedy_fill() {
+        // Three 3-letter Hebrew words separated by spaces:
+        // logical order: "אבג" (0..6), " " (6..7), "דהו" (7..13), " " (13..14), "זחט" (14..20).
+        // visual left-to-right order: [ט, ח, ז, ' ', ו, ה, ד, ' ', ג, ב, א], 10px each (width 110px).
+        let text = "אבג דהו זחט";
+        let indices = [18, 16, 14, 13, 11, 9, 7, 6, 4, 2, 0];
+        let mut line = make_layout(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(position, index)| glyph_at(position as f32 * 10., *index))
+                .collect(),
+        );
+        line.width = px(110.);
+        line.len = text.len();
+
+        // Wrap width 80px fits the first two words + trailing spaces ("אבג דהו ", 80px) on row 0
+        // and leaves the final word ("זחט", 30px) on row 1.
+        let wrap_boundaries =
+            line.compute_wrap_boundaries(text, px(80.), None, &mut WrapScratch::default());
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(line),
+            wrap_boundaries,
+            wrap_width: Some(px(80.)),
+            right_to_left: true,
+        };
+
+        let row_indices: Vec<Vec<usize>> = wrapped
+            .rows()
+            .map(|row| {
+                row.runs()
+                    .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(row_indices.len(), 2);
+        // Row 0 (top) holds the start of the paragraph ("אבג דהו ") in visual order.
+        assert_eq!(row_indices[0], vec![13, 11, 9, 7, 6, 4, 2, 0]);
+        // Row 1 (bottom) holds the end of the paragraph ("זחט") in visual order.
+        assert_eq!(row_indices[1], vec![18, 16, 14]);
+        let row_widths: Vec<Pixels> = wrapped.rows().map(VisualRow::width).collect();
+        assert_eq!(row_widths, vec![px(80.), px(30.)]);
+
+        // PlacedLine assigns y=0 to the start of the paragraph and y=line_height to the end.
+        let placed = wrapped.placed(px(20.), TextAlign::Left, px(80.));
+        assert_eq!(
+            placed
+                .position_for_index(0, WrapAffinity::Upstream)
+                .map(|p| p.y),
+            Some(px(0.)),
+        );
+        assert_eq!(
+            placed
+                .position_for_index(18, WrapAffinity::Upstream)
+                .map(|p| p.y),
+            Some(px(20.)),
+        );
+        assert_eq!(
+            placed
+                .position_for_index(text.len(), WrapAffinity::Upstream)
+                .map(|p| p.y),
+            Some(px(20.)),
+        );
+        // Hit-testing row 0 hits glyphs from the start of the paragraph; row 1 hits the end.
+        assert_eq!(placed.index_for_position(point(px(75.), px(10.))), Ok(0));
+        assert_eq!(placed.index_for_position(point(px(5.), px(30.))), Ok(18));
+    }
+
+    #[test]
+    fn test_wrap_right_to_left_max_lines_keeps_start_of_paragraph() {
+        // Four 2-letter Hebrew words, 10px per glyph (total 110px).
+        let text = "אב גד הו זח";
+        let indices = [16, 14, 13, 11, 9, 8, 6, 4, 3, 2, 0];
+        let mut line = make_layout(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(position, index)| glyph_at(position as f32 * 10., *index))
+                .collect(),
+        );
+        line.width = px(110.);
+        line.len = text.len();
+
+        let wrap_boundaries =
+            line.compute_wrap_boundaries(text, px(30.), Some(2), &mut WrapScratch::default());
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(line),
+            wrap_boundaries,
+            wrap_width: Some(px(30.)),
+            right_to_left: true,
+        };
+        assert_eq!(wrapped.row_count(), 2);
+        let top_row: Vec<usize> = wrapped
+            .rows()
+            .next()
+            .unwrap()
+            .runs()
+            .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        // Top row keeps the opening word "אב " (bytes 0, 2, 3), not the tail "זח".
+        assert_eq!(top_row, vec![3, 2, 0]);
     }
 }
