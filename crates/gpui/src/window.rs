@@ -14082,6 +14082,65 @@ mod inspector_tests {
     };
 
     #[gpui::test]
+    fn picking_again_reuses_cached_views_in_the_inspector(cx: &mut TestAppContext) {
+        struct Pickable;
+
+        impl Render for Pickable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("pickable").size_full()
+            }
+        }
+
+        struct CachedPane {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size(px(10.)).bg(crate::red())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let pane = cx.new(|_| CachedPane {
+            renders: renders.clone(),
+        });
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                AnyView::from(pane.clone())
+                    .cached(StyleRefinement::default().size(px(10.)))
+                    .into_any_element()
+            }));
+        });
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
+            window.toggle_inspector(cx);
+            Pickable
+        });
+        cx.run_until_parked();
+
+        // Pick an element, so that the pane is recorded while nothing is being picked.
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+        cx.update(|window, cx| {
+            assert!(!window.is_inspector_picking(cx));
+            window.draw(cx);
+            window.draw(cx);
+            let rendered = renders.get();
+
+            let inspector = window.inspector.clone().unwrap();
+            inspector.update(cx, |inspector, _| inspector.start_picking());
+            window.draw(cx);
+            assert_eq!(renders.get(), rendered);
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.background == crate::red().into())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn inspector_only_tracks_its_open_window(cx: &mut TestAppContext) {
         let windows = [
             cx.add_window(|_, cx| InspectorTestRoot {
