@@ -165,6 +165,47 @@ pub(super) async fn check(cx: &mut AsyncApp) {
     );
 
     if cx.update(|cx| cx.compositor_name() == "X11") {
+        press_keys(handle, &["ctrl+dead_acute", "e"], cx).await;
+    } else {
+        let mut keyboard = async_process::Command::new("wtype")
+            .arg("-")
+            .args(["-M", "ctrl", "-k", "dead_acute", "-m", "ctrl", "-k", "e"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let (send, focused) = futures::channel::oneshot::channel();
+        let subscription = handle
+            .update(cx, |_, window, cx| {
+                if window.is_window_active() {
+                    return None;
+                }
+                let mut send = Some(send);
+                Some(cx.observe_window_activation(window, move |_, window, _| {
+                    if window.is_window_active()
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(());
+                    }
+                }))
+            })
+            .unwrap();
+
+        if let Some(_subscription) = subscription {
+            focused.await.unwrap();
+        }
+        drop(keyboard.stdin.take());
+        assert!(keyboard.status().await.unwrap().success());
+    }
+
+    assert_eq!(
+        edits.next().await,
+        Some(Edit::Commit(None, "e".into())),
+        "a shortcut must not start with character composition"
+    );
+
+    if cx.update(|cx| cx.compositor_name() == "X11") {
         let id = super::x11_window(handle, cx);
         let status = async_process::Command::new("xdotool")
             .args(["mousemove", "--window", &id, "60", "60"])
