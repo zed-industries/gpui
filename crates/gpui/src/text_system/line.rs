@@ -1,11 +1,14 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
-    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    RenderGlyphParams, Result, ShapedGlyph, ShapedRun, SharedString, StrikethroughStyle, TextAlign,
+    TextDirection, UnderlineStyle, Window, WrapAffinity, WrappedLineLayout, black, fill, point, px,
+    size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::{ops::Range, sync::Arc};
+use unicode_bidi::{BidiInfo, Level};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
 ///
@@ -96,6 +99,403 @@ impl ShapedLine {
             len,
         });
         self
+    }
+
+    /// Returns the caret's visual x coordinate for a UTF-8 byte boundary.
+    ///
+    /// In right-to-left runs, logical byte order is opposite visual order. A
+    /// ligature spanning multiple graphemes is divided evenly between them.
+    pub fn caret_x_for_index(&self, index: usize) -> Pixels {
+        let Some(cells) = self.bidi_cells() else {
+            return self.x_for_index(index);
+        };
+        if let Some(cell) = cells.iter().find(|cell| cell.bytes.contains(&index)) {
+            return cell.leading_x();
+        }
+        cells
+            .iter()
+            .max_by_key(|cell| cell.bytes.end)
+            .map_or(Pixels::ZERO, BidiCell::trailing_x)
+    }
+
+    /// Returns the next grapheme caret stop in visual order.
+    ///
+    /// `toward_right` follows increasing screen-space x. For mixed-direction
+    /// text, a byte boundary can have two visual positions; callers that need
+    /// to preserve that distinction must also track caret affinity.
+    pub fn visual_neighbor_index(&self, index: usize, toward_right: bool) -> usize {
+        if let Some((neighbor, _)) =
+            self.visual_neighbor_for_caret(index, self.caret_x_for_index(index), toward_right)
+        {
+            return neighbor;
+        }
+        if self.bidi_cells().is_some() {
+            return index;
+        }
+        let mut boundaries = self.text.grapheme_indices(true).map(|(start, _)| start);
+        if toward_right {
+            boundaries
+                .chain(std::iter::once(self.text.len()))
+                .find(|&boundary| boundary > index)
+                .unwrap_or(index)
+        } else {
+            boundaries
+                .rfind(|&boundary| boundary < index)
+                .unwrap_or(index)
+        }
+    }
+
+    /// Returns the byte boundary and visual x coordinate of the caret closest to `x`.
+    ///
+    /// Use this instead of `closest_index_for_x` for text that may be right-to-left.
+    pub fn closest_caret_stop_for_x(&self, x: Pixels) -> (usize, Pixels) {
+        let Some(cells) = self.bidi_cells() else {
+            let index = self.layout.closest_index_for_x(x);
+            return (index, self.x_for_index(index));
+        };
+        let distance = |cell: &BidiCell| {
+            if x < cell.x.start {
+                cell.x.start - x
+            } else {
+                (x - cell.x.end).max(Pixels::ZERO)
+            }
+        };
+        let Some(cell) = cells.iter().min_by(|a, b| {
+            distance(a)
+                .partial_cmp(&distance(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
+            return (0, Pixels::ZERO);
+        };
+        if (x - cell.leading_x()).abs() <= (x - cell.trailing_x()).abs() {
+            (cell.bytes.start, cell.leading_x())
+        } else {
+            (cell.bytes.end, cell.trailing_x())
+        }
+    }
+
+    /// Returns the byte boundary whose caret is closest to `x`.
+    pub fn closest_caret_index_for_x(&self, x: Pixels) -> usize {
+        self.closest_caret_stop_for_x(x).0
+    }
+
+    /// Returns the next visual caret stop from an explicit (byte index, x) position.
+    ///
+    /// Keeping the x coordinate is important at bidirectional run boundaries, where
+    /// one logical byte boundary can have distinct visual positions. Returns `None`
+    /// for lines without right-to-left text or when the current stop cannot be resolved.
+    pub fn visual_neighbor_for_caret(
+        &self,
+        index: usize,
+        current_x: Pixels,
+        toward_right: bool,
+    ) -> Option<(usize, Pixels)> {
+        let cells = self.bidi_cells()?;
+        let mut stops: Vec<(Pixels, usize)> = cells
+            .iter()
+            .flat_map(|cell| {
+                [
+                    (cell.leading_x(), cell.bytes.start),
+                    (cell.trailing_x(), cell.bytes.end),
+                ]
+            })
+            .collect();
+        stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        stops.dedup();
+        let current = stops
+            .iter()
+            .position(|(x, stop)| *stop == index && *x == current_x)?;
+        if toward_right {
+            stops.get(current + 1).map(|(x, index)| (*index, *x))
+        } else {
+            current
+                .checked_sub(1)
+                .and_then(|previous| stops.get(previous))
+                .map(|(x, index)| (*index, *x))
+        }
+    }
+
+    /// Returns the logical byte range of the grapheme adjacent to a visual caret.
+    ///
+    /// Affinity-only transitions at a bidi run boundary are skipped, so the range
+    /// always covers one adjacent grapheme rather than an entire directional run.
+    /// Returns `None` for lines without RTL text or when no adjacent grapheme exists.
+    pub fn adjacent_grapheme_range_for_caret(
+        &self,
+        index: usize,
+        current_x: Pixels,
+        toward_right: bool,
+    ) -> Option<Range<usize>> {
+        let mut caret = (index, current_x);
+        loop {
+            let next = self.visual_neighbor_for_caret(caret.0, caret.1, toward_right)?;
+            if next.0 != caret.0 && next.1 != caret.1 {
+                return Some(next.0.min(caret.0)..next.0.max(caret.0));
+            }
+            caret = next;
+        }
+    }
+
+    /// One visual cluster per grapheme, or `None` for lines with no right-to-left text.
+    fn bidi_cells(&self) -> Option<Vec<BidiCell>> {
+        let clusters = self.bidi_clusters()?;
+        let levels = line_bidi_levels(&self.text);
+        let mut cells = Vec::new();
+        let mut hidden_start = None;
+        for cluster in clusters {
+            let text = self.text.get(cluster.bytes.clone())?;
+            let graphemes: Vec<(usize, &str)> = text
+                .grapheme_indices(true)
+                .filter(|(_, grapheme)| !grapheme.chars().all(is_invisible_format))
+                .collect();
+            if graphemes.is_empty() {
+                hidden_start.get_or_insert(cluster.bytes.start);
+                continue;
+            }
+            let rtl = graphemes
+                .first()
+                .and_then(|(offset, _)| levels.get(cluster.bytes.start + offset))
+                .is_some_and(|level| level.is_rtl());
+            let advance = (cluster.x.end - cluster.x.start) / graphemes.len() as f32;
+            for ix in 0..graphemes.len() {
+                let own_start = if ix == 0 {
+                    cluster.bytes.start
+                } else {
+                    cluster.bytes.start + graphemes[ix].0
+                };
+                let end = graphemes
+                    .get(ix + 1)
+                    .map_or(cluster.bytes.end, |(offset, _)| {
+                        cluster.bytes.start + offset
+                    });
+                let x = if rtl {
+                    cluster.x.end - advance * (ix + 1) as f32
+                } else {
+                    cluster.x.start + advance * ix as f32
+                };
+                cells.push(BidiCell {
+                    bytes: hidden_start.take().unwrap_or(own_start)..end,
+                    x: x..x + advance,
+                    rtl,
+                });
+            }
+        }
+        if hidden_start.is_some()
+            && let Some(last) = cells.last_mut()
+        {
+            last.bytes.end = self.len();
+        }
+        Some(cells)
+    }
+
+    /// Returns shaped clusters in visual order, preserving shaping order when
+    /// multiple clusters share the same x coordinate.
+    fn bidi_clusters(&self) -> Option<Vec<BidiCluster>> {
+        if self.len() != self.text.len() || self.text.is_ascii() {
+            return None;
+        }
+        let levels = line_bidi_levels(&self.text);
+        if !levels.iter().any(|level| level.is_rtl()) {
+            return None;
+        }
+
+        let mut starts = Vec::new();
+        for glyph in self.grapheme_start_glyphs() {
+            if !starts.contains(&glyph.index) {
+                starts.push(glyph.index);
+            }
+        }
+        // Use the layout's canonical caret anchor for each cluster. Taking the
+        // minimum glyph x can mistake an overhanging combining mark for the
+        // cluster advance and shift the cell away from its base glyph.
+        let mut clusters: Vec<(usize, Pixels)> = starts
+            .into_iter()
+            .map(|index| (index, self.layout.x_for_index(index)))
+            .collect();
+
+        // Stable sorting by visual x keeps the shaper's glyph order for ties.
+        clusters.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut logical_starts: Vec<usize> = clusters.iter().map(|(index, _)| *index).collect();
+        logical_starts.sort_unstable();
+        logical_starts.dedup();
+
+        let mut visual = Vec::with_capacity(clusters.len());
+        for (position, &(start, x_start)) in clusters.iter().enumerate() {
+            let logical_position = logical_starts.binary_search(&start).ok()?;
+            let end = logical_starts
+                .get(logical_position + 1)
+                .copied()
+                .unwrap_or(self.len());
+
+            // In visual order, the first cluster at a shared x has zero
+            // advance; the last cluster at that x owns the following interval.
+            let next_x = clusters.get(position + 1).map(|&(_, x)| x);
+            let x_end = if next_x == Some(x_start) {
+                x_start
+            } else {
+                clusters
+                    .iter()
+                    .skip(position + 1)
+                    .map(|&(_, x)| x)
+                    .find(|&x| x > x_start)
+                    .unwrap_or(self.width)
+            };
+
+            visual.push(BidiCluster {
+                bytes: start..end,
+                x: x_start..x_end,
+                rtl: levels.get(start).is_some_and(|level| level.is_rtl()),
+            });
+        }
+        if let Some(first) = visual.iter_mut().min_by_key(|cluster| cluster.bytes.start) {
+            first.bytes.start = 0;
+        }
+        for cluster in &mut visual {
+            if let Some((offset, _)) = self.text[cluster.bytes.clone()]
+                .grapheme_indices(true)
+                .find(|(_, grapheme)| !grapheme.chars().all(is_invisible_format))
+            {
+                cluster.rtl = levels
+                    .get(cluster.bytes.start + offset)
+                    .is_some_and(|level| level.is_rtl());
+            }
+        }
+        Some(visual)
+    }
+
+    /// Returns visual x spans for a logical byte range in bidirectional text.
+    /// A mixed-direction selection may consist of multiple disjoint spans.
+    /// Returns no spans when the line contains no right-to-left text.
+    pub fn bidi_x_ranges_for_range(&self, range: Range<usize>) -> Option<Vec<Range<Pixels>>> {
+        let mut spans: Vec<Range<Pixels>> = self
+            .bidi_cells()?
+            .into_iter()
+            .filter(|cell| {
+                range.start < range.end
+                    && cell.bytes.start < range.end
+                    && range.start < cell.bytes.end
+                    && cell.x.start < cell.x.end
+            })
+            .map(|cell| cell.x)
+            .collect();
+
+        spans.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut merged: Vec<Range<Pixels>> = Vec::new();
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.start <= last.end + px(0.5) => last.end = last.end.max(span.end),
+                _ => merged.push(span),
+            }
+        }
+        Some(merged)
+    }
+
+    /// Returns the visual cell occupied by a right-to-left glyph cluster and a
+    /// copy of the line recolored for painting that cell.
+    ///
+    /// Repainting the original shaped line under a clip preserves contextual
+    /// Arabic joining and ink that overhangs the cluster's advance.
+    pub fn right_to_left_cell_for_index(
+        &self,
+        index: usize,
+        color: Hsla,
+        window: &Window,
+    ) -> Option<(Range<Pixels>, ShapedLine)> {
+        let (cluster, advance) = self.right_to_left_cluster_for_index(index)?;
+        let scale_factor = window.scale_factor();
+        let span = self
+            .layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)))
+            .filter(|(_, glyph)| cluster.contains(&glyph.index))
+            .filter_map(|(font_id, glyph)| {
+                let ink = window
+                    .text_system()
+                    .raster_bounds(&RenderGlyphParams {
+                        font_id,
+                        glyph_id: glyph.id,
+                        font_size: self.layout.font_size,
+                        subpixel_variant: Point::default(),
+                        scale_factor,
+                        is_emoji: glyph.is_emoji,
+                        subpixel_rendering: false,
+                        dilation: 0,
+                    })
+                    .ok()?;
+                let ink_start = glyph.position.x + px(ink.origin.x.0 as f32 / scale_factor);
+                let ink_end = ink_start + px(ink.size.width.0 as f32 / scale_factor);
+                (ink.size.width.0 > 0).then_some(ink_start..ink_end)
+            })
+            .fold(advance, |span, ink| {
+                span.start.min(ink.start)..span.end.max(ink.end)
+            });
+
+        let runs = self
+            .layout
+            .runs
+            .iter()
+            .map(|run| ShapedRun {
+                font_id: run.font_id,
+                glyphs: run
+                    .glyphs
+                    .iter()
+                    .map(|glyph| ShapedGlyph {
+                        position: point(glyph.position.x - span.start, glyph.position.y),
+                        ..glyph.clone()
+                    })
+                    .collect(),
+            })
+            .collect();
+        let line = ShapedLine {
+            layout: Arc::new(LineLayout {
+                font_size: self.layout.font_size,
+                width: span.end - span.start,
+                ascent: self.layout.ascent,
+                descent: self.layout.descent,
+                runs,
+                len: self.len(),
+            }),
+            text: self.text.clone(),
+            decoration_runs: smallvec![DecorationRun {
+                len: self.len() as u32,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+        };
+        Some((span, line))
+    }
+
+    fn right_to_left_cluster_for_index(
+        &self,
+        index: usize,
+    ) -> Option<(Range<usize>, Range<Pixels>)> {
+        let cluster = self
+            .bidi_clusters()?
+            .into_iter()
+            .find(|cluster| cluster.bytes.contains(&index) && cluster.rtl)?;
+        Some((cluster.bytes, cluster.x))
+    }
+
+    fn grapheme_start_glyphs(&self) -> Vec<&ShapedGlyph> {
+        let starts: Vec<usize> = self
+            .text
+            .grapheme_indices(true)
+            .map(|(start, _)| start)
+            .collect();
+        self.layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| starts.binary_search(&glyph.index).is_ok())
+            .collect()
     }
 
     /// Paint the line of text to the window.
@@ -462,6 +862,234 @@ impl WrappedLine {
         self.layout.len()
     }
 
+    fn shaped_geometry(&self) -> ShapedLine {
+        ShapedLine {
+            layout: self.layout.unwrapped_layout.clone(),
+            text: self.text.clone(),
+            decoration_runs: SmallVec::new(),
+        }
+    }
+
+    /// Returns the visual caret position for a UTF-8 byte boundary, accounting for bidi and wrapping.
+    pub fn caret_position_for_index(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+        affinity: WrapAffinity,
+    ) -> Option<Point<Pixels>> {
+        let placed = self.layout.placed(line_height, align, available_width);
+        let position = placed.position_for_index(index, affinity)?;
+        let shaped = self.shaped_geometry();
+        let Some(cells) = shaped.bidi_cells() else {
+            return Some(position);
+        };
+        let row = placed.rows().find(|row| row.origin.y == position.y)?;
+        let row_glyph_indices: Vec<_> = row
+            .row
+            .runs()
+            .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        let row_cells: Vec<_> = cells
+            .iter()
+            .filter(|cell| {
+                row_glyph_indices
+                    .iter()
+                    .any(|index| cell.bytes.contains(index))
+            })
+            .collect();
+        let x = row_cells
+            .iter()
+            .find_map(|cell| {
+                if index == cell.bytes.start {
+                    Some(cell.leading_x())
+                } else if index == cell.bytes.end {
+                    Some(cell.trailing_x())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| match affinity {
+                WrapAffinity::Upstream => Some(row.end_x() - row.origin.x + row.row.start_x()),
+                WrapAffinity::Downstream => row_cells.first().map(|cell| cell.leading_x()),
+            })
+            .unwrap_or(position.x - row.origin.x + row.row.start_x());
+        Some(point(row.origin.x + (x - row.row.start_x()), position.y))
+    }
+
+    /// Returns the closest caret stop and its exact visual position in this wrapped line.
+    ///
+    /// Keeping the returned position alongside the byte index preserves bidi affinity when a
+    /// logical byte boundary has two distinct visual caret positions.
+    /// The input and returned positions are relative to the wrapped line's alignment container.
+    pub fn closest_caret_stop_for_position(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> Option<(usize, Point<Pixels>)> {
+        let placed = self.layout.placed(line_height, align, available_width);
+        let rows: Vec<_> = placed.rows().collect();
+        let row = rows.iter().min_by(|a, b| {
+            (position.y - a.origin.y)
+                .abs()
+                .partial_cmp(&(position.y - b.origin.y).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let shaped = self.shaped_geometry();
+        let Some(cells) = shaped.bidi_cells() else {
+            let index = placed
+                .closest_index_for_position(position)
+                .unwrap_or_else(|index| index);
+            let x = shaped.caret_x_for_index(index);
+            return Some((
+                index,
+                point(row.origin.x + (x - row.row.start_x()), row.origin.y),
+            ));
+        };
+        let row_glyph_indices: Vec<_> = row
+            .row
+            .runs()
+            .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        let local_x = position.x - row.origin.x + row.row.start_x();
+        let (index, x) = cells
+            .iter()
+            .filter(|cell| {
+                row_glyph_indices
+                    .iter()
+                    .any(|index| cell.bytes.contains(index))
+            })
+            .flat_map(|cell| {
+                [
+                    (cell.bytes.start, cell.leading_x()),
+                    (cell.bytes.end, cell.trailing_x()),
+                ]
+            })
+            .min_by(|a, b| {
+                (a.1 - local_x)
+                    .abs()
+                    .partial_cmp(&(b.1 - local_x).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?;
+        Some((
+            index,
+            point(row.origin.x + (x - row.row.start_x()), row.origin.y),
+        ))
+    }
+
+    /// Returns the closest logical caret stop to a point in this wrapped line.
+    /// Use closest_caret_stop_for_position when bidi affinity must be preserved.
+    pub fn closest_caret_index_for_position(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> Option<usize> {
+        self.closest_caret_stop_for_position(position, line_height, align, available_width)
+            .map(|(index, _)| index)
+    }
+
+    /// Returns the next visual caret stop while preserving its exact position within a wrapped row.
+    ///
+    /// This does not cross soft-wrap boundaries; callers can handle the adjacent row when no
+    /// visual stop remains in the current row.
+    pub fn visual_neighbor_for_position(
+        &self,
+        index: usize,
+        position: Point<Pixels>,
+        toward_right: bool,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> Option<(usize, Point<Pixels>)> {
+        let placed = self.layout.placed(line_height, align, available_width);
+        let row = placed.rows().min_by(|a, b| {
+            (position.y - a.origin.y)
+                .abs()
+                .partial_cmp(&(position.y - b.origin.y).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let shaped = self.shaped_geometry();
+        let local_x = position.x - row.origin.x + row.row.start_x();
+        let (next_index, next_x) = if shaped.bidi_cells().is_some() {
+            shaped.visual_neighbor_for_caret(index, local_x, toward_right)?
+        } else {
+            let next_index = if toward_right {
+                self.text
+                    .get(index..)?
+                    .grapheme_indices(true)
+                    .next()
+                    .map(|(_, grapheme)| index + grapheme.len())?
+            } else {
+                self.text
+                    .get(..index)?
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map(|(start, _)| start)?
+            };
+            (next_index, shaped.caret_x_for_index(next_index))
+        };
+        Some((
+            next_index,
+            point(row.origin.x + (next_x - row.row.start_x()), row.origin.y),
+        ))
+    }
+
+    /// Returns bidi selection spans as (visual row, x range) pairs.
+    /// Each x range is relative to the alignment container and paired with its visual row.
+    pub fn bidi_x_ranges_for_range(
+        &self,
+        range: Range<usize>,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> Option<Vec<(usize, Range<Pixels>)>> {
+        let shaped = self.shaped_geometry();
+        let cells = shaped.bidi_cells()?;
+        let placed = self.layout.placed(line_height, align, available_width);
+        let mut result = Vec::new();
+        for (row_index, row) in placed.rows().enumerate() {
+            let row_glyph_indices: Vec<_> = row
+                .row
+                .runs()
+                .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+                .collect();
+            let mut spans: Vec<Range<Pixels>> = cells
+                .iter()
+                .filter(|cell| {
+                    row_glyph_indices
+                        .iter()
+                        .any(|index| cell.bytes.contains(index))
+                        && range.start < cell.bytes.end
+                        && range.end > cell.bytes.start
+                })
+                .map(|cell| {
+                    row.origin.x + (cell.x.start - row.row.start_x())
+                        ..row.origin.x + (cell.x.end - row.row.start_x())
+                })
+                .collect();
+            spans.sort_by(|a, b| {
+                a.start
+                    .partial_cmp(&b.start)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut merged: Vec<Range<Pixels>> = Vec::new();
+            for span in spans {
+                match merged.last_mut() {
+                    Some(last) if span.start <= last.end + px(0.5) => {
+                        last.end = last.end.max(span.end);
+                    }
+                    _ => merged.push(span),
+                }
+            }
+            result.extend(merged.into_iter().map(|span| (row_index, span)));
+        }
+        Some(result)
+    }
     /// Paint this line of text to the window.
     pub fn paint(
         &self,
@@ -501,6 +1129,28 @@ impl WrappedLine {
     }
 }
 
+struct BidiCluster {
+    bytes: Range<usize>,
+    x: Range<Pixels>,
+    rtl: bool,
+}
+
+struct BidiCell {
+    bytes: Range<usize>,
+    x: Range<Pixels>,
+    rtl: bool,
+}
+
+impl BidiCell {
+    fn leading_x(&self) -> Pixels {
+        if self.rtl { self.x.end } else { self.x.start }
+    }
+
+    fn trailing_x(&self) -> Pixels {
+        if self.rtl { self.x.start } else { self.x.end }
+    }
+}
+
 #[derive(Default)]
 struct DecorationCursor {
     ix: usize,
@@ -526,6 +1176,85 @@ impl DecorationCursor {
             self.ix += 1;
         }
         (self.start..usize::MAX, None)
+    }
+}
+
+/// Characters that do not produce visible glyphs or occupy layout space.
+fn is_invisible_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// The bidi embedding level of each byte, with trailing whitespace resolved
+/// according to the paragraph direction used by the line shaper.
+fn line_bidi_levels(text: &str) -> Vec<Level> {
+    let bidi = BidiInfo::new(text, None);
+    let mut levels = bidi.levels.clone();
+    for paragraph in &bidi.paragraphs {
+        let range = paragraph.range.clone();
+        let reordered = bidi.reordered_levels(paragraph, range.clone());
+        if let (Some(target), Some(source)) = (levels.get_mut(range.clone()), reordered.get(range))
+        {
+            target.copy_from_slice(source);
+        }
+    }
+    levels
+}
+
+/// Returns the resolved bidi direction at a UTF-8 byte index.
+///
+/// Unlike natural_text_direction, this reports the direction of the run containing the
+/// requested index, so mixed-direction lines can be navigated without treating the whole
+/// paragraph as if it had one direction.
+pub fn text_direction_at_index(text: &str, index: usize) -> TextDirection {
+    let levels = line_bidi_levels(text);
+    let byte_index = if index < text.len() {
+        index
+    } else {
+        text.len().saturating_sub(1)
+    };
+    if levels.get(byte_index).is_some_and(|level| level.is_rtl()) {
+        TextDirection::RightToLeft
+    } else {
+        TextDirection::LeftToRight
+    }
+}
+
+#[cfg(test)]
+mod bidi_direction_at_index_tests {
+    use super::*;
+
+    #[test]
+    fn direction_is_resolved_per_run_in_mixed_text() {
+        let text = "Hello مرحبا World";
+        let arabic_start = text.find("مرحبا").unwrap();
+        let english_start = text.rfind("World").unwrap();
+
+        assert_eq!(text_direction_at_index(text, 0), TextDirection::LeftToRight);
+        assert_eq!(
+            text_direction_at_index(text, arabic_start),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(
+            text_direction_at_index(text, english_start),
+            TextDirection::LeftToRight
+        );
+    }
+
+    #[test]
+    fn direction_at_end_uses_the_previous_character() {
+        assert_eq!(
+            text_direction_at_index("مرحبا", "مرحبا".len()),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(text_direction_at_index("", 0), TextDirection::LeftToRight);
     }
 }
 
@@ -721,63 +1450,69 @@ fn decoration_start(start: Pixels, end: Pixels, font_size: Pixels) -> Pixels {
     }
 }
 
+fn background_bounds(
+    mut origin: Point<Pixels>,
+    end_x: Pixels,
+    glyph_width: Pixels,
+) -> (Point<Pixels>, Pixels) {
+    if origin.x == end_x {
+        origin.x -= glyph_width.half();
+    }
+    (origin, end_x - origin.x)
+}
+
 fn paint_line_background(
     line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
     window: &mut Window,
 ) -> Result<()> {
     window.paint_layer(|window| {
-        let mut decorations = DecorationCursor::default();
         let line_height = line.line_height;
         for placed in line.rows() {
             let row_y = placed.origin.y;
-            let mut active = 0..0;
             let mut current_background: Option<(Pixels, Hsla)> = None;
+            let mut decorations = DecorationCursor::default();
             for (_, glyphs) in placed.row.runs() {
                 for glyph in glyphs {
-                    if active.contains(&glyph.index) {
-                        continue;
-                    }
                     let glyph_x = placed.glyph_x(glyph);
-                    let mut finished_background = None;
-                    let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
-                    active = range;
-
-                    if let Some(style_run) = style_run {
-                        if let Some((_, background_color)) = &mut current_background
-                            && style_run.background_color.as_ref() != Some(background_color)
-                        {
-                            finished_background = current_background.take();
+                    let (_, decoration) = decorations.seek(decoration_runs, glyph.index);
+                    let glyph_background = decoration.and_then(|run| run.background_color);
+                    if current_background
+                        .as_ref()
+                        .is_some_and(|(_, current)| Some(*current) != glyph_background)
+                    {
+                        if let Some((start, color)) = current_background.take() {
+                            let (origin, width) = background_bounds(
+                                point(start, row_y),
+                                glyph_x,
+                                line.layout.font_size,
+                            );
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin,
+                                    size: size(width, line_height),
+                                },
+                                color,
+                            ));
                         }
-                        if let Some(run_background) = style_run.background_color {
-                            current_background.get_or_insert((glyph_x, run_background));
-                        }
-                    } else {
-                        finished_background = current_background.take();
                     }
-
-                    if let Some((start, background_color)) = finished_background {
-                        let start = decoration_start(start, glyph_x, line.layout.font_size);
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin: point(start, row_y),
-                                size: size(glyph_x - start, line_height),
-                            },
-                            background_color,
-                        ));
+                    if current_background.is_none()
+                        && let Some(color) = glyph_background
+                    {
+                        current_background = Some((glyph_x, color));
                     }
                 }
             }
 
-            if let Some((start, background_color)) = current_background {
-                let end = placed.end_x();
-                let start = decoration_start(start, end, line.layout.font_size);
+            if let Some((start, color)) = current_background {
+                let (origin, width) =
+                    background_bounds(point(start, row_y), placed.end_x(), line.layout.font_size);
                 window.paint_quad(fill(
                     Bounds {
-                        origin: point(start, row_y),
-                        size: size(end - start, line_height),
+                        origin,
+                        size: size(width, line_height),
                     },
-                    background_color,
+                    color,
                 ));
             }
         }
@@ -830,6 +1565,575 @@ mod tests {
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
         }
+    }
+
+    #[test]
+    fn wrapped_rtl_caret_hit_testing_and_selection_respect_soft_wraps() {
+        let shaped = make_shaped_line("אבג", &[(4, 0.), (2, 10.), (0, 20.)], 30., &[]);
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: shaped.layout.clone(),
+                wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                }]),
+                wrap_width: Some(px(20.)),
+            }),
+            text: shaped.text,
+            decoration_runs: Vec::new(),
+        };
+        let upstream = wrapped
+            .caret_position_for_index(0, px(20.), TextAlign::Left, px(20.), WrapAffinity::Upstream)
+            .unwrap();
+        let downstream = wrapped
+            .caret_position_for_index(
+                0,
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+                WrapAffinity::Downstream,
+            )
+            .unwrap();
+        assert_eq!(upstream, point(px(20.), px(0.)));
+        assert_eq!(downstream, point(px(10.), px(20.)));
+
+        let centered_upstream = wrapped
+            .caret_position_for_index(
+                0,
+                px(20.),
+                TextAlign::Center,
+                px(40.),
+                WrapAffinity::Upstream,
+            )
+            .unwrap();
+        let centered_downstream = wrapped
+            .caret_position_for_index(
+                0,
+                px(20.),
+                TextAlign::Center,
+                px(40.),
+                WrapAffinity::Downstream,
+            )
+            .unwrap();
+        assert_eq!(centered_upstream, point(px(30.), px(0.)));
+        assert_eq!(centered_downstream, point(px(25.), px(20.)));
+
+        assert_eq!(
+            wrapped.closest_caret_index_for_position(
+                point(px(9.), px(25.)),
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            wrapped.closest_caret_index_for_position(
+                point(px(1.), px(25.)),
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            wrapped.closest_caret_stop_for_position(
+                point(px(9.), px(5.)),
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some((4, point(px(10.), px(0.))))
+        );
+        assert_eq!(
+            wrapped.visual_neighbor_for_position(
+                6,
+                point(px(0.), px(0.)),
+                true,
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some((4, point(px(10.), px(0.))))
+        );
+        assert_eq!(
+            wrapped.bidi_x_ranges_for_range(0..2, px(20.), TextAlign::Left, px(20.)),
+            Some(vec![(1, px(0.)..px(10.))])
+        );
+        assert_eq!(
+            wrapped.bidi_x_ranges_for_range(2..6, px(20.), TextAlign::Left, px(20.)),
+            Some(vec![(0, px(0.)..px(20.))])
+        );
+    }
+
+    #[test]
+    fn wrapped_ltr_hit_testing_preserves_soft_wrap_affinity() {
+        let shaped = make_shaped_line("abcd", &[(0, 0.), (1, 10.), (2, 20.), (3, 30.)], 40., &[]);
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: shaped.layout.clone(),
+                wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                }]),
+                wrap_width: Some(px(20.)),
+            }),
+            text: shaped.text,
+            decoration_runs: Vec::new(),
+        };
+
+        assert_eq!(
+            wrapped.closest_caret_stop_for_position(
+                point(px(19.), px(0.)),
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some((2, point(px(20.), px(0.))))
+        );
+        assert_eq!(
+            wrapped.closest_caret_stop_for_position(
+                point(px(1.), px(20.)),
+                px(20.),
+                TextAlign::Left,
+                px(20.),
+            ),
+            Some((2, point(px(0.), px(20.))))
+        );
+    }
+
+    #[test]
+    fn wrapped_ltr_visual_navigation_uses_grapheme_stops() {
+        let shaped = make_shaped_line("abc", &[(0, 0.), (1, 10.), (2, 20.)], 30., &[]);
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: shaped.layout.clone(),
+                wrap_boundaries: SmallVec::new(),
+                wrap_width: None,
+            }),
+            text: shaped.text,
+            decoration_runs: Vec::new(),
+        };
+
+        assert_eq!(
+            wrapped.visual_neighbor_for_position(
+                0,
+                point(px(0.), px(0.)),
+                true,
+                px(20.),
+                TextAlign::Left,
+                px(30.),
+            ),
+            Some((1, point(px(10.), px(0.))))
+        );
+    }
+
+    #[test]
+    fn wrapped_rtl_geometry_includes_leading_direction_marks() {
+        let shaped = make_shaped_line("\u{200f}אב", &[(5, 0.), (3, 10.)], 20., &[]);
+        let wrapped = WrappedLine {
+            layout: Arc::new(WrappedLineLayout {
+                unwrapped_layout: shaped.layout.clone(),
+                wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 1,
+                }]),
+                wrap_width: Some(px(10.)),
+            }),
+            text: shaped.text,
+            decoration_runs: Vec::new(),
+        };
+
+        let spans = wrapped
+            .bidi_x_ranges_for_range(0..5, px(20.), TextAlign::Left, px(10.))
+            .expect("wrapped RTL text should expose selection geometry");
+        assert!(
+            spans
+                .iter()
+                .any(|(row, span)| *row == 1 && span.start < span.end)
+        );
+    }
+
+    #[test]
+    fn decoration_cursor_supports_visual_glyph_order() {
+        let first = Hsla::white();
+        let second = Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.,
+            a: 1.,
+        };
+        let runs = [
+            DecorationRun {
+                len: 2,
+                color: second,
+                background_color: Some(first),
+                underline: None,
+                strikethrough: None,
+            },
+            DecorationRun {
+                len: 3,
+                color: second,
+                background_color: Some(second),
+                underline: None,
+                strikethrough: None,
+            },
+        ];
+        let mut cursor = DecorationCursor::default();
+        assert_eq!(
+            cursor.seek(&runs, 4).1.and_then(|run| run.background_color),
+            Some(second)
+        );
+        assert_eq!(
+            cursor.seek(&runs, 0).1.and_then(|run| run.background_color),
+            Some(first)
+        );
+        assert_eq!(
+            cursor.seek(&runs, 5).1.and_then(|run| run.background_color),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_advance_background_has_visible_bounds() {
+        let origin = point(px(12.), px(4.));
+        let (adjusted, width) = background_bounds(origin, px(12.), px(8.));
+        assert_eq!(adjusted, point(px(8.), px(4.)));
+        assert_eq!(width, px(4.));
+    }
+
+    #[test]
+    fn bidi_selection_ranges_follow_visual_order() {
+        let line = make_shaped_line(
+            "\u{5d0}\u{5d1}\u{5d2}",
+            &[(0, 20.), (2, 10.), (4, 0.)],
+            30.,
+            &[],
+        );
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..2),
+            Some(vec![px(20.)..px(30.)])
+        );
+        assert_eq!(
+            line.bidi_x_ranges_for_range(2..6),
+            Some(vec![px(0.)..px(20.)])
+        );
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..6),
+            Some(vec![px(0.)..px(30.)])
+        );
+        assert_eq!(line.caret_x_for_index(0), px(30.));
+        assert_eq!(line.caret_x_for_index(2), px(20.));
+        assert_eq!(line.caret_x_for_index(4), px(10.));
+        assert_eq!(line.caret_x_for_index(6), px(0.));
+    }
+
+    #[test]
+    fn closest_caret_index_in_right_to_left_text() {
+        let line = make_shaped_line(
+            "\u{5d0}\u{5d1}\u{5d2}",
+            &[(4, 0.), (2, 10.), (0, 20.)],
+            30.,
+            &[],
+        );
+        for (x, index) in [(0., 6), (9., 4), (21., 2), (30., 0), (-5., 6), (40., 0)] {
+            assert_eq!(line.closest_caret_index_for_x(px(x)), index, "x={x}");
+        }
+    }
+
+    #[test]
+    fn visual_caret_navigation_skips_leading_direction_marks() {
+        let line = make_shaped_line("\u{200f}אב", &[(5, 0.), (3, 10.)], 20., &[]);
+        assert_eq!(line.visual_neighbor_index(0, false), 5);
+        assert_eq!(line.visual_neighbor_index(5, true), 0);
+    }
+
+    #[test]
+    fn visual_caret_navigation_follows_rtl_order() {
+        let line = make_shaped_line("אבג", &[(4, 0.), (2, 10.), (0, 20.)], 30., &[]);
+        assert_eq!(line.visual_neighbor_index(0, true), 0);
+        assert_eq!(line.visual_neighbor_index(0, false), 2);
+        assert_eq!(line.visual_neighbor_index(2, true), 0);
+        assert_eq!(line.visual_neighbor_index(2, false), 4);
+        assert_eq!(line.visual_neighbor_index(4, true), 2);
+        assert_eq!(line.visual_neighbor_index(4, false), 6);
+        assert_eq!(line.visual_neighbor_index(6, true), 4);
+        assert_eq!(line.visual_neighbor_index(6, false), 6);
+    }
+
+    #[test]
+    fn rtl_caret_geometry_respects_variable_cluster_advances() {
+        let line = make_shaped_line("אבג", &[(4, 0.), (2, 7.), (0, 25.)], 40., &[]);
+
+        assert_eq!(line.caret_x_for_index(0), px(40.));
+        assert_eq!(line.caret_x_for_index(2), px(25.));
+        assert_eq!(line.caret_x_for_index(4), px(7.));
+        assert_eq!(line.caret_x_for_index(6), px(0.));
+        assert_eq!(line.closest_caret_index_for_x(px(35.)), 0);
+        assert_eq!(line.closest_caret_index_for_x(px(16.)), 2);
+        assert_eq!(line.closest_caret_index_for_x(px(3.)), 6);
+    }
+
+    #[test]
+    fn rtl_cluster_anchor_ignores_combining_mark_overhang() {
+        // The second glyph belongs to the same grapheme but overhangs to the
+        // left. The cluster anchor must remain the layout's base-glyph caret.
+        let line = make_shaped_line("אְב", &[(4, 0.), (0, 10.), (0, 8.)], 20., &[]);
+        assert_eq!(
+            line.right_to_left_cluster_for_index(0),
+            Some((0..4, px(10.)..px(20.)))
+        );
+        assert_eq!(line.caret_x_for_index(0), px(20.));
+    }
+
+    #[test]
+    fn rtl_caret_geometry_keeps_combining_marks_in_one_grapheme() {
+        let line = make_shaped_line("אְב", &[(0, 10.), (4, 0.)], 20., &[]);
+
+        assert_eq!(line.caret_x_for_index(0), px(20.));
+        assert_eq!(line.caret_x_for_index(4), px(10.));
+        assert_eq!(line.caret_x_for_index(6), px(0.));
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..4),
+            Some(vec![px(10.)..px(20.)])
+        );
+    }
+
+    #[test]
+    fn rtl_zero_advance_clusters_do_not_overlap_the_next_cluster() {
+        // Shaping order is visual: index 4, then 2, then 0. Of the two
+        // clusters at x=20, index 2 is zero-advance and index 0 owns 20..30.
+        let line = make_shaped_line("אבג", &[(4, 10.), (2, 20.), (0, 20.)], 30., &[]);
+
+        assert_eq!(
+            line.right_to_left_cluster_for_index(0),
+            Some((0..2, px(20.)..px(30.)))
+        );
+        assert_eq!(
+            line.right_to_left_cluster_for_index(2),
+            Some((2..4, px(20.)..px(20.)))
+        );
+        assert_eq!(
+            line.right_to_left_cluster_for_index(4),
+            Some((4..6, px(10.)..px(20.)))
+        );
+        assert_eq!(line.caret_x_for_index(0), px(30.));
+        assert_eq!(line.caret_x_for_index(2), px(20.));
+        assert_eq!(line.caret_x_for_index(4), px(20.));
+        assert_eq!(line.caret_x_for_index(6), px(10.));
+        assert_eq!(line.closest_caret_index_for_x(px(19.)), 4);
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..2),
+            Some(vec![px(20.)..px(30.)])
+        );
+        assert_eq!(line.bidi_x_ranges_for_range(2..4), Some(vec![]));
+        assert_eq!(
+            line.bidi_x_ranges_for_range(4..6),
+            Some(vec![px(10.)..px(20.)])
+        );
+    }
+
+    #[test]
+    fn leading_direction_mark_uses_the_first_visible_cluster_direction() {
+        let line = make_shaped_line("\u{200f}אב", &[(5, 0.), (3, 10.)], 20., &[]);
+        let cluster = line.right_to_left_cluster_for_index(0);
+        assert!(cluster.is_some_and(|(bytes, _)| bytes == (0..5)));
+        assert!(
+            line.bidi_x_ranges_for_range(0..3)
+                .is_some_and(|spans| !spans.is_empty())
+        );
+    }
+
+    #[test]
+    fn arabic_with_diacritics_and_latin_digits_has_logical_caret_geometry() {
+        let line = make_shaped_line(
+            "مَرْحَبًا 123",
+            &[
+                (0, 80.),
+                (4, 70.),
+                (8, 60.),
+                (12, 50.),
+                (16, 40.),
+                (18, 30.),
+                (19, 0.),
+                (20, 10.),
+                (21, 20.),
+            ],
+            90.,
+            &[],
+        );
+
+        assert_eq!(line.caret_x_for_index(0), px(90.));
+        assert_eq!(line.caret_x_for_index(18), px(40.));
+        assert_eq!(line.caret_x_for_index(19), px(0.));
+        assert_eq!(line.caret_x_for_index(20), px(10.));
+        assert_eq!(line.caret_x_for_index(21), px(20.));
+        assert_eq!(line.caret_x_for_index(22), px(30.));
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..18),
+            Some(vec![px(40.)..px(90.)])
+        );
+        assert_eq!(
+            line.bidi_x_ranges_for_range(19..22),
+            Some(vec![px(0.)..px(30.)])
+        );
+    }
+
+    #[test]
+    fn digits_inside_right_to_left_text_run_left_to_right() {
+        // Two Hebrew letters, a space, then "12": drawn as 1 2 space bet alef.
+        let line = make_shaped_line(
+            "\u{5d0}\u{5d1} 12",
+            &[(5, 0.), (6, 10.), (4, 20.), (2, 30.), (0, 40.)],
+            50.,
+            &[],
+        );
+        assert_eq!(line.caret_x_for_index(5), px(0.));
+        assert_eq!(line.caret_x_for_index(6), px(10.));
+        assert_eq!(line.closest_caret_index_for_x(px(9.)), 6);
+    }
+
+    #[test]
+    fn mixed_direction_visual_navigation_preserves_caret_affinity() {
+        let line = make_shaped_line(
+            "a \u{5d0}\u{5d1} b",
+            &[(0, 0.), (1, 10.), (4, 20.), (2, 30.), (6, 40.), (7, 50.)],
+            60.,
+            &[],
+        );
+        assert_eq!(line.closest_caret_stop_for_x(px(20.)), (2, px(20.)));
+        assert_eq!(line.closest_caret_stop_for_x(px(40.)), (2, px(40.)));
+        assert_eq!(
+            line.adjacent_grapheme_range_for_caret(2, px(20.), true),
+            Some(4..6)
+        );
+        assert_eq!(
+            line.adjacent_grapheme_range_for_caret(2, px(40.), false),
+            Some(2..4)
+        );
+        assert_eq!(
+            line.adjacent_grapheme_range_for_caret(6, px(20.), false),
+            Some(1..2)
+        );
+        assert_eq!(
+            line.adjacent_grapheme_range_for_caret(2, px(40.), true),
+            Some(6..7)
+        );
+        let mut caret = (0, px(0.));
+        for expected in [
+            (1, 10.),
+            (2, 20.),
+            (6, 20.),
+            (4, 30.),
+            (2, 40.),
+            (6, 40.),
+            (7, 50.),
+            (8, 60.),
+        ] {
+            caret = line
+                .visual_neighbor_for_caret(caret.0, caret.1, true)
+                .expect("a visual caret stop exists");
+            assert_eq!(caret, (expected.0, px(expected.1)));
+        }
+        for expected in [
+            (7, 50.),
+            (6, 40.),
+            (2, 40.),
+            (4, 30.),
+            (6, 20.),
+            (2, 20.),
+            (1, 10.),
+            (0, 0.),
+        ] {
+            caret = line
+                .visual_neighbor_for_caret(caret.0, caret.1, false)
+                .expect("a visual caret stop exists");
+            assert_eq!(caret, (expected.0, px(expected.1)));
+        }
+    }
+
+    #[test]
+    fn mixed_direction_selection_returns_disjoint_visual_spans() {
+        let line = make_shaped_line(
+            "a \u{5d0}\u{5d1} b",
+            &[(0, 0.), (1, 10.), (4, 20.), (2, 30.), (6, 40.), (7, 50.)],
+            60.,
+            &[],
+        );
+        assert_eq!(
+            line.bidi_x_ranges_for_range(0..4),
+            Some(vec![px(0.)..px(20.), px(30.)..px(40.)])
+        );
+    }
+
+    #[gpui::test]
+    fn right_to_left_cell_preserves_context_and_cluster_width(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let color = hsla(0., 0., 0., 1.);
+        let line = make_shaped_line(
+            "a \u{5d0}\u{5d1} b",
+            &[(0, 0.), (1, 10.), (4, 20.), (2, 30.), (6, 40.), (7, 50.)],
+            60.,
+            &[],
+        );
+
+        cx.update(|window, _| {
+            let (span, cell) = line
+                .right_to_left_cell_for_index(2, color, window)
+                .expect("RTL glyph cluster exists");
+            assert_eq!(span, px(30.)..px(40.));
+            assert_eq!(cell.width(), px(10.));
+            assert_eq!(cell.text, line.text);
+            assert!(
+                line.right_to_left_cell_for_index(0, color, window)
+                    .is_none()
+            );
+            assert!(
+                line.right_to_left_cell_for_index(line.len(), color, window)
+                    .is_none()
+            );
+            assert!(
+                line.with_len(4)
+                    .right_to_left_cell_for_index(2, color, window)
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn arabic_shaping_produces_valid_visual_caret_and_selection_geometry(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let text = "مَرْحَبًا 123";
+            let line = window.text_system().shape_line(
+                SharedString::new(text),
+                px(16.),
+                &[TextRun {
+                    len: text.len(),
+                    font: font("Lilex"),
+                    color: black(),
+                    ..TextRun::default()
+                }],
+                None,
+            );
+            assert_eq!(line.len(), text.len());
+            for (index, _) in text.grapheme_indices(true) {
+                let caret = line.caret_x_for_index(index);
+                assert!(
+                    caret >= px(-100.) && caret <= line.width() + px(100.),
+                    "caret at byte {index} is outside the shaped line: {caret:?}"
+                );
+            }
+            let spans = line
+                .bidi_x_ranges_for_range(0..text.len())
+                .expect("Arabic text should expose bidi selection geometry");
+            assert!(!spans.is_empty());
+            for span in spans {
+                assert!(span.start <= span.end);
+                assert!(span.start >= px(-100.));
+                assert!(span.end <= line.width() + px(100.));
+            }
+        });
     }
 
     #[gpui::test]

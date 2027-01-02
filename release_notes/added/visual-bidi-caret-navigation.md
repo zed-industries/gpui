@@ -1,0 +1,1 @@
+gpui: Support visual caret navigation, hit testing, and selection geometry for right-to-left and mixed-direction text.

@@ -23,7 +23,11 @@ pub(super) struct Editor {
     pub(super) value: Entity<String>,
     pub(super) focus_handle: FocusHandle,
     pub(super) cursor: usize,
+    visual_caret_x: Option<Pixels>,
     cursor_visible: bool,
+    last_lines: Vec<ShapedLine>,
+    last_bounds: Option<Bounds<Pixels>>,
+    last_line_height: Pixels,
     _blink_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -63,6 +67,7 @@ impl Editor {
                 cursor -= 1;
             }
             this.cursor = cursor;
+            this.visual_caret_x = None;
             cx.notify();
         });
 
@@ -70,7 +75,11 @@ impl Editor {
             value,
             focus_handle,
             cursor: 0,
+            visual_caret_x: None,
             cursor_visible: false,
+            last_lines: Vec::new(),
+            last_bounds: None,
+            last_line_height: px(1.),
             _blink_task: Task::ready(()),
             _subscriptions: vec![focus_sub, blur_sub, value_sub],
         }
@@ -116,59 +125,146 @@ impl Editor {
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
-        if self.cursor > 0 {
-            self.cursor = previous_boundary(&content, self.cursor);
-        }
+        (self.cursor, self.visual_caret_x) = self.visual_neighbor_position(&content, false);
         self.reset_blink(cx);
         cx.notify();
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
-        if self.cursor < content.len() {
-            self.cursor = next_boundary(&content, self.cursor);
-        }
+        (self.cursor, self.visual_caret_x) = self.visual_neighbor_position(&content, true);
         self.reset_blink(cx);
         cx.notify();
     }
 
+    fn visual_neighbor_from(
+        &self,
+        content: &str,
+        cursor: usize,
+        visual_x: Option<Pixels>,
+        toward_right: bool,
+    ) -> (usize, Option<Pixels>) {
+        let (line_index, offset_in_line) = cursor_line_and_offset(content, cursor);
+        let line_start = cursor - offset_in_line;
+        let line_end = content[line_start..]
+            .find('\n')
+            .map_or(content.len(), |offset| line_start + offset);
+        if let Some(line) = self.last_lines.get(line_index)
+            && line.text.as_ref() == &content[line_start..line_end]
+        {
+            let current_x = visual_x.unwrap_or_else(|| line.caret_x_for_index(offset_in_line));
+            if let Some((next, x)) =
+                line.visual_neighbor_for_caret(offset_in_line, current_x, toward_right)
+            {
+                return (line_start + next, Some(x));
+            }
+            let next = line.visual_neighbor_index(offset_in_line, toward_right);
+            if next != offset_in_line {
+                return (line_start + next, Some(line.caret_x_for_index(next)));
+            }
+            if (toward_right && offset_in_line != line.len())
+                || (!toward_right && offset_in_line != 0)
+            {
+                return (cursor, Some(current_x));
+            }
+        }
+        let next = if toward_right {
+            next_boundary(content, cursor)
+        } else {
+            previous_boundary(content, cursor)
+        };
+        (next, None)
+    }
+
+    fn visual_neighbor_position(
+        &self,
+        content: &str,
+        toward_right: bool,
+    ) -> (usize, Option<Pixels>) {
+        self.visual_neighbor_from(content, self.cursor, self.visual_caret_x, toward_right)
+    }
+
+    fn visual_deletion_range(&self, content: &str, toward_right: bool) -> Option<Range<usize>> {
+        let (line_index, offset_in_line) = cursor_line_and_offset(content, self.cursor);
+        let line_start = self.cursor - offset_in_line;
+        let line_end = content[line_start..]
+            .find('\n')
+            .map_or(content.len(), |offset| line_start + offset);
+        if let Some(line) = self.last_lines.get(line_index)
+            && line.text.as_ref() == &content[line_start..line_end]
+        {
+            let current_x = self
+                .visual_caret_x
+                .unwrap_or_else(|| line.caret_x_for_index(offset_in_line));
+            if let Some(range) =
+                line.adjacent_grapheme_range_for_caret(offset_in_line, current_x, toward_right)
+            {
+                return Some(line_start + range.start..line_start + range.end);
+            }
+            if line
+                .visual_neighbor_for_caret(offset_in_line, current_x, toward_right)
+                .is_some()
+            {
+                return None;
+            }
+            let next = line.visual_neighbor_index(offset_in_line, toward_right);
+            if next != offset_in_line {
+                return Some(
+                    line_start + next.min(offset_in_line)..line_start + next.max(offset_in_line),
+                );
+            }
+            let crosses_ltr_line = (toward_right && offset_in_line == line.len())
+                || (!toward_right && offset_in_line == 0);
+            if !crosses_ltr_line {
+                return None;
+            }
+        }
+        let next = if toward_right {
+            next_boundary(content, self.cursor)
+        } else {
+            previous_boundary(content, self.cursor)
+        };
+        (next != self.cursor).then(|| next.min(self.cursor)..next.max(self.cursor))
+    }
+
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = 0;
+        self.visual_caret_x = None;
         self.reset_blink(cx);
         cx.notify();
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = self.text(cx).len();
+        self.visual_caret_x = None;
         self.reset_blink(cx);
         cx.notify();
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
-        if self.cursor > 0 {
-            let prev = previous_boundary(&content, self.cursor);
-            let cursor = self.cursor;
+        if let Some(range) = self.visual_deletion_range(&content, false) {
             self.value.update(cx, |s, cx| {
-                s.drain(prev..cursor);
+                s.drain(range.clone());
                 cx.notify();
             });
-            self.cursor = prev;
+            self.cursor = range.start;
         }
+        self.visual_caret_x = None;
         self.reset_blink(cx);
         cx.notify();
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         let content = self.text(cx);
-        if self.cursor < content.len() {
-            let next = next_boundary(&content, self.cursor);
-            let cursor = self.cursor;
+        if let Some(range) = self.visual_deletion_range(&content, true) {
             self.value.update(cx, |s, cx| {
-                s.drain(cursor..next);
+                s.drain(range.clone());
                 cx.notify();
             });
+            self.cursor = range.start;
         }
+        self.visual_caret_x = None;
         self.reset_blink(cx);
         cx.notify();
     }
@@ -180,6 +276,7 @@ impl Editor {
             cx.notify();
         });
         self.cursor += 1;
+        self.visual_caret_x = None;
         self.reset_blink(cx);
         cx.notify();
     }
@@ -293,6 +390,7 @@ impl EntityInputHandler for Editor {
 
         let new_content = content[..range.start].to_owned() + new_text + &content[range.end..];
         self.cursor = range.start + new_text.len();
+        self.visual_caret_x = None;
         self.value.update(cx, |s, cx| {
             *s = new_content;
             cx.notify();
@@ -324,11 +422,33 @@ impl EntityInputHandler for Editor {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<Pixels>,
+        point: gpui::Point<Pixels>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let bounds = self.last_bounds?;
+        if !bounds.contains(&point) {
+            return None;
+        }
+        if self.text(cx).is_empty() {
+            return Some(0);
+        }
+        let line_height = self.last_line_height;
+        if self.last_lines.is_empty() || line_height <= px(0.) {
+            return None;
+        }
+
+        let line_index = (((point.y - bounds.top()) / line_height).floor() as usize)
+            .min(self.last_lines.len() - 1);
+        let mut line_start = 0;
+        for line in self.last_lines.iter().take(line_index) {
+            line_start += line.len() + 1;
+        }
+        let line = &self.last_lines[line_index];
+        let x = point.x - bounds.left();
+        let (index, caret_x) = line.closest_caret_stop_for_x(x);
+        self.visual_caret_x = Some(caret_x);
+        Some(line_start + index)
     }
 }
 
@@ -442,7 +562,9 @@ impl Element for EditorText {
         let cursor = if is_focused && cursor_visible && !is_placeholder {
             let (cursor_line, offset_in_line) = cursor_line_and_offset(&content, cursor_offset);
             let cursor_line = cursor_line.min(lines.len().saturating_sub(1));
-            let cursor_x = lines[cursor_line].x_for_index(offset_in_line);
+            let cursor_x = editor
+                .visual_caret_x
+                .unwrap_or_else(|| lines[cursor_line].caret_x_for_index(offset_in_line));
             Some(fill(
                 Bounds::new(
                     point(
@@ -464,6 +586,12 @@ impl Element for EditorText {
         } else {
             None
         };
+
+        self.editor.update(cx, |editor, _| {
+            editor.last_lines = lines.clone();
+            editor.last_bounds = Some(bounds);
+            editor.last_line_height = line_height;
+        });
 
         EditorTextPrepaint { lines, cursor }
     }

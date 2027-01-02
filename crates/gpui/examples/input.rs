@@ -8,7 +8,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, ClipboardKind, Context, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId,
-    Hsla, KeyBinding, Keystroke, LayoutId, LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Hsla, KeyBinding, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
     UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, black, div, fill,
     hsla, opaque_grey, point, prelude::*, px, relative, rgb, rgba, size, white, yellow,
@@ -47,6 +47,7 @@ struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<InputLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    visual_caret_x: Option<Pixels>,
     is_selecting: bool,
 }
 
@@ -57,27 +58,31 @@ struct InputLine {
 
 impl TextInput {
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        let (offset, caret_x) = if self.selected_range.is_empty() {
+            self.visual_neighbor_position(false)
         } else {
-            self.move_to(self.selected_range.start, window, cx)
-        }
+            self.visual_selection_edge(false)
+        };
+        self.move_to_with_visual_x(offset, caret_x, window, cx);
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
+        let (offset, caret_x) = if self.selected_range.is_empty() {
+            self.visual_neighbor_position(true)
         } else {
-            self.move_to(self.selected_range.end, window, cx)
-        }
+            self.visual_selection_edge(true)
+        };
+        self.move_to_with_visual_x(offset, caret_x, window, cx);
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        let (offset, caret_x) = self.visual_neighbor_position(false);
+        self.select_to_with_visual_x(offset, caret_x, window, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+        let (offset, caret_x) = self.visual_neighbor_position(true);
+        self.select_to_with_visual_x(offset, caret_x, window, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -95,24 +100,24 @@ impl TextInput {
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
+            let Some(range) = self.visual_deletion_range(false) else {
                 window.play_system_bell();
                 return;
-            }
-            self.select_to(prev, window, cx)
+            };
+            self.selected_range = range;
+            self.selection_reversed = false;
         }
         self.replace_text_in_range(None, "", window, cx)
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
+            let Some(range) = self.visual_deletion_range(true) else {
                 window.play_system_bell();
                 return;
-            }
-            self.select_to(next, window, cx)
+            };
+            self.selected_range = range;
+            self.selection_reversed = false;
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -126,10 +131,11 @@ impl TextInput {
         self.is_selecting = true;
         window.request_virtual_keyboard();
 
+        let (offset, caret_x) = self.caret_for_mouse_position(event.position);
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to_with_visual_x(offset, Some(caret_x), window, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx)
+            self.move_to_with_visual_x(offset, Some(caret_x), window, cx)
         }
     }
 
@@ -144,7 +150,8 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let (offset, caret_x) = self.caret_for_mouse_position(event.position);
+            self.select_to_with_visual_x(offset, Some(caret_x), window, cx);
         }
     }
 
@@ -186,8 +193,19 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.move_to_with_visual_x(offset, None, window, cx);
+    }
+
+    fn move_to_with_visual_x(
+        &mut self,
+        offset: usize,
+        visual_x: Option<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.visual_caret_x = visual_x;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -200,25 +218,141 @@ impl TextInput {
         }
     }
 
-    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+    fn visual_neighbor_from(
+        &self,
+        cursor: usize,
+        visual_x: Option<Pixels>,
+        toward_right: bool,
+    ) -> (usize, Option<Pixels>) {
+        if let Some(line) = self.last_layout.as_ref().map(|line| &line.shaped)
+            && line.text == self.content
+        {
+            let current_x = visual_x.unwrap_or_else(|| line.caret_x_for_index(cursor));
+            if let Some((offset, x)) =
+                line.visual_neighbor_for_caret(cursor, current_x, toward_right)
+            {
+                return (offset, Some(x));
+            }
+            let offset = line.visual_neighbor_index(cursor, toward_right);
+            if offset != cursor {
+                return (offset, Some(line.caret_x_for_index(offset)));
+            }
+            return (cursor, Some(current_x));
+        }
+        let offset = if toward_right {
+            self.next_boundary(cursor)
+        } else {
+            self.previous_boundary(cursor)
+        };
+        (offset, None)
+    }
+
+    fn visual_neighbor_position(&self, toward_right: bool) -> (usize, Option<Pixels>) {
+        self.visual_neighbor_from(self.cursor_offset(), self.visual_caret_x, toward_right)
+    }
+
+    fn visual_deletion_range(&self, toward_right: bool) -> Option<Range<usize>> {
+        let cursor = self.cursor_offset();
+        if let Some(line) = self.last_layout.as_ref().map(|line| &line.shaped)
+            && line.text == self.content
+        {
+            let current_x = self
+                .visual_caret_x
+                .unwrap_or_else(|| line.caret_x_for_index(cursor));
+            if let Some(range) =
+                line.adjacent_grapheme_range_for_caret(cursor, current_x, toward_right)
+            {
+                return Some(range);
+            }
+            if line
+                .visual_neighbor_for_caret(cursor, current_x, toward_right)
+                .is_some()
+            {
+                return None;
+            }
+            let next = line.visual_neighbor_index(cursor, toward_right);
+            return (next != cursor).then(|| next.min(cursor)..next.max(cursor));
+        }
+        let next = if toward_right {
+            self.next_boundary(cursor)
+        } else {
+            self.previous_boundary(cursor)
+        };
+        (next != cursor).then(|| next.min(cursor)..next.max(cursor))
+    }
+
+    fn visual_selection_edge(&self, toward_right: bool) -> (usize, Option<Pixels>) {
+        let Some(line) = self
+            .last_layout
+            .as_ref()
+            .map(|line| &line.shaped)
+            .filter(|line| line.text == self.content)
+        else {
+            return (
+                if toward_right {
+                    self.selected_range.end
+                } else {
+                    self.selected_range.start
+                },
+                None,
+            );
+        };
+        let spans = selection_spans(line, self.selected_range.clone());
+        let edge_x = if toward_right {
+            spans
+                .iter()
+                .map(|span| span.end)
+                .max_by(|a, b| a.partial_cmp(b).unwrap())
+        } else {
+            spans
+                .iter()
+                .map(|span| span.start)
+                .min_by(|a, b| a.partial_cmp(b).unwrap())
+        }
+        .unwrap_or_else(|| {
+            if toward_right {
+                line.caret_x_for_index(self.selected_range.end)
+            } else {
+                line.caret_x_for_index(self.selected_range.start)
+            }
+        });
+        let (offset, caret_x) = line.closest_caret_stop_for_x(edge_x);
+        (offset, Some(caret_x))
+    }
+
+    fn caret_for_mouse_position(&self, position: Point<Pixels>) -> (usize, Pixels) {
         if self.content.is_empty() {
-            return 0;
+            return (0, Pixels::ZERO);
         }
 
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
         else {
-            return 0;
+            return (0, Pixels::ZERO);
         };
         if position.y < bounds.top() {
-            return 0;
+            return (0, line.shaped.caret_x_for_index(0));
         }
         if position.y > bounds.bottom() {
-            return self.content.len();
+            return (
+                self.content.len(),
+                line.shaped.caret_x_for_index(self.content.len()),
+            );
         }
-        line.shaped.closest_index_for_x(position.x - bounds.left())
+        line.shaped
+            .closest_caret_stop_for_x(position.x - bounds.left())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.select_to_with_visual_x(offset, None, window, cx);
+    }
+
+    fn select_to_with_visual_x(
+        &mut self,
+        offset: usize,
+        visual_x: Option<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -228,6 +362,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.visual_caret_x = visual_x;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -292,6 +427,7 @@ impl TextInput {
         self.marked_range = None;
         self.last_layout = None;
         self.last_bounds = None;
+        self.visual_caret_x = None;
         self.is_selecting = false;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -367,6 +503,7 @@ impl EntityInputHandler for TextInput {
     ) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.visual_caret_x = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -413,6 +550,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
+        self.visual_caret_x = None;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -451,6 +589,7 @@ impl EntityInputHandler for TextInput {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        self.visual_caret_x = None;
 
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -470,11 +609,11 @@ impl EntityInputHandler for TextInput {
         let InputLine { shaped, font } = self.last_layout.as_ref()?;
         // An IME can request bounds after changing the text, before the next paint.
         let refreshed_layout;
-        let layout: &LineLayout = if shaped.text == self.content {
+        let layout: &ShapedLine = if shaped.text == self.content {
             shaped
         } else {
             let runs = self.text_runs(self.content.len(), font.clone(), black());
-            refreshed_layout = window.text_system().layout_line(
+            refreshed_layout = window.text_system().shape_line(
                 self.content.clone(),
                 shaped.font_size,
                 &runs,
@@ -483,15 +622,13 @@ impl EntityInputHandler for TextInput {
             &refreshed_layout
         };
         let range = self.range_from_utf16(&range_utf16);
+        // Mixed-direction ranges can be disjoint; report the box around them.
+        let spans = selection_spans(layout, range);
+        let start = spans.iter().map(|span| span.start).reduce(Pixels::min)?;
+        let end = spans.iter().map(|span| span.end).reduce(Pixels::max)?;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(bounds.left() + start, bounds.top()),
+            point(bounds.left() + end, bounds.bottom()),
         ))
     }
 
@@ -500,10 +637,38 @@ impl EntityInputHandler for TextInput {
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, bounds, window, cx)
+        if self.content.is_empty() {
+            return vec![Bounds::new(bounds.origin, size(px(0.), bounds.size.height))];
+        }
+
+        let Some(InputLine { shaped, font }) = self.last_layout.as_ref() else {
+            return Vec::new();
+        };
+        // An IME can request selection geometry after changing the text, before paint.
+        let refreshed_layout;
+        let layout: &ShapedLine = if shaped.text == self.content {
+            shaped
+        } else {
+            let runs = self.text_runs(self.content.len(), font.clone(), black());
+            refreshed_layout = window.text_system().shape_line(
+                self.content.clone(),
+                shaped.font_size,
+                &runs,
+                None,
+            );
+            &refreshed_layout
+        };
+        let range = self.range_from_utf16(&range_utf16);
+        selection_spans(layout, range)
             .into_iter()
+            .map(|span| {
+                Bounds::from_corners(
+                    point(bounds.left() + span.start, bounds.top()),
+                    point(bounds.left() + span.end, bounds.bottom()),
+                )
+            })
             .collect()
     }
 
@@ -519,9 +684,23 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let (utf8_index, caret_x) = last_layout.closest_caret_stop_for_x(line_point.x);
+        self.visual_caret_x = Some(caret_x);
         Some(self.offset_to_utf16(utf8_index))
     }
+}
+
+/// The visual x spans covering a byte range, in either text direction.
+fn selection_spans(line: &ShapedLine, range: Range<usize>) -> Vec<Range<Pixels>> {
+    if !range.is_empty()
+        && let Some(spans) = line.bidi_x_ranges_for_range(range.clone())
+        && !spans.is_empty()
+    {
+        return spans;
+    }
+    let start = line.caret_x_for_index(range.start);
+    let end = line.caret_x_for_index(range.end);
+    vec![start.min(end)..start.max(end)]
 }
 
 struct TextElement {
@@ -531,7 +710,7 @@ struct TextElement {
 struct PrepaintState {
     line: Option<InputLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selection: Vec<PaintQuad>,
 }
 
 impl Element for TextElement {
@@ -587,10 +766,16 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = if line.text == input.content {
+            input
+                .visual_caret_x
+                .unwrap_or_else(|| line.caret_x_for_index(cursor))
+        } else {
+            line.caret_x_for_index(cursor)
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (
-                None,
+                Vec::new(),
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top()),
@@ -600,22 +785,19 @@ impl Element for TextElement {
                 )),
             )
         } else {
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
+            let quads = selection_spans(&line, selected_range)
+                .into_iter()
+                .map(|span| {
+                    fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + span.start, bounds.top()),
+                            point(bounds.left() + span.end, bounds.bottom()),
                         ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    rgba(0x3311ff30),
-                )),
-                None,
-            )
+                        rgba(0x3311ff30),
+                    )
+                })
+                .collect();
+            (quads, None)
         };
         PrepaintState {
             line: Some(InputLine { shaped: line, font }),
@@ -640,7 +822,7 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        for selection in prepaint.selection.drain(..) {
             window.paint_quad(selection)
         }
         let layout = prepaint.line.take().unwrap();
@@ -821,6 +1003,7 @@ fn run_example() {
                     marked_range: None,
                     last_layout: None,
                     last_bounds: None,
+                    visual_caret_x: None,
                     is_selecting: false,
                 });
                 cx.new(|cx| InputExample {
@@ -891,8 +1074,154 @@ mod tests {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            visual_caret_x: None,
             is_selecting: false,
         }
+    }
+
+    #[gpui::test]
+    fn horizontal_keyboard_navigation_follows_visual_rtl_order(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| input("אבג", cx));
+        window
+            .update(cx, |input, window, cx| {
+                let style = window.text_style();
+                let font = style.font();
+                let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+                let shaped = window.text_system().shape_line(
+                    input.content.clone(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &runs,
+                    None,
+                );
+                input.last_layout = Some(InputLine { shaped, font });
+
+                input.move_to(0, window, cx);
+                input.left(&Left, window, cx);
+                assert_eq!(input.cursor_offset(), 2);
+                input.right(&Right, window, cx);
+                assert_eq!(input.cursor_offset(), 0);
+
+                input.selected_range = 0..4;
+                input.selection_reversed = false;
+                input.visual_caret_x = None;
+                input.left(&Left, window, cx);
+                assert_eq!(input.cursor_offset(), 4);
+                input.selected_range = 0..4;
+                input.selection_reversed = false;
+                input.right(&Right, window, cx);
+                assert_eq!(input.cursor_offset(), 0);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn mixed_direction_keyboard_navigation_preserves_caret_affinity(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| input("a אב b", cx));
+        window
+            .update(cx, |input, window, cx| {
+                let style = window.text_style();
+                let font = style.font();
+                let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+                let shaped = window.text_system().shape_line(
+                    input.content.clone(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &runs,
+                    None,
+                );
+                input.last_layout = Some(InputLine { shaped, font });
+                let line = input.last_layout.as_ref().unwrap().shaped.clone();
+                input.move_to(0, window, cx);
+
+                let mut expected = Vec::new();
+                let mut caret = (0, line.caret_x_for_index(0));
+                while let Some(next) = line.visual_neighbor_for_caret(caret.0, caret.1, true) {
+                    expected.push(next);
+                    caret = next;
+                    assert!(
+                        expected.len() < 32,
+                        "visual caret navigation must terminate"
+                    );
+                }
+                assert!(expected.iter().enumerate().any(|(index, stop)| {
+                    expected
+                        .iter()
+                        .skip(index + 1)
+                        .any(|other| stop.0 == other.0 && stop.1 != other.1)
+                }));
+
+                for (expected_offset, expected_x) in &expected {
+                    input.right(&Right, window, cx);
+                    assert_eq!(input.cursor_offset(), *expected_offset);
+                    assert_eq!(input.visual_caret_x, Some(*expected_x));
+                }
+                let initial_caret = (0, line.caret_x_for_index(0));
+                let mut expected_left = Vec::new();
+                let mut caret = *expected.last().expect("the line has visual caret stops");
+                while let Some(previous) = line.visual_neighbor_for_caret(caret.0, caret.1, false) {
+                    expected_left.push(previous);
+                    caret = previous;
+                    assert!(
+                        expected_left.len() < 32,
+                        "visual caret navigation must terminate"
+                    );
+                }
+                for (expected_offset, expected_x) in expected_left {
+                    input.left(&Left, window, cx);
+                    assert_eq!(input.cursor_offset(), expected_offset);
+                    assert_eq!(input.visual_caret_x, Some(expected_x));
+                }
+                input.left(&Left, window, cx);
+                assert_eq!(input.cursor_offset(), initial_caret.0);
+                assert_eq!(input.visual_caret_x, Some(initial_caret.1));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn mixed_direction_deletion_removes_the_adjacent_visual_grapheme(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| input("a אב b", cx));
+        window
+            .update(cx, |input, window, cx| {
+                let style = window.text_style();
+                let font = style.font();
+                let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+                let shaped = window.text_system().shape_line(
+                    input.content.clone(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &runs,
+                    None,
+                );
+                input.last_layout = Some(InputLine { shaped, font });
+                let line = input.last_layout.as_ref().unwrap().shaped.clone();
+                let after_ltr_space = line
+                    .visual_neighbor_for_caret(1, line.caret_x_for_index(1), true)
+                    .expect("the space has a visual trailing caret");
+                assert_eq!(after_ltr_space.0, 2);
+
+                input.move_to_with_visual_x(2, Some(after_ltr_space.1), window, cx);
+                input.delete(&Delete, window, cx);
+                assert_eq!(input.content, "a א b");
+
+                input.content = "a אב b".into();
+                let style = window.text_style();
+                let font = style.font();
+                let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+                let shaped = window.text_system().shape_line(
+                    input.content.clone(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &runs,
+                    None,
+                );
+                input.last_layout = Some(InputLine { shaped, font });
+                let line = input.last_layout.as_ref().unwrap().shaped.clone();
+                let after_ltr_space = line
+                    .visual_neighbor_for_caret(1, line.caret_x_for_index(1), true)
+                    .expect("the space has a visual trailing caret");
+                input.move_to_with_visual_x(2, Some(after_ltr_space.1), window, cx);
+                input.backspace(&Backspace, window, cx);
+                assert_eq!(input.content, "aאב b");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -970,6 +1299,58 @@ mod tests {
         );
         assert!(painted_caret.left() > input_bounds.left());
         assert_eq!(composing_caret, Some(painted_caret));
+    }
+
+    #[gpui::test]
+    fn mixed_direction_selection_collapses_to_visual_edges(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| input("a אב b", cx));
+        window
+            .update(cx, |input, window, cx| {
+                let style = window.text_style();
+                let font = style.font();
+                let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+                let shaped = window.text_system().shape_line(
+                    input.content.clone(),
+                    style.font_size.to_pixels(window.rem_size()),
+                    &runs,
+                    None,
+                );
+                input.last_layout = Some(InputLine { shaped, font });
+                input.selected_range = 0..4;
+                input.selection_reversed = false;
+                input.visual_caret_x = None;
+
+                input.left(&Left, window, cx);
+                assert_eq!(input.cursor_offset(), 0);
+                input.selected_range = 0..4;
+                input.selection_reversed = false;
+                input.visual_caret_x = None;
+                input.right(&Right, window, cx);
+                assert_eq!(input.cursor_offset(), 2);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn mixed_direction_native_selection_keeps_disjoint_bounds(cx: &mut TestAppContext) {
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("a אב b", cx));
+        cx.run_frame();
+        view.update_in(&mut cx, |input, window, cx| {
+            let style = window.text_style();
+            let font = style.font();
+            let runs = input.text_runs(input.content.len(), font.clone(), style.color);
+            let shaped = window.text_system().shape_line(
+                input.content.clone(),
+                style.font_size.to_pixels(window.rem_size()),
+                &runs,
+                None,
+            );
+            input.last_layout = Some(InputLine { shaped, font });
+            let bounds = input.last_bounds.expect("input was painted");
+            let rectangles = input.selection_bounds_for_range(0..3, bounds, window, cx);
+            assert_eq!(rectangles.len(), 2);
+            assert!(rectangles[0].right() < rectangles[1].left());
+        });
     }
 
     #[gpui::test]

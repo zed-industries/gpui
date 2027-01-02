@@ -44,6 +44,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_bidi::{Direction, get_base_direction_full};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// An opaque identifier for a specific font.
@@ -1972,5 +1973,93 @@ mod baseline_offset_tests {
         // Text is painted on the baseline of its layout.
         let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
         assert_eq!(layout.baseline_offset(line_height), baseline);
+    }
+}
+
+/// The natural reading direction of a piece of text, inferred from its first
+/// strong directional character according to the Unicode Bidirectional Algorithm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    /// Left-to-right, including text with no strong directional character.
+    #[default]
+    LeftToRight,
+    /// Right-to-left.
+    RightToLeft,
+}
+
+/// Returns the natural reading direction of `text`, based on its first strong
+/// directional character. Numbers, punctuation, and whitespace do not determine
+/// the direction. Text without a strong directional character defaults to LTR.
+pub fn natural_text_direction(text: &str) -> TextDirection {
+    match get_base_direction_full(text) {
+        Direction::Rtl => TextDirection::RightToLeft,
+        Direction::Ltr | Direction::Mixed => TextDirection::LeftToRight,
+    }
+}
+
+#[cfg(test)]
+mod text_direction_tests {
+    use super::*;
+
+    #[test]
+    fn natural_direction_ignores_strong_characters_inside_isolates() {
+        assert_eq!(
+            natural_text_direction("\u{2066}العربية\u{2069} English"),
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            natural_text_direction("\u{2067}English\u{2069} العربية"),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(
+            natural_text_direction("\u{2068}العربية\u{2069}abc"),
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            natural_text_direction("\u{2066}English\u{2069}العربية"),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(
+            natural_text_direction("\u{2067}123\u{2069}"),
+            TextDirection::LeftToRight
+        );
+    }
+
+    #[test]
+    fn natural_direction_skips_neutral_paragraphs() {
+        assert_eq!(
+            natural_text_direction("\nالعربية"),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(
+            natural_text_direction("\nEnglish"),
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            natural_text_direction("\n123\nעברית"),
+            TextDirection::RightToLeft
+        );
+    }
+
+    #[test]
+    fn natural_direction_uses_first_strong_character() {
+        assert_eq!(
+            natural_text_direction("العربية"),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(natural_text_direction("עברית"), TextDirection::RightToLeft);
+        assert_eq!(
+            natural_text_direction("English العربية"),
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            natural_text_direction("123 العربية"),
+            TextDirection::RightToLeft
+        );
+        assert_eq!(natural_text_direction("123"), TextDirection::LeftToRight);
+        assert_eq!(
+            natural_text_direction("— العربية"),
+            TextDirection::RightToLeft
+        );
     }
 }
