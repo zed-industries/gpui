@@ -998,10 +998,7 @@ impl CosmicTextSystemState {
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
 
-        let subpixel_offset = Vector::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
-        );
+        let subpixel_offset = glyph_subpixel_offset(params);
 
         let mut scaler = self
             .swash_scale_context
@@ -1805,6 +1802,15 @@ fn order_runs_in_rtl_words(line: &mut ShapeLine) {
     }
 }
 
+fn glyph_subpixel_offset(params: &RenderGlyphParams) -> Vector {
+    // `subpixel_variant` is quantized in device pixels, and swash rasterizes at
+    // `font_size * scale_factor`, so the offset must not be scaled again.
+    Vector::new(
+        params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+        params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1939,6 +1945,31 @@ mod tests {
         let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
         Ok(text_system)
+    }
+
+    #[test]
+    fn glyph_subpixel_offset_is_in_device_pixels() {
+        let mut params = RenderGlyphParams {
+            font_id: fid(0),
+            glyph_id: GlyphId(0),
+            font_size: gpui::px(16.0),
+            subpixel_variant: point(2, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        assert_eq!(glyph_subpixel_offset(&params).x, 0.5);
+        assert_eq!(glyph_subpixel_offset(&params).y, 0.0);
+
+        params.subpixel_variant = point(3, 0);
+        assert_eq!(glyph_subpixel_offset(&params).x, 0.75);
+
+        params.subpixel_variant = point(2, 0);
+        params.scale_factor = 2.0;
+        assert_eq!(glyph_subpixel_offset(&params).x, 0.5);
+        params.scale_factor = 0.0;
+        assert_eq!(glyph_subpixel_offset(&params).x, 0.5);
     }
 
     #[test]
