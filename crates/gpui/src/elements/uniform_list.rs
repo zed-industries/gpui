@@ -9,7 +9,8 @@ use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
     LayoutId, ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement,
-    Styled, Window, element::ElementBox, geometry::PrecisePixels, point, size,
+    Styled, Window, element::ElementBox, geometry::PrecisePixels, point, px, size,
+    util::round_stroke_to_device_pixel,
 };
 use smallvec::SmallVec;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
@@ -332,14 +333,19 @@ impl Element for UniformList {
         let style = self
             .interactivity
             .compute_style(global_id, None, window, cx);
-        let border = style.border_widths.to_pixels(window.rem_size());
+        let scale_factor = window.scale_factor();
+        let border = style
+            .border_widths
+            .to_pixels(window.rem_size())
+            .map(|width| px(round_stroke_to_device_pixel(width.0, scale_factor) / scale_factor));
         let padding = window.element_padding();
 
-        let padded_bounds = Bounds::from_corners(
+        let mut padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
             bounds.bottom_right()
                 - point(border.right + padding.right, border.bottom + padding.bottom),
         );
+        padded_bounds.size = padded_bounds.size.map(|extent| extent.max(Pixels::ZERO));
 
         let can_scroll_horizontally = matches!(
             self.horizontal_sizing_behavior,
@@ -1146,5 +1152,66 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn collapsed_viewport_only_requests_valid_rows(cx: &mut TestAppContext) {
+        struct CollapsedList {
+            handle: UniformListScrollHandle,
+            calls: Rc<RefCell<Vec<std::ops::Range<usize>>>>,
+            flipped: bool,
+            border: Pixels,
+            row_height: Pixels,
+        }
+
+        impl Render for CollapsedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let items = [(); 10];
+                let calls = self.calls.clone();
+                let row_height = self.row_height;
+                uniform_list("collapsed-list", items.len(), move |range, _, _| {
+                    calls.borrow_mut().push(range.clone());
+                    items[range]
+                        .iter()
+                        .map(|_| crate::div().h(row_height).w_full())
+                        .collect()
+                })
+                .h(px(0.))
+                .border_t(self.border)
+                .border_b(self.border)
+                .border_color(crate::black())
+                .track_scroll(&self.handle)
+                .y_flipped(self.flipped)
+            }
+        }
+
+        for (scale, border, row_height) in [(1., 1.5, 1.), (2., 1.25, 0.5)] {
+            for flipped in [false, true] {
+                let mut window = cx.add_empty_window();
+                window.update(|window, _| window.set_scale_factor(scale));
+                let handle = UniformListScrollHandle::new();
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let mut draw = || {
+                    window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                        cx.new(|_| CollapsedList {
+                            handle: handle.clone(),
+                            calls: calls.clone(),
+                            flipped,
+                            border: px(border),
+                            row_height: px(row_height),
+                        })
+                        .into_any_element()
+                    });
+                };
+
+                handle.scroll_to_item(5, ScrollStrategy::Top);
+                draw();
+                handle.scroll_to_bottom();
+                draw();
+                let calls = calls.borrow();
+                assert_eq!(calls.iter().filter(|range| range.is_empty()).count(), 2);
+                assert!(calls.iter().all(|range| range.end <= 10));
+            }
+        }
     }
 }

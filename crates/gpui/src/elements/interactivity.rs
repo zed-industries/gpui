@@ -3675,13 +3675,14 @@ impl UniformChildBounds {
 
     pub(super) fn visible_rows(self, offset: PrecisePixels) -> Range<usize> {
         let height = PrecisePixels::from(self.first.size.height);
-        if height <= PrecisePixels::ZERO {
+        if height <= PrecisePixels::ZERO || self.viewport_height <= Pixels::ZERO {
             return 0..0;
         }
         let top = -offset;
         let start = ((top - PrecisePixels::from(self.padding_top)) / height).floor() as usize;
         let end = ((top + PrecisePixels::from(self.viewport_height)) / height).ceil() as usize;
-        start..end.min(self.count)
+        let end = end.min(self.count);
+        start.min(end)..end
     }
 
     fn flip_index(self, index: usize) -> usize {
