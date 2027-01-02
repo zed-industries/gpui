@@ -11,13 +11,13 @@ use std::{
     ops::Range,
     rc::Rc,
 };
-use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
-    UI::{
-        Input::KeyboardAndMouse::{GetCapture, VK_F8},
-        WindowsAndMessaging::*,
+use windows::{
+    Win32::{
+        Foundation::{LPARAM, POINT, WPARAM},
+        Graphics::Gdi::ClientToScreen,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
+    core::w,
 };
 
 #[test]
@@ -224,7 +224,7 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 .input_handler
                 .set(Some(PlatformInputHandler::new(
                     cx.clone(),
-                    Box::new(Commit(send)),
+                    Box::new(Commit::new(send)),
                 )));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
@@ -249,17 +249,289 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct Commit(mpsc::UnboundedSender<String>);
+#[test]
+fn handled_keys_end_a_dead_key_as_windows_does() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let results = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let _layout = GermanLayout::activate();
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit::new(send.clone())),
+                )));
+            // The app handles every key except the dead key and E.
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                let propagate = match event {
+                    PlatformInput::KeyDown(event)
+                        if !["´", "e"].contains(&&*event.keystroke.key) =>
+                    {
+                        let _ = send.unbounded_send(event.keystroke.key);
+                        false
+                    }
+                    _ => true,
+                };
+                DispatchEventResult {
+                    propagate,
+                    default_prevented: false,
+                }
+            })));
+
+            let mut results = Vec::new();
+            for key in [VK_BACK, VK_RETURN, VK_ESCAPE, VK_TAB, VK_LEFT, VK_J] {
+                for key in [VK_OEM_6, key, VK_E] {
+                    // SAFETY: The messages target a live test HWND and carry only values.
+                    // The scan code comes from the active layout.
+                    unsafe {
+                        let scan_code = MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC);
+                        let down = LPARAM((1 | (scan_code << 16)) as isize);
+                        PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0.into()), down).unwrap();
+                    }
+                }
+                let mut result = Vec::new();
+                while !result.last().is_some_and(|text| text == "e" || text == "é") {
+                    let timeout = cx
+                        .background_executor()
+                        .timer(std::time::Duration::from_secs(10));
+                    futures::select! {
+                        text = received.next().fuse() => result.extend(text),
+                        _ = timeout.fuse() => break,
+                    }
+                }
+                results.push(result.join(" "));
+            }
+            results
+        },
+    )?;
+    assert_eq!(
+        results,
+        [
+            "´ backspace e",
+            "´ enter e",
+            "´ escape e",
+            "´ tab e",
+            "left é",
+            "j e"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn handled_dead_key_does_not_become_pending() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let results = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let _layout = GermanLayout::activate();
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit::new(send.clone())),
+                )));
+            let unhandled_dead_keys = Rc::new(Cell::new(0usize));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let unhandled_dead_keys = unhandled_dead_keys.clone();
+                move |event| {
+                    let propagate = match event {
+                        PlatformInput::KeyDown(event) if event.keystroke.key == "´" => {
+                            let remaining = unhandled_dead_keys.get();
+                            if remaining > 0 {
+                                unhandled_dead_keys.set(remaining - 1);
+                                true
+                            } else {
+                                let _ = send.unbounded_send("handled ´".into());
+                                false
+                            }
+                        }
+                        _ => true,
+                    };
+                    DispatchEventResult {
+                        propagate,
+                        default_prevented: false,
+                    }
+                }
+            })));
+
+            let post = |key: VIRTUAL_KEY| {
+                // SAFETY: The messages target a live test HWND and carry only values.
+                unsafe {
+                    let scan_code = MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC);
+                    let down = LPARAM((1 | (scan_code << 16)) as isize);
+                    PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0.into()), down).unwrap();
+                }
+            };
+
+            let mut results = Vec::new();
+            // Case 1: no dead key pending, app handles the dead key itself.
+            // Case 2: dead key pending, app handles a second dead key press.
+            for arm_first in [false, true] {
+                if arm_first {
+                    unhandled_dead_keys.set(1);
+                    post(VK_OEM_6);
+                }
+                post(VK_OEM_6);
+                post(VK_E);
+                let mut result = Vec::new();
+                while !result.last().is_some_and(|text| text == "e" || text == "é") {
+                    let timeout = cx
+                        .background_executor()
+                        .timer(std::time::Duration::from_secs(10));
+                    futures::select! {
+                        text = received.next().fuse() => result.extend(text),
+                        _ = timeout.fuse() => break,
+                    }
+                }
+                results.push(result.join(" "));
+            }
+            results
+        },
+    )?;
+    assert_eq!(results, ["handled ´ e", "handled ´ e"]);
+    Ok(())
+}
+
+#[test]
+fn closing_the_window_on_a_pending_accent_skips_the_following_key() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let events = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let _layout = GermanLayout::activate();
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut received) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit::closing(send.clone())),
+                )));
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                let propagate = match event {
+                    PlatformInput::KeyDown(event) if event.keystroke.key == "enter" => {
+                        let _ = send.unbounded_send(event.keystroke.key);
+                        false
+                    }
+                    _ => true,
+                };
+                DispatchEventResult {
+                    propagate,
+                    default_prevented: false,
+                }
+            })));
+
+            for key in [VK_OEM_6, VK_RETURN] {
+                // SAFETY: The messages target a live test HWND and carry only values.
+                unsafe {
+                    let scan_code = MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC);
+                    let down = LPARAM((1 | (scan_code << 16)) as isize);
+                    PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0.into()), down).unwrap();
+                }
+            }
+
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(10));
+            let mut events = Vec::new();
+            futures::select! {
+                text = received.next().fuse() => events.extend(text),
+                _ = timeout.fuse() => {}
+            }
+            while let Ok(text) = received.try_recv() {
+                events.push(text);
+            }
+            events
+        },
+    )?;
+    assert_eq!(events, ["´"]);
+    Ok(())
+}
+
+/// Makes the German layout, where VK_OEM_6 is a dead acute accent, active on this thread.
+struct GermanLayout {
+    previous: HKL,
+    loaded: Option<HKL>,
+}
+
+impl GermanLayout {
+    fn activate() -> Self {
+        // SAFETY: The list is writable, and the layout name is a static string.
+        unsafe {
+            let previous = GetKeyboardLayout(0);
+            let mut installed = vec![HKL::default(); GetKeyboardLayoutList(None) as usize];
+            GetKeyboardLayoutList(Some(&mut installed));
+            let layout = LoadKeyboardLayoutW(w!("00000407"), KLF_NOTELLSHELL).unwrap();
+            let this = Self {
+                previous,
+                loaded: (!installed.contains(&layout)).then_some(layout),
+            };
+            ActivateKeyboardLayout(layout, Default::default()).unwrap();
+            this
+        }
+    }
+}
+
+impl Drop for GermanLayout {
+    fn drop(&mut self) {
+        // SAFETY: Both handles came from Windows, and only a layout loaded here is unloaded.
+        unsafe {
+            let _ = ActivateKeyboardLayout(self.previous, Default::default());
+            if let Some(layout) = self.loaded {
+                let _ = UnloadKeyboardLayout(layout);
+            }
+        }
+    }
+}
+
+struct Commit {
+    send: mpsc::UnboundedSender<String>,
+    close_on_commit: bool,
+}
+
+impl Commit {
+    fn new(send: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            send,
+            close_on_commit: false,
+        }
+    }
+
+    fn closing(send: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            send,
+            close_on_commit: true,
+        }
+    }
+}
 
 impl InputHandler for Commit {
     fn replace_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut App,
     ) {
-        let _ = self.0.unbounded_send(text.into());
+        let _ = self.send.unbounded_send(text.into());
+        if self.close_on_commit {
+            window.remove_window();
+        }
     }
     fn selected_text_range(
         &mut self,
