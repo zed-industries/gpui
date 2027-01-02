@@ -1182,7 +1182,9 @@ impl StateInner {
         }
         rendered_height += padding.bottom;
         let reached_end = scroll_top.item_ix + item_layouts.len() == self.items.summary().count;
-        let at_bottom = reached_end
+        let measured_to_end =
+            scroll_top.item_ix + measured_items.len() == self.items.summary().count;
+        let at_bottom = measured_to_end
             && rendered_height + reveal_space - scroll_top.offset_in_item
                 <= available_height + px(1.);
 
@@ -1799,6 +1801,27 @@ mod test {
         state.scroll_to(list_offset(16, 0.));
         draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_resumes_when_the_last_row_starts_at_the_bottom(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        for overdraw in [1., 500.] {
+            let state = ListState::new(10, crate::ListAlignment::Top, px(overdraw));
+            state.set_follow_mode(FollowMode::Tail);
+            let row = |ix: usize| div().h(px(if ix == 9 { 0. } else { 50. })).into_any();
+            draw_list(&state, 200., row, cx);
+            state.scroll_to(list_offset(5, 0.));
+            assert!(!state.is_following_tail(), "overdraw {overdraw}");
+
+            draw_list(&state, 200., row, cx);
+            assert_eq!(
+                state.logical_scroll_top(),
+                list_offset(5, 0.),
+                "overdraw {overdraw}"
+            );
+            assert!(state.is_following_tail(), "overdraw {overdraw}");
+        }
     }
 
     #[gpui::test]
