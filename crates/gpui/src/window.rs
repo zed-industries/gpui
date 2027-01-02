@@ -1232,6 +1232,8 @@ pub struct Window {
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     viewport_size: Size<Pixels>,
+    /// The frame mode the last drawn frame shows.
+    frame_mode: FrameMode,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
@@ -1635,6 +1637,26 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+/// Window states that change how a window draws its frame. X11 and Wayland
+/// report a change to them as a move when the window's size stays the same,
+/// and X11 changes its tiled edges without reporting anything.
+#[derive(Clone, Copy, PartialEq)]
+struct FrameMode {
+    maximized: bool,
+    fullscreen: bool,
+    decorations: Decorations,
+}
+
+impl FrameMode {
+    fn of(window: &dyn PlatformWindow) -> Self {
+        Self {
+            maximized: window.is_maximized(),
+            fullscreen: window.is_fullscreen(),
+            decorations: window.window_decorations(),
+        }
+    }
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -1733,6 +1755,7 @@ impl Window {
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
         let content_size = platform_window.content_size();
+        let frame_mode = FrameMode::of(&*platform_window);
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
@@ -2212,7 +2235,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.moved(cx))
                     .with_context(|| format!("handling move for window {:?}", handle.window_id()))
                     .log_err();
             }
@@ -2433,6 +2456,7 @@ impl Window {
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
+            frame_mode,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
             root: None,
@@ -3059,19 +3083,39 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        self.update_bounds(true, cx);
+    }
+
+    /// Handles the platform's move callback. The compositor moves the presented
+    /// frame with the window, so a move that changes nothing the frame was drawn
+    /// against keeps it. Refreshing here invalidated every cached view on each
+    /// step of a title bar drag.
+    fn moved(&mut self, cx: &mut App) {
+        self.update_bounds(false, cx);
+    }
+
+    fn update_bounds(&mut self, resized: bool, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
+        let viewport_size = self.platform_window.content_size();
+        let mouse_position = self.platform_window.mouse_position();
+        let refresh = resized
+            || self.scale_factor != scale_factor
+            || self.viewport_size != viewport_size
+            || self.pointer.last_position() != mouse_position
+            || self.frame_mode != FrameMode::of(&*self.platform_window);
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = viewport_size;
         cx.sync_window_update_display(self);
-        self.pointer
-            .sync_position(self.platform_window.mouse_position());
+        self.pointer.sync_position(mouse_position);
 
-        self.refresh();
+        if refresh {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
@@ -3084,6 +3128,11 @@ impl Window {
                 let display_id = window.platform_window.display().map(|display| display.id());
                 let moved = display_id != window.display_id;
                 window.display_id = display_id;
+                // A move doesn't refresh the window, and a view may draw what
+                // it reads from its display, such as the refresh interval.
+                if moved {
+                    window.refresh();
+                }
                 moved.then_some(display_id)
             })
             .with_context(|| {
@@ -3885,6 +3934,15 @@ impl Window {
 
         if self.platform_window.prepare_frame() {
             self.refresh();
+        }
+        // A frame drawn for another reason would reuse cached views drawn in
+        // the old mode, and a move compares against the mode recorded here.
+        // This draw is already the refresh, so the window isn't marked dirty
+        // again: that would count against the next frame in the profiler.
+        let frame_mode = FrameMode::of(&*self.platform_window);
+        if frame_mode != self.frame_mode {
+            self.frame_mode = frame_mode;
+            self.refreshing = true;
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
@@ -9661,6 +9719,224 @@ mod tests {
                 Empty
             }
         }
+    }
+
+    #[gpui::test]
+    fn moving_a_window_keeps_its_rendered_frame(cx: &mut TestAppContext) {
+        struct Counter(Rc<Cell<usize>>);
+
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let (renders, observed) = (renders.clone(), observed.clone());
+            move |window, cx| {
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    observed.borrow_mut().push(window.bounds());
+                })
+                .detach();
+                Counter(renders)
+            }
+        });
+        cx.run_until_parked_with_frame();
+        let drawn = renders.get();
+        assert!(drawn > 0);
+        let start = window.update(cx, |_, window, _| window.bounds()).unwrap();
+
+        let set_bounds = |cx: &mut TestAppContext, bounds| {
+            window
+                .update(cx, |_, window, _| window.set_bounds(bounds, None))
+                .unwrap();
+            cx.run_until_parked_with_frame();
+        };
+
+        let moved = Bounds::new(start.origin + point(px(40.), px(30.)), start.size);
+        set_bounds(cx, moved);
+        assert_eq!(observed.take(), vec![moved]);
+        assert_eq!(
+            renders.get(),
+            drawn,
+            "a move alone keeps the rendered frame"
+        );
+
+        let resized = Bounds::new(moved.origin, start.size + size(px(100.), px(50.)));
+        set_bounds(cx, resized);
+        assert_eq!(observed.take(), vec![resized]);
+        assert!(renders.get() > drawn, "a resize draws again");
+    }
+
+    #[gpui::test]
+    fn a_move_that_changes_what_the_frame_shows_redraws(cx: &mut TestAppContext) {
+        use crate::{Decorations, DisplayId, MouseExitEvent, MouseMoveEvent, Tiling};
+
+        struct Counter(Rc<Cell<usize>>);
+
+        impl Render for Counter {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| Counter(renders)
+        });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(50.), px(50.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+        cx.run_until_parked_with_frame();
+        let bounds = window.update(cx, |_, window, _| window.bounds()).unwrap();
+        let redraws = |cx: &mut TestAppContext, change: &mut dyn FnMut(&mut TestAppContext)| {
+            let before = renders.get();
+            change(cx);
+            cx.run_until_parked_with_frame();
+            renders.get() > before
+        };
+
+        let origin = bounds.origin + point(px(40.), px(0.));
+        assert!(
+            redraws(cx, &mut |_| platform_window
+                .simulate_move_under_still_pointer(origin)),
+            "the pointer is over another part of the window"
+        );
+
+        // A frame can still read the position of a pointer that has left.
+        platform_window.simulate_input(PlatformInput::MouseExited(MouseExitEvent {
+            position: point(px(10.), px(50.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+        cx.run_until_parked_with_frame();
+        let origin = origin + point(px(40.), px(0.));
+        assert!(
+            redraws(cx, &mut |_| platform_window
+                .simulate_move_under_still_pointer(origin)),
+            "the pointer outside the window is beside another part of it"
+        );
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.mouse_position(), point(px(-30.), px(50.)));
+                assert!(
+                    window.pointer.position().is_none(),
+                    "the pointer is outside"
+                );
+            })
+            .unwrap();
+
+        // Windows reports the new display after the move itself.
+        let mut origin = origin;
+        let mut move_window = |cx: &mut TestAppContext| {
+            origin = origin + point(px(10.), px(0.));
+            let bounds = Bounds::new(origin, bounds.size);
+            window
+                .update(cx, |_, window, _| window.set_bounds(bounds, None))
+                .unwrap();
+        };
+        let second_display = DisplayId::new(2);
+        cx.platform().simulate_display_added(second_display, None);
+        assert!(
+            !redraws(cx, &mut move_window),
+            "only the window's origin changed"
+        );
+        assert!(
+            redraws(cx, &mut |_| platform_window
+                .simulate_move_to_display(second_display)),
+            "the window is on another display"
+        );
+
+        let tiled = Decorations::Client {
+            tiling: Tiling {
+                left: true,
+                ..Tiling::default()
+            },
+        };
+        platform_window.simulate_unannounced_decorations_change(tiled);
+        assert!(
+            redraws(cx, &mut move_window),
+            "the window's left edge is tiled"
+        );
+
+        // A frame drawn for another reason shows the window untiled, so a move
+        // back to the tiled state the window last moved in still redraws.
+        platform_window.simulate_unannounced_decorations_change(Decorations::Client {
+            tiling: Tiling::default(),
+        });
+        assert!(redraws(cx, &mut |cx| {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+        }));
+        platform_window.simulate_unannounced_decorations_change(tiled);
+        assert!(
+            redraws(cx, &mut move_window),
+            "the last frame shows the window untiled"
+        );
+
+        assert!(
+            redraws(cx, &mut |_| platform_window
+                .simulate_maximize_reported_as_move(true)),
+            "the window is maximized"
+        );
+    }
+
+    #[gpui::test]
+    fn a_frame_after_an_unannounced_tiling_change_redraws_cached_views(cx: &mut TestAppContext) {
+        use crate::{Decorations, Tiling};
+
+        struct TitleBar(Rc<Cell<Option<Decorations>>>);
+
+        impl Render for TitleBar {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(Some(window.window_decorations()));
+                div().size_full()
+            }
+        }
+
+        struct Root(Entity<TitleBar>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let drawn_with = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let drawn_with = drawn_with.clone();
+            move |_, cx| Root(cx.new(|_| TitleBar(drawn_with)))
+        });
+        cx.run_until_parked_with_frame();
+        let platform_window = cx.platform().expect_window(window.into());
+
+        let tiled = Decorations::Client {
+            tiling: Tiling {
+                left: true,
+                ..Tiling::default()
+            },
+        };
+        platform_window.simulate_unannounced_decorations_change(tiled);
+        // Only the root is notified, so the frame would reuse the cached title
+        // bar, and a later move would keep it.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked_with_frame();
+        assert_eq!(
+            drawn_with.get(),
+            Some(tiled),
+            "the title bar shows the window tiled"
+        );
     }
 
     #[gpui::test]
