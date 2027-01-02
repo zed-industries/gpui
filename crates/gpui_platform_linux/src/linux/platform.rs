@@ -5,12 +5,12 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use std::{ffi::OsString, fs::File, os::fd::AsFd};
 #[cfg(feature = "wayland")]
-use std::{io::Read as _, os::fd::AsRawFd};
+use std::{io::Read as _, os::fd::AsRawFd, time::Instant};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
