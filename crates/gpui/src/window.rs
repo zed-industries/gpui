@@ -13943,6 +13943,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_can_take_focus_while_it_is_drawn(cx: &mut TestAppContext) {
+        let show_second = Rc::new(Cell::new(false));
+        let (view, ref mut cx) = cx.add_window_view({
+            let show_second = show_second.clone();
+            move |window, cx| {
+                let first = cx.focus_handle();
+                first.focus(window, cx);
+                let second = cx.focus_handle();
+                let child = fn_view(cx, {
+                    let mut focused = false;
+                    move |window, cx| {
+                        if !std::mem::replace(&mut focused, true) {
+                            second.focus(window, cx);
+                        }
+                        div()
+                            .id("second")
+                            .size(px(20.))
+                            .role(accesskit::Role::TextInput)
+                            .track_focus(&second)
+                            .into_any_element()
+                    }
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .size(px(40.))
+                        .child(
+                            div()
+                                .id("first")
+                                .size(px(20.))
+                                .role(accesskit::Role::TextInput)
+                                .track_focus(&first),
+                        )
+                        .children(show_second.get().then(|| cached_box(&child, 20.)))
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx);
+        });
+
+        show_second.set(true);
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            window.draw(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let bounds = |id| {
+                update
+                    .nodes
+                    .iter()
+                    .find(|(node, _)| *node == id)
+                    .unwrap()
+                    .1
+                    .bounds()
+            };
+            assert_eq!(
+                bounds(update.focus).unwrap().y0,
+                20. * f64::from(window.scale_factor())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn deferred_draw_inside_tooltip_does_not_panic(cx: &mut TestAppContext) {
         let (_, mut cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
