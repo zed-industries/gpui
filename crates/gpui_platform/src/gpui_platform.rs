@@ -8,10 +8,18 @@ pub use gpui_platform_web::WebBackendPreference;
 use std::rc::Rc;
 
 /// Returns a background executor for the current platform.
+///
+/// On macOS and iOS, you can call this from any thread. [`current_platform`] needs the main thread
+/// there, so this doesn't create a platform.
 pub fn background_executor() -> gpui::BackgroundExecutor {
-    current_platform(true)
-        .foreground_executor()
-        .background_executor()
+    cfg_select! {
+        any(target_os = "macos", target_os = "ios") => {
+            gpui_platform_apple::AppleDispatcher::background_executor()
+        }
+        _ => current_platform(true)
+            .foreground_executor()
+            .background_executor(),
+    }
 }
 
 pub fn application() -> gpui::Application {
