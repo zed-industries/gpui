@@ -16,7 +16,7 @@ workspace = true
 
 [lib]
 path = "src/gpui_scheduler.rs"
-doctest = false
+doctest = true
 
 [package.metadata.docs.rs]
 features = ["test-support"]
