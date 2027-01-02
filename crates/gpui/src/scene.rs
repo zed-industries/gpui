@@ -66,6 +66,42 @@ impl PaddedBool32 {
     }
 }
 
+struct FlatLayerStarts {
+    shadows: usize,
+    quads: usize,
+    paths: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    surfaces: usize,
+}
+
+/// Active top-level layer whose primitives are appended directly to `Scene`'s typed
+/// vectors with placeholder `order = 0` and patched in place on `pop_layer`.
+/// Spills to [`Scene::layer_primitives`] if a nested layer or native view arrives.
+struct FlatLayer {
+    starts: FlatLayerStarts,
+    bounds: Bounds<ScaledPixels>,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    has_primitives: bool,
+}
+
+impl FlatLayer {
+    #[inline]
+    fn record(&mut self, clipped_bounds: Bounds<ScaledPixels>, kind: PrimitiveKind) {
+        if self.has_primitives {
+            self.bounds = self.bounds.union(&clipped_bounds);
+        } else {
+            self.bounds = clipped_bounds;
+            self.has_primitives = true;
+        }
+        self.max_kind = self.max_kind.max(kind);
+        self.max_shared_kind = self.max_shared_kind.min(kind.max_shared_kind());
+    }
+}
+
 struct Layer {
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
@@ -79,9 +115,10 @@ struct Layer {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
-    /// Transient buffer holding primitives only while nested layers are open.
+    /// Transient buffer holding primitives while nested layers or layers with native views are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
+    flat_layer: Option<FlatLayer>,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     /// First-seen `(NativeViewId, HitboxId)` pairs in exact paint order, used by
@@ -107,6 +144,7 @@ impl Scene {
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
         self.primitive_bounds.clear();
+        self.flat_layer = None;
         self.layer_stack.clear();
         self.layers.clear();
         self.paths.clear();
@@ -162,6 +200,47 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if self.layer_stack.is_empty() && self.flat_layer.is_none() {
+            let Self {
+                layer_primitives: _,
+                primitive_bounds: _,
+                flat_layer,
+                layer_stack: _,
+                layers: _,
+                native_view_paint_order: _,
+                shadows,
+                quads,
+                paths,
+                underlines,
+                monochrome_sprites,
+                subpixel_sprites,
+                polychrome_sprites,
+                surfaces,
+                native_views: _,
+                animations: _,
+                sort_keys: _,
+            } = self;
+            *flat_layer = Some(FlatLayer {
+                starts: FlatLayerStarts {
+                    shadows: shadows.len(),
+                    quads: quads.len(),
+                    paths: paths.len(),
+                    underlines: underlines.len(),
+                    monochrome_sprites: monochrome_sprites.len(),
+                    subpixel_sprites: subpixel_sprites.len(),
+                    polychrome_sprites: polychrome_sprites.len(),
+                    surfaces: surfaces.len(),
+                },
+                bounds: Bounds::default(),
+                max_kind: PrimitiveKind::Shadow,
+                max_shared_kind: PrimitiveKind::NativeView,
+                has_primitives: false,
+            });
+            return;
+        }
+        if self.flat_layer.is_some() {
+            self.spill_flat_layer();
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
@@ -173,6 +252,12 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if self.layer_stack.is_empty()
+            && let Some(flat) = self.flat_layer.take()
+        {
+            self.finish_flat_layer(flat);
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
@@ -182,6 +267,142 @@ impl Scene {
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
         }
+    }
+
+    #[inline]
+    fn finish_flat_layer(&mut self, flat: FlatLayer) {
+        if !flat.has_primitives {
+            return;
+        }
+        let Self {
+            layer_primitives: _,
+            primitive_bounds,
+            flat_layer: _,
+            layer_stack: _,
+            layers: _,
+            native_view_paint_order: _,
+            shadows,
+            quads,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views: _,
+            animations: _,
+            sort_keys: _,
+        } = self;
+        let order = primitive_bounds.insert(flat.bounds, flat.max_kind, flat.max_shared_kind);
+        let FlatLayerStarts {
+            shadows: shadows_start,
+            quads: quads_start,
+            paths: paths_start,
+            underlines: underlines_start,
+            monochrome_sprites: monochrome_start,
+            subpixel_sprites: subpixel_start,
+            polychrome_sprites: polychrome_start,
+            surfaces: surfaces_start,
+        } = flat.starts;
+        for shadow in &mut shadows[shadows_start..] {
+            shadow.order = order;
+        }
+        for quad in &mut quads[quads_start..] {
+            quad.order = order;
+        }
+        for path in &mut paths[paths_start..] {
+            path.order = order;
+        }
+        for underline in &mut underlines[underlines_start..] {
+            underline.order = order;
+        }
+        for sprite in &mut monochrome_sprites[monochrome_start..] {
+            sprite.order = order;
+        }
+        for sprite in &mut subpixel_sprites[subpixel_start..] {
+            sprite.order = order;
+        }
+        for sprite in &mut polychrome_sprites[polychrome_start..] {
+            sprite.order = order;
+        }
+        for surface in &mut surfaces[surfaces_start..] {
+            surface.order = order;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_flat_layer(&mut self) {
+        let Some(flat) = self.flat_layer.take() else {
+            return;
+        };
+        let Self {
+            layer_primitives,
+            primitive_bounds: _,
+            flat_layer: _,
+            layer_stack,
+            layers,
+            native_view_paint_order: _,
+            shadows,
+            quads,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views: _,
+            animations: _,
+            sort_keys: _,
+        } = self;
+        let FlatLayerStarts {
+            shadows: shadows_start,
+            quads: quads_start,
+            paths: paths_start,
+            underlines: underlines_start,
+            monochrome_sprites: monochrome_start,
+            subpixel_sprites: subpixel_start,
+            polychrome_sprites: polychrome_start,
+            surfaces: surfaces_start,
+        } = flat.starts;
+        let range_start = layer_primitives.len();
+        layer_primitives.extend(shadows.drain(shadows_start..).map(Primitive::Shadow));
+        layer_primitives.extend(quads.drain(quads_start..).map(Primitive::Quad));
+        layer_primitives.extend(paths.drain(paths_start..).map(Primitive::Path));
+        layer_primitives.extend(
+            underlines
+                .drain(underlines_start..)
+                .map(Primitive::Underline),
+        );
+        layer_primitives.extend(
+            monochrome_sprites
+                .drain(monochrome_start..)
+                .map(Primitive::MonochromeSprite),
+        );
+        layer_primitives.extend(
+            subpixel_sprites
+                .drain(subpixel_start..)
+                .map(Primitive::SubpixelSprite),
+        );
+        layer_primitives.extend(
+            polychrome_sprites
+                .drain(polychrome_start..)
+                .map(Primitive::PolychromeSprite),
+        );
+        layer_primitives.extend(surfaces.drain(surfaces_start..).map(Primitive::Surface));
+        let range_end = layer_primitives.len();
+        let mut primitives = SmallVec::new();
+        if range_end > range_start {
+            primitives.push(range_start..range_end);
+        }
+        layer_stack.push(layers.len());
+        layers.push_back(Layer {
+            primitives,
+            bounds: flat.bounds,
+            max_kind: flat.max_kind,
+            max_shared_kind: flat.max_shared_kind,
+            has_native_view: false,
+        });
     }
 
     fn insert_layer(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
@@ -248,6 +469,85 @@ impl Scene {
         self.try_insert_primitive(Cow::Owned(primitive.into()));
     }
 
+    #[inline]
+    pub(crate) fn insert_monochrome_sprite(&mut self, mut sprite: MonochromeSprite) {
+        let clipped_bounds = sprite
+            .transformation
+            .transform_bounds(sprite.bounds)
+            .intersect(&sprite.content_mask.bounds);
+        if clipped_bounds.is_empty() {
+            return;
+        }
+        if let Some(flat) = &mut self.flat_layer {
+            flat.record(clipped_bounds, PrimitiveKind::MonochromeSprite);
+            sprite.order = 0;
+            self.monochrome_sprites.push(sprite);
+        } else if self.layer_stack.is_empty() {
+            sprite.order = self.primitive_bounds.insert(
+                clipped_bounds,
+                PrimitiveKind::MonochromeSprite,
+                PrimitiveKind::MonochromeSprite.max_shared_kind(),
+            );
+            self.monochrome_sprites.push(sprite);
+        } else {
+            self.insert_primitive_into_open_layer(
+                Cow::Owned(Primitive::MonochromeSprite(sprite)),
+                clipped_bounds,
+                PrimitiveKind::MonochromeSprite,
+            );
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_subpixel_sprite(&mut self, mut sprite: SubpixelSprite) {
+        let clipped_bounds = sprite
+            .transformation
+            .transform_bounds(sprite.bounds)
+            .intersect(&sprite.content_mask.bounds);
+        if clipped_bounds.is_empty() {
+            return;
+        }
+        if let Some(flat) = &mut self.flat_layer {
+            flat.record(clipped_bounds, PrimitiveKind::SubpixelSprite);
+            sprite.order = 0;
+            self.subpixel_sprites.push(sprite);
+        } else if self.layer_stack.is_empty() {
+            sprite.order = self.primitive_bounds.insert(
+                clipped_bounds,
+                PrimitiveKind::SubpixelSprite,
+                PrimitiveKind::SubpixelSprite.max_shared_kind(),
+            );
+            self.subpixel_sprites.push(sprite);
+        } else {
+            self.insert_primitive_into_open_layer(
+                Cow::Owned(Primitive::SubpixelSprite(sprite)),
+                clipped_bounds,
+                PrimitiveKind::SubpixelSprite,
+            );
+        }
+    }
+
+    #[inline]
+    fn insert_primitive_into_open_layer(
+        &mut self,
+        primitive: Cow<'_, Primitive>,
+        clipped_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+    ) {
+        let layer = *self.layer_stack.last().expect("open layer");
+        let layer = &mut self.layers[layer];
+        layer.bounds = layer.bounds.join(&clipped_bounds);
+        layer.max_kind = layer.max_kind.max(kind);
+        layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+        layer.has_native_view |= kind == PrimitiveKind::NativeView;
+        let index = self.layer_primitives.len();
+        self.layer_primitives.push(primitive.into_owned());
+        match layer.primitives.last_mut() {
+            Some(range) if range.end == index => range.end += 1,
+            _ => layer.primitives.push(index..index + 1),
+        }
+    }
+
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
@@ -265,18 +565,18 @@ impl Scene {
             self.native_view_paint_order
                 .push((native_view.id, native_view.hitbox_id));
         }
-        if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
-            self.layer_primitives.push(primitive.into_owned());
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
+        if self.flat_layer.is_some() {
+            if kind == PrimitiveKind::NativeView {
+                self.spill_flat_layer();
+                self.insert_primitive_into_open_layer(primitive, clipped_bounds, kind);
+            } else {
+                if let Some(flat) = &mut self.flat_layer {
+                    flat.record(clipped_bounds, kind);
+                }
+                self.push_primitive(&primitive, 0);
             }
+        } else if !self.layer_stack.is_empty() {
+            self.insert_primitive_into_open_layer(primitive, clipped_bounds, kind);
         } else {
             let order = self
                 .primitive_bounds
@@ -338,7 +638,7 @@ impl Scene {
                 }
                 PaintOperation::FlatLayer(header) => {
                     let body_len = header.len as usize;
-                    if self.layer_stack.is_empty() {
+                    if self.layer_stack.is_empty() && self.flat_layer.is_none() {
                         if body_len > 0 {
                             let order = self.primitive_bounds.insert(
                                 header.bounds,
@@ -387,7 +687,10 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert!(
+            self.layer_stack.is_empty() && self.flat_layer.is_none(),
+            "unbalanced scene layers"
+        );
         let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -1669,5 +1972,146 @@ mod tests {
         assert_eq!(nested.quads.len(), direct.quads.len());
         assert_eq!(nested.underlines.len(), direct.underlines.len());
         assert_eq!(nested.native_views.len(), direct.native_views.len());
+    }
+
+    #[test]
+    fn flat_layer_direct_sprites_and_spills_preserve_ordering() {
+        let tile = |kind: crate::AtlasTextureKind| AtlasTile {
+            texture_id: AtlasTextureId { index: 0, kind },
+            tile_id: crate::TileId(1),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        let sprite = |x: f32, mask_x: f32| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            bounds: square(x),
+            content_mask: ContentMask {
+                bounds: square(mask_x),
+            },
+            color: Hsla::default(),
+            tile: tile(crate::AtlasTextureKind::Monochrome),
+            transformation: TransformationMatrix::unit(),
+        };
+        let subpixel = |x: f32| SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            color: Hsla::default(),
+            tile: tile(crate::AtlasTextureKind::Subpixel),
+            transformation: TransformationMatrix::unit(),
+        };
+        let native_view = PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(7),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        };
+
+        // Clipped sprites in an otherwise empty flat layer produce no entries.
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(0., 100.));
+        scene.pop_layer();
+        scene.finish();
+        assert!(scene.monochrome_sprites.is_empty());
+
+        // Direct sprite helpers inside a flat layer assign one shared draw order.
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(0., 0.));
+        scene.insert_subpixel_sprite(subpixel(5.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(5.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "quads (1)",
+                "monochrome sprites (1) on atlas 0",
+                "subpixel sprites (1) on atlas 0",
+                "quads (1)",
+            ]
+        );
+        assert_eq!(
+            scene.monochrome_sprites[0].order,
+            scene.subpixel_sprites[0].order
+        );
+
+        // Spilling a flat layer with direct sprites on a nested layer keeps parent sprites first.
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(0., 0.));
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(5., 5.));
+        scene.pop_layer();
+        scene.insert_monochrome_sprite(sprite(8., 8.));
+        scene.pop_layer();
+        scene.finish();
+        assert_eq!(
+            scene
+                .monochrome_sprites
+                .iter()
+                .map(|s| s.bounds)
+                .collect::<Vec<_>>(),
+            [square(0.), square(8.), square(5.)]
+        );
+
+        // Spilling a flat layer on a native view splits sprites painted before and after it.
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(0., 0.));
+        scene.insert_subpixel_sprite(subpixel(0.));
+        scene.insert_primitive(Shadow {
+            order: 0,
+            pad: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: square(0.),
+            shape_bounds: square(0.),
+            corner_radii: Corners::default(),
+            shape_corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: square(0.) },
+            color: Hsla::default(),
+            inset: PaddedBool32::from(false),
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: PaddedBool32::from(false),
+            bounds: square(0.),
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds: square(0.) },
+            tile: tile(crate::AtlasTextureKind::Polychrome),
+            opacity: 1.0,
+        });
+        scene.insert_primitive(native_view);
+        scene.insert_monochrome_sprite(sprite(0., 0.));
+        scene.pop_layer();
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "shadows (1)",
+                "monochrome sprites (1) on atlas 0",
+                "subpixel sprites (1) on atlas 0",
+                "polychrome sprites (1) on atlas 0",
+                "native views (1)",
+                "monochrome sprites (1) on atlas 0",
+            ]
+        );
+
+        // Flat layer union bounds span disjoint primitives so an overlapping later quad goes above.
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_monochrome_sprite(sprite(0., 0.));
+        scene.insert_monochrome_sprite(sprite(40., 40.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(20.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["monochrome sprites (2) on atlas 0", "quads (1)"]
+        );
     }
 }
