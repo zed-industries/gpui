@@ -4341,6 +4341,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
+        let content_a11y = self.a11y.is_active().then(|| self.a11y.begin_transaction());
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
@@ -4355,6 +4356,14 @@ impl Window {
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
         self.prepaint_deferred_draws(0, cx);
+
+        if let Some(checkpoint) = content_a11y {
+            // A prompt is modal. Assistive technology must not reach what it covers.
+            if self.prompt.is_some() {
+                self.a11y.rollback(checkpoint);
+            }
+            self.a11y.end_transaction();
+        }
 
         let overlay_deferred_start = self.rendered_frame.active_deferred_draws.len();
         let mut prompt_element = None;
@@ -8190,6 +8199,17 @@ impl Window {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        // The request can name a node from an earlier frame. Elements behind a prompt
+        // still register listeners when they paint, but have no node.
+        if !self.a11y.nodes.has_node(request.target_node) {
+            log::debug!(
+                "Ignoring a11y action {:?} on {:?}, which is not in the tree",
+                request.action,
+                request.target_node
+            );
+            return;
+        }
+
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {

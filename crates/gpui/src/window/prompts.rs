@@ -4,8 +4,9 @@ use futures::channel::oneshot;
 
 use crate::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey, white,
+    InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render, Role,
+    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey,
+    prelude::FluentBuilder as _, white,
 };
 
 use super::Window;
@@ -114,6 +115,12 @@ pub struct FallbackPromptRenderer {
 impl Render for FallbackPromptRenderer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prompt = div()
+            .id("prompt")
+            .role(Role::AlertDialog)
+            .aria_label(self.message.clone())
+            .when_some(self.detail.clone(), |prompt, detail| {
+                prompt.aria_description(detail)
+            })
             .cursor_default()
             .track_focus(&self.focus)
             .w_72()
@@ -152,6 +159,8 @@ impl Render for FallbackPromptRenderer {
                     .text_sm()
                     .child(action.label().clone())
                     .id(ix)
+                    .role(Role::Button)
+                    .aria_label(action.label().clone())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                         cx.stop_propagation();
@@ -246,7 +255,8 @@ impl Deref for PromptBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TestAppContext, WindowHandle};
+    use crate::{AccessibleAction, TestAppContext, VisualTestContext, WindowHandle, px};
+    use accesskit::NodeId;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -398,5 +408,119 @@ mod tests {
                 assert!(editor.0.is_focused(window));
             })
             .unwrap();
+    }
+
+    /// Opens a window with two accessible buttons, and counts the accessible clicks on them.
+    fn open_accessible_buttons(cx: &mut TestAppContext) -> (Rc<Cell<usize>>, VisualTestContext) {
+        struct Background(Rc<Cell<usize>>);
+
+        impl Render for Background {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |id: &'static str| {
+                    let clicks = self.0.clone();
+                    div()
+                        .id(id)
+                        .size(px(20.))
+                        .role(Role::Button)
+                        .aria_label(id)
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        })
+                };
+                div()
+                    .size_full()
+                    .child(button("background"))
+                    .child(crate::deferred(button("background overlay")))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, _| Background(clicks)
+        });
+        cx.simulate_accessibility_activation();
+        (clicks, cx)
+    }
+
+    /// Draws a frame and returns the labeled nodes in its accessibility tree.
+    fn accessible_nodes(cx: &mut VisualTestContext) -> Vec<(NodeId, Role, String)> {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((*id, node.role(), node.label()?.to_string())))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn a_prompt_hides_the_window_behind_it_from_assistive_technology(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
+        let (clicks, mut cx) = open_accessible_buttons(cx);
+        let before = accessible_nodes(&mut cx);
+        let behind: Vec<_> = before
+            .iter()
+            .filter(|(_, role, _)| *role == Role::Button)
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(behind.len(), 2);
+
+        let mut receiver = cx.update(|window, cx| {
+            window.prompt(
+                PromptLevel::Warning,
+                "Delete file?",
+                Some("This cannot be undone."),
+                &["Delete", "Cancel"],
+                cx,
+            )
+        });
+        let shown = accessible_nodes(&mut cx);
+        let labels: Vec<_> = shown
+            .iter()
+            .map(|(_, role, label)| (*role, label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (Role::Button, "Delete"),
+                (Role::Button, "Cancel"),
+                (Role::AlertDialog, "Delete file?"),
+            ]
+        );
+        cx.update(|window, _| {
+            let update = window.last_a11y_tree_update().unwrap();
+            let (dialog, _, _) = shown.last().unwrap();
+            assert_eq!(update.focus, *dialog, "the prompt has the focus");
+        });
+
+        // A request can still name a node from the frame before the prompt.
+        let click = |node: NodeId, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: AccessibleAction::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        for node in behind {
+            click(node, &mut cx);
+        }
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(receiver.try_recv(), Ok(None));
+
+        let (cancel, _, _) = &shown[1];
+        click(*cancel, &mut cx);
+        assert_eq!(receiver.try_recv(), Ok(Some(1)));
+        assert_eq!(accessible_nodes(&mut cx), before);
     }
 }

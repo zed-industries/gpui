@@ -176,7 +176,7 @@ enum A11yUndo {
     PopListener(NodeId),
 }
 
-/// State that a failed prepaint pass must restore before retrying.
+/// State to restore when a prepaint pass is retried or a prompt covers its content.
 pub(super) struct A11yCheckpoint {
     node_count: usize,
     parent_child_count: usize,
