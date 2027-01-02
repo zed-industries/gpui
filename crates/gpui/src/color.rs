@@ -69,7 +69,11 @@ impl fmt::Debug for Rgba {
 }
 
 impl Rgba {
-    /// Composites `other` over `self`.
+    /// Composites `self` over `background`.
+    ///
+    /// Neither color is premultiplied by its alpha, and nor is the result. The
+    /// resulting alpha is `self.a + background.a * (1.0 - self.a)`. If either
+    /// color is fully transparent, the result is the other one.
     ///
     /// All RGBA components should be in `[0.0, 1.0]`.
     ///
@@ -77,34 +81,48 @@ impl Rgba {
     /// outside these ranges due to floating-point imprecision.
     ///
     /// Behavior for inputs outside these ranges is unspecified and may
-    /// change. See the implementation for details.
+    /// change.
+    pub fn over(self, background: Rgba) -> Self {
+        if self.a >= 1.0 {
+            return self;
+        }
+        if self.a <= 0.0 {
+            return background;
+        }
+        let (weight, alpha) = if background.a >= 1.0 {
+            (self.a, 1.0)
+        } else if background.a > 0.0 {
+            let alpha = self.a + background.a * (1.0 - self.a);
+            (self.a / alpha, alpha)
+        } else {
+            return self;
+        };
+        Rgba {
+            r: background.r + (self.r - background.r) * weight,
+            g: background.g + (self.g - background.g) * weight,
+            b: background.b + (self.b - background.b) * weight,
+            a: alpha,
+        }
+    }
+
+    /// Mixes `other` into `self` by `other`'s alpha, ignoring `self`'s alpha.
+    ///
+    /// The result keeps `self`'s alpha unless `other` is opaque, so blending
+    /// over a transparent color stays invisible. [`Rgba::over`] accounts for
+    /// both alphas and takes the colors in the opposite order.
+    #[deprecated(since = "0.4.0", note = "use foreground.over(background) instead")]
     pub fn blend(&self, other: Rgba) -> Self {
         if other.a >= 1.0 {
             other
-        } else if other.a > 0.0 {
-            if self.a >= 1.0 {
-                let background_weight = 1.0 - other.a;
-                Rgba {
-                    r: self.r * background_weight + other.r * other.a,
-                    g: self.g * background_weight + other.g * other.a,
-                    b: self.b * background_weight + other.b * other.a,
-                    a: 1.0,
-                }
-            } else if self.a > 0.0 {
-                let background_weight = self.a * (1.0 - other.a);
-                let alpha = other.a + background_weight;
-                let weight = other.a / alpha;
-                Rgba {
-                    r: self.r + (other.r - self.r) * weight,
-                    g: self.g + (other.g - self.g) * weight,
-                    b: self.b + (other.b - self.b) * weight,
-                    a: alpha,
-                }
-            } else {
-                other
-            }
-        } else {
+        } else if other.a <= 0.0 {
             *self
+        } else {
+            Rgba {
+                r: (self.r * (1.0 - other.a)) + (other.r * other.a),
+                g: (self.g * (1.0 - other.a)) + (other.g * other.a),
+                b: (self.b * (1.0 - other.a)) + (other.b * other.a),
+                a: self.a,
+            }
         }
     }
 
@@ -367,7 +385,7 @@ impl TryFrom<&'_ str> for Rgba {
 #[derive(Default, Copy, Clone, Debug)]
 #[repr(C)]
 pub struct Hsla {
-    /// Hue in turns, conventionally expressed in `[0.0, 1.0)`.
+    /// Hue in turns, in a range from 0 to 1. Both ends are the same hue, red.
     pub h: f32,
 
     /// Saturation, in a range from 0 to 1
@@ -599,28 +617,47 @@ impl Hsla {
         self.a >= 1.0
     }
 
-    /// Composites `other` over `self`.
+    /// Composites `self` over `background`.
     ///
-    /// Hue should be in `[0.0, 1.0)`. Saturation, lightness, and alpha
-    /// should be in `[0.0, 1.0]`.
+    /// The colors are mixed in RGB. Neither is premultiplied by its alpha, and
+    /// nor is the result. The resulting alpha is
+    /// `self.a + background.a * (1.0 - self.a)`. If either color is fully
+    /// transparent, the result is the other one.
+    ///
+    /// All HSLA components should be in `[0.0, 1.0]`. Hues of 0.0 and 1.0 are
+    /// the same.
     ///
     /// This method does not validate its inputs and may return values
     /// outside these ranges due to floating-point imprecision.
     ///
     /// Behavior for inputs outside these ranges is unspecified and may
-    /// change. See the implementation for details.
+    /// change.
+    pub fn over(self, background: Hsla) -> Hsla {
+        if self.is_opaque() {
+            self
+        } else if self.is_transparent() {
+            background
+        } else if background.is_transparent() {
+            self
+        } else {
+            Hsla::from(Rgba::from(self).over(Rgba::from(background)))
+        }
+    }
+
+    /// Mixes `other` into `self` by `other`'s alpha, ignoring `self`'s alpha.
+    ///
+    /// The result keeps `self`'s alpha unless `other` is opaque, so blending
+    /// over a transparent color stays invisible. [`Hsla::over`] accounts for
+    /// both alphas and takes the colors in the opposite order.
+    #[deprecated(since = "0.4.0", note = "use foreground.over(background) instead")]
+    #[allow(deprecated)]
     pub fn blend(self, other: Hsla) -> Hsla {
         if other.is_opaque() {
             other
         } else if other.is_transparent() {
             self
-        } else if self.is_transparent() {
-            other
         } else {
-            let converted_self = Rgba::from(self);
-            let converted_other = Rgba::from(other);
-            let blended_rgb = converted_self.blend(converted_other);
-            Hsla::from(blended_rgb)
+            Hsla::from(Rgba::from(self).blend(Rgba::from(other)))
         }
     }
 
@@ -1122,17 +1159,48 @@ mod tests {
     }
 
     #[test]
-    fn test_rgba_blend_over_transparent_background() {
+    fn test_rgba_over_transparent_background() {
         let foreground = rgba(0x00ff0080);
-        assert_eq!(rgba(0xff000000).blend(foreground), foreground);
+        assert_eq!(foreground.over(rgba(0xff000000)), foreground);
     }
 
     #[test]
-    fn test_rgba_blend_preserves_precision_for_identical_colors() {
-        // Blending identical colors must preserve RGB exactly. At 0.9, a one-ULP
+    fn test_rgba_over_preserves_precision_for_identical_colors() {
+        // Compositing identical colors must preserve RGB exactly. At 0.9, a one-ULP
         // rounding error can change an 8-bit channel from 230 to 229.
         let grey = opaque_grey(0.9, 0.5).to_rgb();
-        assert_eq!(grey.blend(grey), grey.alpha(0.75));
+        assert_eq!(grey.over(grey), grey.alpha(0.75));
+
+        let opaque = grey.alpha(1.0);
+        assert_eq!(grey.alpha(0.1).over(opaque), opaque);
+    }
+
+    #[test]
+    fn test_hsla_over_treats_hue_one_as_hue_zero() {
+        let hue_zero = hsla(0.0, 1.0, 0.5, 0.5);
+        let hue_one = hsla(1.0, 1.0, 0.5, 0.5);
+        for other in [green().alpha(0.5), blue().alpha(0.25), white()] {
+            let translucent = other.alpha(0.5);
+            assert_eq!(translucent.over(hue_one), translucent.over(hue_zero));
+            assert_eq!(hue_one.over(other), hue_zero.over(other));
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_deprecated_blend_keeps_background_alpha() {
+        let foreground = blue().alpha(0.25);
+        for alpha in [0.0, 0.5, 1.0] {
+            let blended = Rgba {
+                r: 0.75,
+                g: 0.0,
+                b: 0.25,
+                a: alpha,
+            };
+            let background = red().alpha(alpha);
+            assert_eq!(background.to_rgb().blend(foreground.to_rgb()), blended);
+            assert_eq!(background.blend(foreground), blended.into());
+        }
     }
 
     #[test]

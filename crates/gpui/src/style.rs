@@ -517,7 +517,7 @@ impl TextStyle {
         }
 
         if let Some(color) = style.color {
-            self.color = self.color.blend(color);
+            self.color = color.over(self.color);
         }
 
         if let Some(factor) = style.fade_out {
@@ -838,7 +838,7 @@ impl HighlightStyle {
                 .color
                 .map(|other_color| {
                     if let Some(color) = self.color {
-                        color.blend(other_color)
+                        other_color.over(color)
                     } else {
                         other_color
                     }
@@ -1358,6 +1358,24 @@ mod tests {
             let result = HighlightStyle::color(base).highlight(HighlightStyle::color(overlay));
             assert_eq!(result.color, Some(expected), "{overlay:?} over {base:?}");
         }
+    }
+
+    #[test]
+    fn test_text_style_highlight_composites_over_text_color() {
+        let style = TextStyle {
+            color: red().alpha(0.5),
+            ..Default::default()
+        };
+        let expected = Rgba {
+            r: 0.6,
+            g: 0.0,
+            b: 0.4,
+            a: 0.625,
+        };
+        assert_eq!(
+            style.highlight(blue().alpha(0.25)).color,
+            Hsla::from(expected)
+        );
     }
 
     #[test]
