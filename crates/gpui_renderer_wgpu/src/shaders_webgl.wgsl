@@ -221,9 +221,9 @@ fn load_path_tile(instance_id: u32) -> PathTile {
     );
 }
 
-// Tiles index this frame's paint and curve arrays, which start at the bases in `globals`.
+// Tiles index this frame's paint and curve arrays, which start at the bases in globals.
 fn load_path_curve(index: u32) -> PathCurve {
-    var cursor = instance_cursor((globals.path_curve_base + index) * 10u);
+    var cursor = instance_cursor((global_path_curve_base() + index) * 10u);
     return PathCurve(
         read_vec2_f32(&cursor),
         read_vec2_f32(&cursor),
@@ -235,7 +235,7 @@ fn load_path_curve(index: u32) -> PathCurve {
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    var cursor = instance_cursor((globals.path_paint_base + index) * 28u);
+    var cursor = instance_cursor((global_path_paint_base() + index) * 28u);
     return PathPaint(
         read_bounds(&cursor),
         read_bounds(&cursor),

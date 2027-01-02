@@ -95,8 +95,6 @@ struct GammaParams {
     pad: u32,
 }
 
-@group(0) @binding(0) var<uniform> globals: GlobalParams;
-@group(0) @binding(1) var<uniform> gamma_params: GammaParams;
 @group(2) @binding(0) var t_sprite: texture_2d<f32>;
 @group(2) @binding(1) var s_sprite: sampler;
 
@@ -183,7 +181,7 @@ struct TransformationMatrix {
 }
 
 fn to_device_position_impl(position: vec2<f32>) -> vec4<f32> {
-    let device_position = position / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let device_position = position / global_viewport_size() * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     return vec4<f32>(device_position, 0.0, 1.0);
 }
 
@@ -396,7 +394,7 @@ fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
 // target alpha compositing mode.
 fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
     let alpha = color.a * alpha_factor;
-    let multiplier = select(1.0, alpha, globals.premultiplied_alpha != 0u);
+    let multiplier = select(1.0, alpha, global_premultiplied_alpha() != 0u);
     return vec4<f32>(color.rgb * multiplier, alpha);
 }
 
@@ -539,7 +537,7 @@ fn is_shaped(quad: Quad) -> bool {
 const CULLED_POSITION: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
 
 fn quad_depth(quad_id: u32) -> f32 {
-    return saturate(f32(quad_id + 1u) * globals.depth_scale);
+    return saturate(f32(quad_id + 1u) * global_depth_scale());
 }
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
@@ -988,7 +986,7 @@ struct OpaqueQuadVarying {
 
 @vertex
 fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
-    let quad_id = globals.quad_count - 1u - instance_id;
+    let quad_id = global_quad_count() - 1u - instance_id;
     let quad = load_quad(quad_id);
 
     var out = OpaqueQuadVarying();
@@ -1453,7 +1451,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     let sample = textureSample(t_sprite, s_sprite, tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
+    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_grayscale_enhanced_contrast(), gamma_ratios());
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
