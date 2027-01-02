@@ -63,9 +63,13 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
     };
     let text_target = ("UTF8_STRING", TEXT.as_bytes());
+    let text_mime_target = ("text/plain;charset=utf-8", TEXT.as_bytes());
     let image_target = ("image/png", PNG);
     for (item, targets) in [
-        (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
+        (
+            ClipboardItem::new_string(TEXT.into()),
+            &[text_target, text_mime_target][..],
+        ),
         (ClipboardItem::new_image(&image), &[image_target][..]),
         (mixed, &[image_target, text_target][..]),
     ] {
@@ -81,10 +85,22 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     }
     if compositor == "X11" {
         check_selection(cx);
+        cx.update(|cx| {
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(TEXT.into()),
+            )
+        });
+        assert_eq!(
+            paste(compositor, "text/plain;charset=UTF-8").await,
+            TEXT.as_bytes()
+        );
         #[cfg(feature = "x11")]
         check_pixels(cx).await;
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_malformed_edge_constraints(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_xdnd(handle, &mut received, cx).await;
@@ -212,6 +228,39 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+// Any client can set a property on the window, in any format.
+#[cfg(feature = "x11")]
+async fn check_malformed_edge_constraints(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{AtomEnum, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atoms = crate::linux::XcbAtoms::new(&connection)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let window = x11_window(handle, cx).parse().unwrap();
+    connection
+        .change_property8(
+            PropMode::REPLACE,
+            window,
+            atoms._GTK_EDGE_CONSTRAINTS,
+            AtomEnum::CARDINAL,
+            &[1],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    // GPUI reads the property before these later events.
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";

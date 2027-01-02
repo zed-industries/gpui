@@ -295,7 +295,15 @@ impl ForegroundExecutor {
         self.inner.spawn(future)
     }
 
-    /// Enqueues the given Task to run on the main thread with the given priority.
+    /// Enqueues the given Task to run on the main thread, like [`Self::spawn`].
+    ///
+    /// The priority is ignored: foreground tasks run in the order they were queued.
+    /// Use [`Self::spawn_when_idle`] for work that can wait, or
+    /// [`BackgroundExecutor::spawn_with_priority`] for work that can leave the main thread.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
     #[track_caller]
     pub fn spawn_with_priority<R>(
         &self,
@@ -305,8 +313,7 @@ impl ForegroundExecutor {
     where
         R: 'static,
     {
-        // Priority is ignored for foreground tasks - they run in order on the main thread
-        self.inner.spawn(future)
+        self.spawn(future)
     }
 
     /// On platforms with dedicated support, enqueues the given future to run

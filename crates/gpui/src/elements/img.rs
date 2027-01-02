@@ -159,6 +159,31 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// The redraw for the end of the frame on screen, and the time it is due.
+    frame_wake: Option<(Instant, Task<()>)>,
+}
+
+/// Redraws the window at `frame_end`, the time the frame on screen ends. A redraw that is still
+/// pending for that time is kept. Replacing the task drops the old one, which cancels its timer.
+fn wake_at_frame_end(state: &mut ImgState, frame_end: Instant, window: &Window, cx: &App) {
+    if let Some((due, wake)) = &state.frame_wake
+        && *due == frame_end
+        && !wake.is_ready()
+    {
+        return;
+    }
+    let view = window.rendered_view();
+    let executor = cx.background_executor();
+    let timer = executor.timer(frame_end.saturating_duration_since(executor.now()));
+    let wake = window.spawn(cx, async move |cx| {
+        timer.await;
+        cx.update(move |window, cx| match view {
+            Some(view) => cx.notify(view),
+            None => window.refresh(),
+        })
+        .ok();
+    });
+    state.frame_wake = Some((frame_end, wake));
 }
 
 /// The image layout state between frames
@@ -212,7 +237,7 @@ impl Element for Img {
                                 state.frame_index = state.frame_index.min(max_frame_index);
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
-                                        let current_time = Instant::now();
+                                        let current_time = cx.background_executor().now();
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
@@ -290,12 +315,13 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some()
-                                && data.is_animated()
-                                && window.is_window_active()
-                                && !cx.reduce_motion()
+                            // Redraw when the frame on screen ends.
+                            if let Some(state) = &mut state
+                                && let Some(last_frame_time) = state.last_frame_time
+                                && let Some(frame_end) = last_frame_time
+                                    .checked_add(data.frame_duration(state.frame_index))
                             {
-                                window.request_animation_frame();
+                                wake_at_frame_end(state, frame_end, window, cx);
                             }
                         }
                         Some(_err) => {
@@ -418,7 +444,7 @@ impl Element for Img {
                         } else {
                             PlaybackMode::Paused
                         };
-                        window.paint_streamed_image(
+                        let frame_end = window.paint_streamed_image(
                             bounds,
                             new_bounds,
                             corner_radii,
@@ -426,18 +452,27 @@ impl Element for Img {
                             mode,
                             self.style.grayscale,
                             cx,
-                        )
+                        );
+                        window.with_optional_state_mut::<ImgState, _>(
+                            global_id,
+                            |state, window| {
+                                if let (Some(state), Some(frame_end)) = (state, frame_end) {
+                                    wake_at_frame_end(state, frame_end, window, cx);
+                                }
+                            },
+                        );
                     } else {
-                        window.paint_image(
-                            bounds,
-                            new_bounds,
-                            corner_radii,
-                            data,
-                            layout_state.frame_index,
-                            self.style.grayscale,
-                        )
+                        window
+                            .paint_image(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                data,
+                                layout_state.frame_index,
+                                self.style.grayscale,
+                            )
+                            .log_err();
                     }
-                    .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }
@@ -465,9 +500,9 @@ mod tests {
     use super::*;
     use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, Empty, ImageCacheError, IntoElement,
-        Modifiers, ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px,
-        relative, size,
+        AppContext as _, Context, Corners, DevicePixels, Empty, ImageCacheError, ImageFrame,
+        IntoElement, Modifiers, ParentElement as _, Render, RequestFrameOptions, Size,
+        TestAppContext, canvas, div, point, px, relative, size,
     };
     use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -1175,6 +1210,104 @@ mod tests {
                 .debug_bounds("image")
                 .expect("the image should be laid out");
             assert_eq!(bounds.size, expected, "sizing {index}");
+        }
+    }
+
+    struct AnimatedImageView {
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for AnimatedImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID)
+        }
+    }
+
+    #[gpui::test]
+    fn animated_image_redraws_only_when_its_frame_ends(cx: &mut TestAppContext) {
+        let frame = |colour: [u8; 4]| {
+            ImageFrame::from_bgra(1, 1, colour.to_vec(), Duration::from_millis(100)).unwrap()
+        };
+        let image = Arc::new(RenderImage::from_frames([
+            frame([0, 0, 255, 255]),
+            frame([255, 0, 0, 255]),
+        ]));
+        let window = cx.add_window(|_, _| AnimatedImageView { image });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        // The tile the window drew last: each frame of the picture has its own.
+        let shown = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| {
+                    window
+                        .rendered_frame
+                        .scene
+                        .polychrome_sprites
+                        .last()
+                        .unwrap()
+                        .tile
+                        .tile_id
+                })
+                .unwrap()
+        };
+        let first_frame = shown(cx);
+        let drawn = platform_window.draw_count();
+
+        // 50 ms into frame 0 (100 ms): a vsync draws nothing.
+        cx.advance_clock(Duration::from_millis(50));
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn);
+
+        // Frame 0 ends at 100 ms: its wake redraws the window, and frame 1 is shown.
+        cx.advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn + 1);
+        let second_frame = shown(cx);
+        assert_ne!(second_frame, first_frame);
+
+        // Frame 1 ends at 200 ms, and frame 0 comes back.
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(platform_window.draw_count(), drawn + 2);
+        assert_eq!(shown(cx), first_frame);
+    }
+
+    #[gpui::test]
+    fn animated_image_with_the_longest_delay_does_not_overflow(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::MAX).unwrap();
+        let image = Arc::new(RenderImage::from_frames([frame(), frame()]));
+        let window = cx.add_window(|_, _| AnimatedImageView { image });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        assert!(platform_window.simulate_frame_request(RequestFrameOptions::default()));
+    }
+
+    #[gpui::test]
+    fn animated_images_can_be_drawn_without_a_view(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::from_millis(100));
+        let retained = RenderImage::from_frames([frame().unwrap(), frame().unwrap()]);
+        let streamed =
+            RenderImage::from_animation(0, move || Ok([frame(), frame()].into_iter())).unwrap();
+        for image in [retained, streamed].map(Arc::new) {
+            let mut cx = cx.add_empty_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            let bounds = size(px(10.), px(10.));
+            cx.draw(point(px(0.), px(0.)), bounds, |_, _| {
+                img(ImageSource::Render(image)).id(TEST_IMG_ID).size_full()
+            });
+            cx.run_until_parked();
+
+            let draw_count = cx.platform_window().draw_count();
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert!(cx.platform_window().draw_count() > draw_count);
         }
     }
 }

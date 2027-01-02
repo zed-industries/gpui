@@ -1123,8 +1123,7 @@ impl X11WindowStatePtr {
         )?;
 
         if reply.value_len != 0 {
-            if let Ok(bytes) = reply.value[0..4].try_into() {
-                let atom = u32::from_ne_bytes(bytes);
+            if let Some(atom) = reply.value32().and_then(|mut values| values.next()) {
                 let edge_constraints = EdgeConstraints::from_atom(atom);
                 state.edge_constraints.replace(edge_constraints);
             } else {

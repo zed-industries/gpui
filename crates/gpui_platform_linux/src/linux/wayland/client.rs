@@ -656,10 +656,27 @@ impl WaylandKeymap {
 }
 
 pub(crate) struct KeyRepeat {
-    characters_per_second: u32,
+    /// `None` if the compositor turned key repeat off.
+    interval: Option<Duration>,
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+}
+
+impl KeyRepeat {
+    /// Applies the repeats per second and the delay in milliseconds from the compositor.
+    fn set_info(&mut self, rate: i32, delay: i32) {
+        // The protocol forbids negative values.
+        let (Ok(rate), Ok(delay)) = (u32::try_from(rate), u64::try_from(delay)) else {
+            log::warn!("Ignoring invalid key repeat info: rate {rate}, delay {delay}");
+            return;
+        };
+        // An interval that rounds down to zero would keep the event loop busy.
+        self.interval = Duration::from_secs(1)
+            .checked_div(rate)
+            .map(|interval| interval.max(Duration::from_millis(1)));
+        self.delay = Duration::from_millis(delay);
+    }
 }
 
 pub(crate) enum PendingActivation {
@@ -1268,7 +1285,7 @@ impl WaylandConnection {
                 current_count: 0,
             },
             repeat: KeyRepeat {
-                characters_per_second: 16,
+                interval: Some(Duration::from_secs(1) / 16),
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
@@ -2243,8 +2260,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = rate as u32;
-                state.repeat.delay = Duration::from_millis(delay as u64);
+                state.repeat.set_info(rate, delay);
             }
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 let Some(compose) = state.keymap.load(format, fd, size).log_err() else {
@@ -2396,8 +2412,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         state.repeat.current_id += 1;
                         state.repeat.current_keycode = Some(keycode);
 
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
+                        let repeat_interval = state.repeat.interval;
                         let id = state.repeat.current_id;
                         state
                             .loop_handle
@@ -2412,12 +2427,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     let Some(client) = this.0.upgrade() else {
                                         return TimeoutAction::Drop;
                                     };
+                                    let Some(repeat_interval) = repeat_interval else {
+                                        return TimeoutAction::Drop;
+                                    };
                                     let state = client.borrow();
                                     let is_repeating = id == state.repeat.current_id
                                         && state.repeat.current_keycode.is_some()
                                         && state.keyboard_focused_window.is_some();
 
-                                    if !is_repeating || rate == 0 {
+                                    if !is_repeating {
                                         return TimeoutAction::Drop;
                                     }
 
@@ -3942,5 +3960,27 @@ mod tests {
         std::fs::remove_file(&path).expect("remove keymap file");
         file.write_all(contents).expect("write keymap file");
         OwnedFd::from(file)
+    }
+
+    #[test]
+    fn repeat_info_never_gives_a_zero_interval() {
+        let mut repeat = KeyRepeat {
+            interval: None,
+            delay: Duration::ZERO,
+            current_id: 0,
+            current_keycode: None,
+        };
+        let mut set_info = |rate, delay| {
+            repeat.set_info(rate, delay);
+            (repeat.interval, repeat.delay.as_millis())
+        };
+        assert_eq!(set_info(25, 600), (Some(Duration::from_millis(40)), 600));
+        for (rate, delay) in [(-1, 600), (i32::MIN, 600), (25, -1)] {
+            let previous = (Some(Duration::from_millis(40)), 600);
+            assert_eq!(set_info(rate, delay), previous, "{rate}, {delay}");
+        }
+        let fastest = Some(Duration::from_millis(1));
+        assert_eq!(set_info(i32::MAX, 0), (fastest, 0));
+        assert_eq!(set_info(0, 300), (None, 300));
     }
 }

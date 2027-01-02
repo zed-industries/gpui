@@ -651,15 +651,16 @@ impl<'a, T: 'static> Context<'a, T> {
         window.spawn(self, async move |cx| f(view, cx).await)
     }
 
-    /// Schedule a future to be run asynchronously with the given priority.
-    /// The given callback is invoked with a [`WeakEntity<V>`] to avoid leaking the entity for a long-running process.
-    /// It's also given an [`AsyncWindowContext`], which can be used to access the state of the entity across await points.
-    /// The returned future will be polled on the main thread.
+    /// Schedule a future to be run asynchronously, like [`Self::spawn_in`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn_in` instead"
+    )]
     #[track_caller]
     #[inline(always)]
     pub fn spawn_in_with_priority<AsyncFn, R>(
         &self,
-        priority: Priority,
+        _priority: Priority,
         window: &Window,
         f: AsyncFn,
     ) -> Task<R>
@@ -667,8 +668,7 @@ impl<'a, T: 'static> Context<'a, T> {
         R: 'static,
         AsyncFn: AsyncFnOnce(WeakEntity<T>, &mut AsyncWindowContext) -> R + 'static,
     {
-        let view = self.weak_entity();
-        window.spawn_with_priority(priority, self, async move |cx| f(view, cx).await)
+        self.spawn_in(window, f)
     }
 
     /// Register a callback to be invoked when the given global state changes.

@@ -53,7 +53,9 @@ pub(crate) fn modifiers_from_xinput_info(modifier_info: xinput::ModifierInfo) ->
     }
 }
 
-pub(crate) fn pressed_button_from_mask(button_mask: u32) -> Option<MouseButton> {
+/// XInput masks are as long as the device needs, so a device without buttons has an empty one.
+pub(crate) fn pressed_button_from_mask(button_mask: &[u32]) -> Option<MouseButton> {
+    let button_mask = button_mask.first()?;
     Some(if button_mask & 2 == 2 {
         MouseButton::Left
     } else if button_mask & 4 == 4 {
@@ -63,6 +65,11 @@ pub(crate) fn pressed_button_from_mask(button_mask: u32) -> Option<MouseButton> 
     } else {
         return None;
     })
+}
+
+/// Whether an event changes the X or Y position, which are the first two valuators.
+pub(crate) fn has_position_change(valuator_mask: &[u32]) -> bool {
+    valuator_mask.first().is_some_and(|bits| bits & 3 != 0)
 }
 
 pub(crate) fn get_valuator_axis_index(
@@ -150,5 +157,21 @@ mod tests {
         assert!(get_valuator_axis_index(&vec![0b1010, 0b1], 33) == None);
 
         assert!(get_valuator_axis_index(&vec![0b1010, 0b101], 34) == Some(3));
+    }
+
+    #[test]
+    fn input_masks_can_be_empty() {
+        assert_eq!(pressed_button_from_mask(&[]), None);
+        assert_eq!(pressed_button_from_mask(&[0]), None);
+        assert_eq!(pressed_button_from_mask(&[1 << 1]), Some(MouseButton::Left));
+        assert_eq!(
+            pressed_button_from_mask(&[1 << 3, 0]),
+            Some(MouseButton::Right)
+        );
+
+        assert!(!has_position_change(&[]));
+        assert!(!has_position_change(&[1 << 2]));
+        assert!(has_position_change(&[1 << 0]));
+        assert!(has_position_change(&[1 << 1, 0]));
     }
 }

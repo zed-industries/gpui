@@ -2786,23 +2786,19 @@ impl App {
             .spawn_boxed(async move { f(&mut cx).await }.boxed_local())
     }
 
-    /// Spawns the future returned by the given function on the main thread with
-    /// the given priority. The closure will be invoked with [AsyncApp], which
-    /// allows the application state to be accessed across await points.
-    pub fn spawn_with_priority<AsyncFn, R>(&self, priority: Priority, f: AsyncFn) -> Task<R>
+    /// Spawns the future returned by the given function on the main thread, like
+    /// [`Self::spawn`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
+    #[track_caller]
+    pub fn spawn_with_priority<AsyncFn, R>(&self, _priority: Priority, f: AsyncFn) -> Task<R>
     where
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
         R: 'static,
     {
-        if self.resources.quitting.get() {
-            debug_panic!("Can't spawn on main thread after on_app_quit")
-        };
-
-        let mut cx = self.to_async();
-
-        self.resources
-            .foreground_executor
-            .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+        self.spawn(f)
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities

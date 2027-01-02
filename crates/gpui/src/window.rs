@@ -50,7 +50,7 @@ use crate::{
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
-    assets::PlaybackMode,
+    assets::{PlaybackMode, PlaybackPosition},
     element::PathHash,
     key_dispatch::{DispatchNodeId, DispatchTree, Replay},
     point,
@@ -2982,7 +2982,7 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        match self.rendered_entity_stack.last().copied() {
+        match self.rendered_view() {
             Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
             None => self.on_next_frame(|window, _| window.refresh()),
         }
@@ -3033,13 +3033,16 @@ impl Window {
         })
     }
 
-    /// Spawn the future returned by the given closure on the application thread
-    /// pool, with the given priority. The closure is provided a handle to the
-    /// current window and an `AsyncWindowContext` for use within your future.
+    /// Spawn the future returned by the given closure on the main thread, like
+    /// [`Self::spawn`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
     #[track_caller]
     pub fn spawn_with_priority<AsyncFn, R>(
         &self,
-        priority: Priority,
+        _priority: Priority,
         cx: &App,
         f: AsyncFn,
     ) -> Task<R>
@@ -3047,11 +3050,7 @@ impl Window {
         R: 'static,
         AsyncFn: AsyncFnOnce(&mut AsyncWindowContext) -> R + 'static,
     {
-        let handle = self.handle;
-        cx.spawn_with_priority(priority, async move |app| {
-            let mut async_window_cx = AsyncWindowContext::new_context(app.clone(), handle);
-            f(&mut async_window_cx).await
-        })
+        self.spawn(cx, f)
     }
 
     /// Notify the window that its bounds have changed.
@@ -5796,7 +5795,8 @@ impl Window {
         )
     }
 
-    /// Advances a streamed animation and paints its current frame, unless it is clipped.
+    /// Advances a streamed animation and paints its current frame, unless it is clipped. Returns
+    /// when to paint it again.
     pub(crate) fn paint_streamed_image(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5806,8 +5806,9 @@ impl Window {
         mode: PlaybackMode,
         grayscale: bool,
         cx: &App,
-    ) -> Result<()> {
+    ) -> Option<Instant> {
         let draw = self.image_draw_id();
+        let mut next_paint = None;
         self.paint_image_frame(
             bounds,
             image_bounds,
@@ -5815,7 +5816,12 @@ impl Window {
             data,
             || {
                 data.stream()
-                    .and_then(|stream| stream.advance(mode, draw, cx.background_executor()))
+                    .and_then(|stream| {
+                        let PlaybackPosition { frame, frame_end } =
+                            stream.advance(mode, draw, cx.background_executor());
+                        next_paint = frame_end;
+                        frame
+                    })
                     .map_or_else(
                         || PaintedFrame::Retained(0, &data.retained_frames()[0]),
                         PaintedFrame::Streamed,
@@ -5823,6 +5829,8 @@ impl Window {
             },
             grayscale,
         )
+        .log_err();
+        next_paint
     }
 
     fn paint_image_frame<'a>(
@@ -6278,7 +6286,12 @@ impl Window {
     /// Get the entity ID for the currently rendering view
     pub fn current_view(&self) -> EntityId {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.rendered_entity_stack.last().copied().unwrap()
+        self.rendered_view().unwrap()
+    }
+
+    /// The view being drawn, or `None` for an element drawn outside of any view.
+    pub(crate) fn rendered_view(&self) -> Option<EntityId> {
+        self.rendered_entity_stack.last().copied()
     }
 
     #[inline]
@@ -14085,6 +14098,65 @@ mod inspector_tests {
     use crate::{
         DivInspectorState, InspectorElementId, MouseDownEvent, StyleRefinement, TestAppContext, div,
     };
+
+    #[gpui::test]
+    fn picking_again_reuses_cached_views_in_the_inspector(cx: &mut TestAppContext) {
+        struct Pickable;
+
+        impl Render for Pickable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("pickable").size_full()
+            }
+        }
+
+        struct CachedPane {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size(px(10.)).bg(crate::red())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let pane = cx.new(|_| CachedPane {
+            renders: renders.clone(),
+        });
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                AnyView::from(pane.clone())
+                    .cached(StyleRefinement::default().size(px(10.)))
+                    .into_any_element()
+            }));
+        });
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
+            window.toggle_inspector(cx);
+            Pickable
+        });
+        cx.run_until_parked();
+
+        // Pick an element, so that the pane is recorded while nothing is being picked.
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+        cx.update(|window, cx| {
+            assert!(!window.is_inspector_picking(cx));
+            window.draw(cx);
+            window.draw(cx);
+            let rendered = renders.get();
+
+            let inspector = window.inspector.clone().unwrap();
+            inspector.update(cx, |inspector, _| inspector.start_picking());
+            window.draw(cx);
+            assert_eq!(renders.get(), rendered);
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.background == crate::red().into())
+            );
+        });
+    }
 
     #[gpui::test]
     fn inspector_only_tracks_its_open_window(cx: &mut TestAppContext) {

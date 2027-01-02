@@ -324,7 +324,9 @@ mod image_tests {
                     window: WindowId::from(1),
                     frame: draw,
                 };
-                let frame = stream.advance(PlaybackMode::Playing, draw, &cx.executor());
+                let frame = stream
+                    .advance(PlaybackMode::Playing, draw, &cx.executor())
+                    .frame;
                 cx.run_until_parked();
                 frame
             };
