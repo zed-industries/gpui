@@ -1148,12 +1148,7 @@ impl WindowsWindowInner {
         // With a custom title bar, ask the system theme where the resize border is
         // over the top of the window, so it matches windows with a system title bar.
         let edge = self.hit_test_caption_resize(handle, screen);
-        let is_button = drag_area.is_some_and(|hit| CaptionButton::from_hit(hit as u32).is_some());
-        match edge {
-            Some(HTTOP | HTTOPLEFT | HTTOPRIGHT) => edge.map(|hit| hit as _),
-            Some(HTLEFT | HTRIGHT) if !is_button => edge.map(|hit| hit as _),
-            _ => drag_area,
-        }
+        caption_hit(drag_area, edge)
     }
 
     fn handle_theme_changed_msg(&self) -> Option<isize> {
@@ -1992,16 +1987,48 @@ pub(super) fn notify_frame_changed(handle: HWND) {
     }
 }
 
+fn caption_hit(area: Option<isize>, edge: Option<u32>) -> Option<isize> {
+    // Keep the entire button clickable where the resize band overlaps it.
+    if area.is_some_and(|hit| CaptionButton::from_hit(hit as u32).is_some()) {
+        return area;
+    }
+    match edge {
+        Some(hit @ (HTTOP | HTTOPLEFT | HTTOPRIGHT | HTLEFT | HTRIGHT)) => Some(hit as isize),
+        _ => area,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{hidden_titlebar_getobject_result, read_sized, utf16_from_bytes};
+    use super::{caption_hit, hidden_titlebar_getobject_result, read_sized, utf16_from_bytes};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
         UI::{
             Input::Ime::{IMM_ERROR_GENERAL, IMM_ERROR_NODATA},
-            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+            WindowsAndMessaging::{
+                HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
+                HTTOPLEFT, HTTOPRIGHT, OBJID_CLIENT, OBJID_TITLEBAR,
+            },
         },
     };
+
+    #[test]
+    fn caption_buttons_take_priority_over_resize_edges() {
+        for edge in [HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT, HTRIGHT] {
+            for button in [HTCLOSE, HTMAXBUTTON, HTMINBUTTON] {
+                let hit = Some(button as isize);
+                assert_eq!(caption_hit(hit, Some(edge)), hit);
+            }
+            assert_eq!(caption_hit(None, Some(edge)), Some(edge as isize));
+            assert_eq!(
+                caption_hit(Some(HTCAPTION as isize), Some(edge)),
+                Some(edge as isize)
+            );
+        }
+        let drag = Some(HTCAPTION as isize);
+        assert_eq!(caption_hit(drag, None), drag);
+        assert_eq!(caption_hit(drag, Some(HTCLIENT)), drag);
+    }
 
     #[test]
     fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {
