@@ -314,9 +314,9 @@ impl Element for Img {
                             // of asking for a frame at every vsync (`request_animation_frame`).
                             if let Some(state) = &mut state
                                 && let Some(last_frame_time) = state.last_frame_time
+                                && let Some(frame_end) = last_frame_time
+                                    .checked_add(data.frame_duration(state.frame_index))
                             {
-                                let frame_end =
-                                    last_frame_time + data.frame_duration(state.frame_index);
                                 wake_at_frame_end(state, frame_end, window, cx);
                             }
                         }
@@ -440,7 +440,7 @@ impl Element for Img {
                         } else {
                             PlaybackMode::Paused
                         };
-                        window.paint_streamed_image(
+                        let frame_end = window.paint_streamed_image(
                             bounds,
                             new_bounds,
                             corner_radii,
@@ -448,18 +448,27 @@ impl Element for Img {
                             mode,
                             self.style.grayscale,
                             cx,
-                        )
+                        );
+                        window.with_optional_state_mut::<ImgState, _>(
+                            global_id,
+                            |state, window| {
+                                if let (Some(state), Some(frame_end)) = (state, frame_end) {
+                                    wake_at_frame_end(state, frame_end, window, cx);
+                                }
+                            },
+                        );
                     } else {
-                        window.paint_image(
-                            bounds,
-                            new_bounds,
-                            corner_radii,
-                            data,
-                            layout_state.frame_index,
-                            self.style.grayscale,
-                        )
+                        window
+                            .paint_image(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                data,
+                                layout_state.frame_index,
+                                self.style.grayscale,
+                            )
+                            .log_err();
                     }
-                    .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }
@@ -1261,5 +1270,16 @@ mod tests {
         platform_window.simulate_frame_request(RequestFrameOptions::default());
         assert_eq!(platform_window.draw_count(), drawn + 2);
         assert_eq!(shown(cx), first_frame);
+    }
+
+    #[gpui::test]
+    fn animated_image_with_the_longest_delay_does_not_overflow(cx: &mut TestAppContext) {
+        let frame = || ImageFrame::from_bgra(1, 1, vec![0; 4], Duration::MAX).unwrap();
+        let image = Arc::new(RenderImage::from_frames([frame(), frame()]));
+        let window = cx.add_window(|_, _| AnimatedImageView { image });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        assert!(platform_window.simulate_frame_request(RequestFrameOptions::default()));
     }
 }

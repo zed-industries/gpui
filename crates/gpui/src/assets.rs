@@ -16,7 +16,7 @@ pub use image_cache::{
 pub use image_loader::{ImageAssetLoader, ImageCacheError, ImgResourceLoader};
 pub use image_source::ImageSource;
 
-pub(crate) use animation::{DrawId, PlaybackMode, StreamedFrame};
+pub(crate) use animation::{DrawId, PlaybackMode, PlaybackPosition, StreamedFrame};
 
 use crate::{DevicePixels, ImageFormat, ParsedSvg, Pixels, Result, SharedString, Size, size};
 use animation::AnimationStream;

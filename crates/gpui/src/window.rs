@@ -50,7 +50,7 @@ use crate::{
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
-    assets::PlaybackMode,
+    assets::{PlaybackMode, PlaybackPosition},
     element::PathHash,
     key_dispatch::{DispatchNodeId, DispatchTree, Replay},
     point,
@@ -5796,7 +5796,8 @@ impl Window {
         )
     }
 
-    /// Advances a streamed animation and paints its current frame, unless it is clipped.
+    /// Advances a streamed animation and paints its current frame, unless it is clipped. Returns
+    /// when to paint it again.
     pub(crate) fn paint_streamed_image(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5806,8 +5807,9 @@ impl Window {
         mode: PlaybackMode,
         grayscale: bool,
         cx: &App,
-    ) -> Result<()> {
+    ) -> Option<Instant> {
         let draw = self.image_draw_id();
+        let mut next_paint = None;
         self.paint_image_frame(
             bounds,
             image_bounds,
@@ -5815,7 +5817,12 @@ impl Window {
             data,
             || {
                 data.stream()
-                    .and_then(|stream| stream.advance(mode, draw, cx.background_executor()))
+                    .and_then(|stream| {
+                        let PlaybackPosition { frame, frame_end } =
+                            stream.advance(mode, draw, cx.background_executor());
+                        next_paint = frame_end;
+                        frame
+                    })
                     .map_or_else(
                         || PaintedFrame::Retained(0, &data.retained_frames()[0]),
                         PaintedFrame::Streamed,
@@ -5823,6 +5830,8 @@ impl Window {
             },
             grayscale,
         )
+        .log_err();
+        next_paint
     }
 
     fn paint_image_frame<'a>(

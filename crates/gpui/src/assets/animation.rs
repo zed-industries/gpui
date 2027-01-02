@@ -48,10 +48,19 @@ pub(crate) struct StreamedFrame {
     pub(crate) frame: Arc<ImageFrame>,
 }
 
+pub(crate) struct PlaybackPosition {
+    /// The frame to paint, or `None` for the image's first frame.
+    pub(crate) frame: Option<StreamedFrame>,
+    /// When to paint again, which has passed if the next frame is late. `None` if the animation
+    /// is paused or can't continue.
+    pub(crate) frame_end: Option<Instant>,
+}
+
 /// An animation decoded during playback. Every element that shows it shares one playhead.
 pub(crate) struct AnimationStream {
     open: OpenFrames,
     frame_size: Size<DevicePixels>,
+    first_delay: Duration,
     buffered_frames: usize,
     playback: Arc<Mutex<Playback>>,
 }
@@ -67,32 +76,39 @@ impl AnimationStream {
         Self {
             open: Arc::new(move || Ok(Box::new(open()?) as FrameIterator)),
             frame_size: first_frame.size(),
+            first_delay: first_frame.delay,
             buffered_frames: buffered_frames(first_frame.as_bytes().len()),
             playback: Arc::default(),
         }
     }
 
     /// Moves to the next frame if it is due and decoded, and decodes ahead in the background.
-    /// Returns the frame to paint, or `None` while that is the image's first frame.
     pub(crate) fn advance(
         &self,
         mode: PlaybackMode,
         draw: DrawId,
         executor: &BackgroundExecutor,
-    ) -> Option<StreamedFrame> {
+    ) -> PlaybackPosition {
         let now = executor.now();
         let mut playback = self.playback.lock();
-        let Playback { current, active } = &mut *playback;
+        let Playback { shown, active } = &mut *playback;
         match mode {
             PlaybackMode::Playing => {}
             PlaybackMode::Paused => {
                 if let Some(active) = active {
                     active.last_used = now;
                 }
-                return current.clone();
+                return PlaybackPosition {
+                    frame: shown.as_ref().and_then(|shown| shown.frame.clone()),
+                    frame_end: None,
+                };
             }
         }
 
+        let shown = shown.get_or_insert(ShownFrame {
+            frame: None,
+            since: now,
+        });
         let active = active.get_or_insert_with(|| {
             executor
                 .spawn(release_when_unused(
@@ -101,7 +117,6 @@ impl AnimationStream {
                 ))
                 .detach();
             ActivePlayback {
-                shown_at: now,
                 last_used: now,
                 last_draw: None,
                 upcoming: VecDeque::new(),
@@ -110,14 +125,14 @@ impl AnimationStream {
                     frame_size: self.frame_size,
                     frames: None,
                     next_index: 0,
-                    resume_at: current.as_ref().map_or(0, |current| current.index + 1),
+                    resume_at: shown.frame.as_ref().map_or(0, |frame| frame.index + 1),
                     reported_error: false,
                 }),
             }
         });
         active.last_used = now;
         if active.last_draw.replace(draw) != Some(draw) {
-            active.show_due_frame(current, now);
+            shown.replace_if_due(&mut active.upcoming, now);
         }
 
         if active.upcoming.len() < self.buffered_frames {
@@ -131,7 +146,20 @@ impl AnimationStream {
                 decoder @ (Decoder::Running | Decoder::Finished) => active.decoder = decoder,
             }
         }
-        current.clone()
+        let frame_end = match active.decoder {
+            Decoder::Finished if active.upcoming.is_empty() => None,
+            Decoder::Ready(_) | Decoder::Running | Decoder::Finished => {
+                let delay = shown
+                    .frame
+                    .as_ref()
+                    .map_or(self.first_delay, |shown| shown.frame.delay);
+                shown.since.checked_add(delay)
+            }
+        };
+        PlaybackPosition {
+            frame: shown.frame.clone(),
+            frame_end,
+        }
     }
 }
 
@@ -150,13 +178,18 @@ pub(crate) fn ensure_frame_size(frame: &ImageFrame, expected: Size<DevicePixels>
 
 #[derive(Default)]
 struct Playback {
-    /// The frame on screen, kept while the rest is released so that playback resumes from it.
-    current: Option<StreamedFrame>,
+    /// Kept while the rest is released, so that playback resumes from it.
+    shown: Option<ShownFrame>,
     active: Option<ActivePlayback>,
 }
 
+struct ShownFrame {
+    /// `None` while that is the image's first frame, before it has been decoded again.
+    frame: Option<StreamedFrame>,
+    since: Instant,
+}
+
 struct ActivePlayback {
-    shown_at: Instant,
     last_used: Instant,
     last_draw: Option<DrawId>,
     upcoming: VecDeque<StreamedFrame>,
@@ -169,29 +202,30 @@ enum Decoder {
     Finished,
 }
 
-impl ActivePlayback {
-    fn show_due_frame(&mut self, current: &mut Option<StreamedFrame>, now: Instant) {
-        let Some(shown) = current else {
-            // The image's first frame is already on screen, so its time is running.
-            *current = self.upcoming.pop_front();
+impl ShownFrame {
+    fn replace_if_due(&mut self, upcoming: &mut VecDeque<StreamedFrame>, now: Instant) {
+        if self.frame.is_none() {
+            self.frame = upcoming.pop_front();
+        }
+        let Some(shown) = &self.frame else {
             return;
         };
         let Some(late) = now
-            .saturating_duration_since(self.shown_at)
+            .saturating_duration_since(self.since)
             .checked_sub(shown.frame.delay)
         else {
             return;
         };
-        let Some(next) = self.upcoming.pop_front() else {
+        let Some(next) = upcoming.pop_front() else {
             return;
         };
         // Resume from here after a long pause instead of rushing through the missed frames.
-        self.shown_at = if late < next.frame.delay {
+        self.since = if late < next.frame.delay {
             now - late
         } else {
             now
         };
-        *current = Some(next);
+        self.frame = Some(next);
     }
 }
 
@@ -329,8 +363,8 @@ mod tests {
     use super::*;
     use crate::{
         Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        RenderImage, RenderImageFrames, Styled as _, TestAppContext, VisualTestContext, Window,
-        div, img, px,
+        RenderImage, RenderImageFrames, RequestFrameOptions, Styled as _, TestAppContext,
+        VisualTestContext, Window, div, img, px,
     };
     use std::sync::{
         OnceLock,
@@ -375,7 +409,7 @@ mod tests {
 
     fn shown(image: &RenderImage) -> Option<(usize, u8)> {
         let playback = playback(image).lock();
-        let StreamedFrame { index, frame } = playback.current.as_ref()?;
+        let StreamedFrame { index, frame } = playback.shown.as_ref()?.frame.as_ref()?;
         Some((*index, frame.as_bytes()[0]))
     }
 
@@ -401,7 +435,11 @@ mod tests {
     #[crate::test]
     fn frames_play_in_order_and_loop(cx: &mut TestAppContext) {
         let (image, _) = animation(6);
-        advance(&image, cx, PlaybackMode::Playing);
+        let first_frame_end = cx.executor().now() + DELAY;
+        let stream = image.stream().unwrap();
+        let position = stream.advance(PlaybackMode::Playing, next_draw(), &cx.executor());
+        cx.run_until_parked();
+        assert_eq!(position.frame_end, Some(first_frame_end));
         assert_eq!(shown(&image), None);
         advance(&image, cx, PlaybackMode::Playing);
         for index in (0..6).chain(0..6).chain(0..2) {
@@ -542,18 +580,15 @@ mod tests {
             (DELAY * 3, DELAY),
         ] {
             let start = Instant::now();
-            let mut current = None;
-            let mut active = ActivePlayback {
-                shown_at: start,
-                last_used: start,
-                last_draw: None,
-                upcoming: VecDeque::new(),
-                decoder: Decoder::Finished,
+            let mut upcoming = VecDeque::new();
+            let mut shown = ShownFrame {
+                frame: None,
+                since: start,
             };
             let mut shown_at = |now: Instant, arrived: &[usize]| {
-                active.upcoming.extend(arrived.iter().copied().map(decoded));
-                active.show_due_frame(&mut current, now);
-                current.as_ref().unwrap().index
+                upcoming.extend(arrived.iter().copied().map(decoded));
+                shown.replace_if_due(&mut upcoming, now);
+                shown.frame.as_ref().unwrap().index
             };
             assert_eq!(shown_at(start, &[0]), 0);
             let arrival = start + DELAY + late;
@@ -754,6 +789,130 @@ mod tests {
         }
     }
 
+    /// Runs what is due and delivers a vsync. Returns whether the window drew.
+    fn vsync(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        let window = cx.platform_window();
+        let draw_count = window.draw_count();
+        window.simulate_frame_request(RequestFrameOptions::default());
+        let drew = window.draw_count() > draw_count;
+        cx.run_until_parked();
+        drew
+    }
+
+    #[track_caller]
+    fn settle(cx: &mut VisualTestContext) {
+        assert!(
+            (0..10).any(|_| !vsync(cx)),
+            "the window never stops drawing"
+        );
+    }
+
+    #[crate::test]
+    fn windows_redraw_only_when_a_frame_ends(cx: &mut TestAppContext) {
+        let (image, _) = animation(6);
+        let (view, mut cx) = open_copies(&image, Placement::Visible, cx);
+        let cx = &mut cx;
+        settle(cx);
+        for index in (1..6).chain(0..3) {
+            cx.advance_clock(DELAY / 2);
+            assert!(!vsync(cx));
+            cx.advance_clock(DELAY / 2);
+            assert!(vsync(cx));
+            assert!(!vsync(cx));
+            assert_eq!(shown(&image), Some((index, index as u8)));
+            assert_eq!(resident(&image, cx), [index]);
+        }
+
+        let place = |placement, cx: &mut VisualTestContext| {
+            view.update(cx, |copies, cx| {
+                copies.placement = placement;
+                cx.notify();
+            })
+        };
+        place(Placement::Clipped, cx);
+        cx.advance_clock(DELAY);
+        settle(cx);
+        cx.advance_clock(DELAY * 5);
+        assert!(!vsync(cx));
+
+        place(Placement::Visible, cx);
+        assert!(vsync(cx));
+        assert_eq!(shown(&image), Some((3, 3)));
+        cx.advance_clock(DELAY);
+        assert!(vsync(cx));
+        assert_eq!(shown(&image), Some((4, 4)));
+    }
+
+    #[crate::test]
+    fn frames_that_outlast_their_decoder_still_end(cx: &mut TestAppContext) {
+        let delay = RELEASE_DELAY * 3;
+        let (image, _) = animation_with_delay(3, delay);
+        let (_, mut cx) = open_copies(&image, Placement::Visible, cx);
+        let cx = &mut cx;
+        settle(cx);
+        for index in [1, 2, 0, 1] {
+            cx.advance_clock(delay - Duration::from_millis(1));
+            assert!(!vsync(cx));
+            assert_eq!(upcoming(&image), None);
+            cx.advance_clock(Duration::from_millis(1));
+            settle(cx);
+            assert_eq!(resident(&image, cx), [index]);
+        }
+    }
+
+    #[crate::test]
+    fn a_new_image_does_not_wait_for_the_end_of_the_old_one(cx: &mut TestAppContext) {
+        let (slow, _) = animation_with_delay(3, DELAY * 100);
+        let (fast, _) = animation(3);
+        let (view, mut cx) = open_copies(&slow, Placement::Visible, cx);
+        let cx = &mut cx;
+        settle(cx);
+        view.update(cx, |copies, cx| {
+            copies.image = Some(fast.clone());
+            cx.notify();
+        });
+        settle(cx);
+        cx.advance_clock(DELAY);
+        assert!(vsync(cx));
+        assert_eq!(resident(&fast, cx), [1]);
+    }
+
+    #[crate::test]
+    fn windows_keep_redrawing_until_a_late_frame_arrives(cx: &mut TestAppContext) {
+        let (image, _) = animation(6);
+        let (_, mut cx) = open_copies(&image, Placement::Visible, cx);
+        let cx = &mut cx;
+        settle(cx);
+        let decoded = {
+            let mut playback = playback(&image).lock();
+            let active = playback.active.as_mut().unwrap();
+            active.decoder = Decoder::Running;
+            mem::take(&mut active.upcoming)
+        };
+        cx.advance_clock(DELAY);
+        for _ in 0..3 {
+            assert!(vsync(cx));
+        }
+        playback(&image).lock().active.as_mut().unwrap().upcoming = decoded;
+        assert!(vsync(cx));
+        assert_eq!(resident(&image, cx), [1]);
+        assert!(!vsync(cx));
+    }
+
+    #[crate::test]
+    fn animations_that_cannot_play_do_not_redraw(cx: &mut TestAppContext) {
+        let (image, _) = animation_playing(|| vec![Err(anyhow::anyhow!("broken"))]);
+        let (_, mut cx) = open_copies(&Arc::new(image), Placement::Visible, cx);
+        let cx = &mut cx;
+        for _ in 0..3 {
+            cx.advance_clock(DELAY);
+            vsync(cx);
+        }
+        cx.advance_clock(DELAY);
+        assert!(!vsync(cx));
+    }
+
     #[crate::test]
     fn only_painted_animations_are_decoded(cx: &mut TestAppContext) {
         for placement in [Placement::Hidden, Placement::Clipped] {
@@ -783,6 +942,10 @@ mod tests {
         }
         cx.deactivate_window();
         draw(cx);
+        cx.advance_clock(DELAY);
+        settle(cx);
+        cx.advance_clock(DELAY);
+        assert!(!vsync(cx));
         cx.advance_clock(RELEASE_DELAY * 2);
         cx.run_until_parked();
         assert_eq!(upcoming(&image), None);
