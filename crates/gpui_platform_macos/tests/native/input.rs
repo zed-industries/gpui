@@ -95,6 +95,27 @@ async fn native_key_press_reaches_the_focused_view(cx: &mut AsyncApp) {
     assert_eq!(events.next().await, Some(Event::KeyUp("f8".into())));
 }
 
+/// The low 16 bits of these characters match the ones AppKit reports for the named keys.
+#[test]
+async fn characters_beyond_the_bmp_are_not_named_keys(cx: &mut AsyncApp) {
+    let (handle, mut events) = probe(cx).await;
+    for (characters, named_key) in [
+        ("\u{10009}", "tab"),
+        ("\u{1000d}", "enter"),
+        ("\u{1f700}", "up"),
+    ] {
+        let modifiers = objc2_app_kit::NSEventModifierFlags::empty();
+        driver::press_key(handle, characters, 0, modifiers, cx).await;
+        for _ in 0..2 {
+            let event = events.next().await.unwrap();
+            let (Event::KeyDown(key, _) | Event::KeyUp(key)) = event else {
+                panic!("expected a key event, got {event:?}");
+            };
+            assert_ne!(key, named_key);
+        }
+    }
+}
+
 #[test]
 async fn native_click_preserves_window_coordinates(cx: &mut AsyncApp) {
     let (handle, mut events) = probe(cx).await;

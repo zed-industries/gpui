@@ -353,7 +353,7 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         characters.to_str().to_string()
     };
     let mut key_char = None;
-    let first_char = characters.chars().next().map(|ch| u32::from(ch as u16));
+    let first_char = characters.chars().next().map(u32::from);
     let modifiers = native_event.modifierFlags();
 
     let control = modifiers.contains(NSEventModifierFlags::Control);
